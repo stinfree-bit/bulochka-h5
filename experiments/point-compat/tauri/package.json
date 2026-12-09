@@ -1,0 +1,17 @@
+{
+  "name": "point-tauri-probe",
+  "private": true,
+  "type": "module",
+  "scripts": { "build": "tsc && vite build" },
+  "dependencies": {
+    "@tauri-apps/api": "2.8.0",
+    "react": "19.1.1",
+    "react-dom": "19.1.1"
+  },
+  "devDependencies": {
+    "@types/react": "19.1.12",
+    "@types/react-dom": "19.1.9",
+    "typescript": "5.9.3",
+    "vite": "7.1.12"
+  }
+}

@@ -1,0 +1,16 @@
+[workspace]
+
+[package]
+name = "point-core-probe"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+pd-model = { path = "../../../crates/pd-model" }
+pd-equity = { path = "../../../crates/pd-equity" }
+pd-parsers = { path = "../../../crates/pd-parsers" }
+pd-stats = { path = "../../../crates/pd-stats" }
+pd-storage = { path = "../../../crates/pd-storage" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"

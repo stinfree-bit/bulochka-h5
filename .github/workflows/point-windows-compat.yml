@@ -1,0 +1,68 @@
+name: point Windows compatibility
+
+on:
+  push:
+    branches:
+      - experiment/point-windows-compat-20261209
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    name: Windows x64 ${{ matrix.toolchain }}
+    runs-on: windows-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        toolchain: [gnu, msvc]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: msys2/setup-msys2@v2
+        if: matrix.toolchain == 'gnu'
+        with:
+          msystem: MINGW64
+          install: mingw-w64-x86_64-gcc
+
+      - name: Expose MinGW tools
+        if: matrix.toolchain == 'gnu'
+        shell: msys2 {0}
+        run: cygpath -w /mingw64/bin >> "$(cygpath -u "$GITHUB_PATH")"
+
+      - uses: actions/setup-node@v4
+        if: matrix.toolchain == 'msvc'
+        with:
+          node-version: '22'
+
+      - name: Select native Rust toolchain
+        shell: pwsh
+        run: |
+          rustup toolchain install stable-x86_64-pc-windows-${{ matrix.toolchain }} --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "RUSTUP_TOOLCHAIN=stable-x86_64-pc-windows-${{ matrix.toolchain }}" >> $env:GITHUB_ENV
+
+      - name: Build and run with MinGW
+        if: matrix.toolchain == 'gnu'
+        shell: pwsh
+        run: ./experiments/point-compat/windows.ps1 gnu
+
+      - name: Build and run with MSVC
+        if: matrix.toolchain == 'msvc'
+        shell: cmd
+        run: |
+          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VS_PATH=%%i"
+          if not defined VS_PATH exit /b 1
+          call "%VS_PATH%\Common7\Tools\VsDevCmd.bat" -arch=x64 -host_arch=x64
+          if errorlevel 1 exit /b 1
+          pwsh -NoProfile -File experiments/point-compat/windows.ps1 msvc
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: point-windows-${{ matrix.toolchain }}-logs
+          path: probe-logs/
+          retention-days: 7
