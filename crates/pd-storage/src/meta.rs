@@ -1,11 +1,57 @@
 use crate::error::{now_unix_secs, Result, StorageError};
-use pd_model::QuarantineReason;
+use pd_model::{QuarantineReason, Room};
+use rusqlite::types::Type;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
+
+#[inline]
+fn checked_sqlite_room_id(col: usize, raw: i64) -> rusqlite::Result<u8> {
+    if raw < 0 || raw > u8::MAX as i64 {
+        return Err(rusqlite::Error::FromSqlConversionFailure(
+            col,
+            Type::Integer,
+            Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("room_id {raw} out of u8 range"),
+            )),
+        ));
+    }
+    Ok(raw as u8)
+}
+
+#[inline]
+fn checked_sqlite_player_id(col: usize, raw: i64) -> rusqlite::Result<u64> {
+    if raw <= 0 {
+        return Err(rusqlite::Error::FromSqlConversionFailure(
+            col,
+            Type::Integer,
+            Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("player_id {raw} must be positive"),
+            )),
+        ));
+    }
+    Ok(raw as u64)
+}
+
+pub const SETTING_SUMMARY_MANIFEST_GEN: &str = "summary_manifest_generation";
+pub const SETTING_EV_OVERLAY_COMMITTED: &str = "ev_overlay_committed_for_gen";
+pub(crate) const SETTING_SUMMARY_DIRTY: &str = "player_summary_dirty";
+pub(crate) const SETTING_UPLOAD_COMMIT_SEQ: &str = "last_applied_upload_commit_seq";
+
+/// Extended per-hand fee/splash/cashout/declared-net split persisted only when needed beyond compact `HandRec`.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct HandAccountingExt {
+    pub splash_fee_units: pd_model::Units,
+    pub splash_dropped_units: pd_model::Units,
+    pub jackpot_units: pd_model::Units,
+    pub cashout_fee_units: pd_model::Units,
+    pub declared_net_layers: Vec<pd_model::Units>,
+}
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct PlayerInfo {
@@ -124,6 +170,23 @@ pub struct PlayerSummaryDelta {
     pub ev_bb_sum: f64,
 }
 
+impl PlayerSummaryDelta {
+    pub(crate) fn merge(&mut self, other: Self) {
+        self.hands += other.hands;
+        self.vpip_opps += other.vpip_opps;
+        self.vpip_count += other.vpip_count;
+        self.pfr_count += other.pfr_count;
+        self.three_bet_opps += other.three_bet_opps;
+        self.three_bet_count += other.three_bet_count;
+        self.saw_flop_count += other.saw_flop_count;
+        self.wtsd_count += other.wtsd_count;
+        self.wwsf_count += other.wwsf_count;
+        self.won_sd_count += other.won_sd_count;
+        self.net_bb_sum += other.net_bb_sum;
+        self.ev_bb_sum += other.ev_bb_sum;
+    }
+}
+
 /// Filter & pagination parameters for querying `player_summary`.
 #[derive(Clone, Debug)]
 pub struct PlayerSummaryQuery<'a> {
@@ -175,7 +238,155 @@ pub struct AliasRecord {
     pub alias_id: i64,
     pub name: String,
     pub members_json: String,
+    #[serde(default)]
+    pub folder: String,
     pub created_at: i64,
+}
+
+/// Canonical room string parser shared across storage, stats, server DTOs, and FFI.
+pub fn parse_room_str(s: &str) -> Option<Room> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "888" | "888poker" | "pacific" | "poker888" => Some(Room::Poker888),
+        "coinpoker" | "coin" => Some(Room::CoinPoker),
+        "pokerstars" | "ps" | "stars" => Some(Room::PokerStars),
+        "ggpoker" | "gg" | "ggnet" => Some(Room::GGPoker),
+        "wpn" | "winningpokernetwork" | "acr" => Some(Room::Wpn),
+        "winamax" | "wmx" => Some(Room::Winamax),
+        "ipoker" => Some(Room::IPoker),
+        "wpt" | "wptglobal" | "wpt_global" => Some(Room::WptGlobal),
+        "chico" | "chiconetwork" | "betonline" | "tigergaming" | "sportsbetting" => {
+            Some(Room::Chico)
+        }
+        "clubgg" => Some(Room::ClubGG),
+        "suprema" | "supremapoker" => Some(Room::Suprema),
+        "clawpoker" | "claw" => Some(Room::ClawPoker),
+        "party" | "partypoker" | "partypoker.com" | "bwin" => Some(Room::PartyPoker),
+        "pppoker" | "ppp" => Some(Room::PPPoker),
+        "pokerdom" | "pdom" => Some(Room::Pokerdom),
+        "xpoker" | "x-poker" | "xpk" => Some(Room::XPoker),
+        "vbet" => Some(Room::VBet),
+        "unknown" => Some(Room::Unknown),
+        _ => None,
+    }
+}
+
+/// Strictly parse and validate persisted alias `members_json` arrays, failing closed on corruption.
+pub fn parse_alias_members_array(
+    alias_name: &str,
+    members_json: &str,
+) -> Result<Vec<serde_json::Value>> {
+    let val: serde_json::Value = serde_json::from_str(members_json).map_err(|e| {
+        StorageError::Corrupt {
+            path: std::path::PathBuf::from("aliases"),
+            detail: format!("alias '{alias_name}' has invalid members_json: {e}"),
+        }
+    })?;
+    let arr = val.as_array().ok_or_else(|| StorageError::Corrupt {
+        path: std::path::PathBuf::from("aliases"),
+        detail: format!("alias '{alias_name}' members_json must be a JSON array"),
+    })?;
+    for (idx, item) in arr.iter().enumerate() {
+        if item.is_u64() {
+            continue;
+        }
+        let Some(obj) = item.as_object() else {
+            return Err(StorageError::Corrupt {
+                path: std::path::PathBuf::from("aliases"),
+                detail: format!(
+                    "alias '{alias_name}' member #{idx} must be an unsigned integer ID or member object"
+                ),
+            });
+        };
+        if let Some(v) = obj.get("player_id").filter(|v| !v.is_null()) {
+            if v.as_u64().is_none() {
+                return Err(StorageError::Corrupt {
+                    path: std::path::PathBuf::from("aliases"),
+                    detail: format!(
+                        "alias '{alias_name}' member #{idx} field 'player_id' must be an unsigned integer"
+                    ),
+                });
+            }
+        }
+        if let Some(v) = obj.get("room_id").filter(|v| !v.is_null()) {
+            if v.as_u64().is_none_or(|n| n > u8::MAX as u64) {
+                return Err(StorageError::Corrupt {
+                    path: std::path::PathBuf::from("aliases"),
+                    detail: format!(
+                        "alias '{alias_name}' member #{idx} field 'room_id' must be a 0..=255 integer"
+                    ),
+                });
+            }
+        }
+        for str_field in ["room", "name", "player_name"] {
+            if let Some(v) = obj.get(str_field).filter(|v| !v.is_null()) {
+                if v.as_str().is_none() {
+                    return Err(StorageError::Corrupt {
+                        path: std::path::PathBuf::from("aliases"),
+                        detail: format!(
+                            "alias '{alias_name}' member #{idx} field '{str_field}' must be a string"
+                        ),
+                    });
+                }
+            }
+        }
+        for ts_field in ["min_timestamp_utc", "max_timestamp_utc", "from_ts", "to_ts"] {
+            if let Some(v) = obj.get(ts_field).filter(|v| !v.is_null()) {
+                if v.as_i64().is_none() {
+                    return Err(StorageError::Corrupt {
+                        path: std::path::PathBuf::from("aliases"),
+                        detail: format!(
+                            "alias '{alias_name}' member #{idx} field '{ts_field}' must be an integer timestamp"
+                        ),
+                    });
+                }
+            }
+        }
+        let has_pid = obj.get("player_id").and_then(|v| v.as_u64()).is_some();
+        let has_name = resolve_alias_member_name(obj).is_some();
+        if !has_pid && !has_name {
+            return Err(StorageError::Corrupt {
+                path: std::path::PathBuf::from("aliases"),
+                detail: format!(
+                    "alias '{alias_name}' member #{idx} must specify 'player_id' or a non-empty 'name'/'player_name'"
+                ),
+            });
+        }
+    }
+    Ok(arr.clone())
+}
+
+/// Resolve an alias member object's non-empty trimmed player name, preferring `player_name` over `name`.
+pub fn resolve_alias_member_name(obj: &serde_json::Map<String, serde_json::Value>) -> Option<&str> {
+    obj.get("player_name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            obj.get("name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+}
+
+/// Resolve an alias member object's non-`Unknown` room from numeric `room_id` or fallback `room` string.
+pub fn resolve_alias_member_room(obj: &serde_json::Map<String, serde_json::Value>) -> Option<Room> {
+    if let Some(rid) = obj.get("room_id").and_then(|v| v.as_u64()) {
+        if let Ok(rid_u8) = u8::try_from(rid) {
+            let room = Room::from_u8(rid_u8);
+            if room != Room::Unknown {
+                return Some(room);
+            }
+        }
+    }
+    if let Some(rs) = obj.get("room").and_then(|v| v.as_str()) {
+        if let Some(room) = parse_room_str(rs) {
+            if room != Room::Unknown {
+                return Some(room);
+            }
+        }
+    }
+    None
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -186,6 +397,21 @@ pub struct CohortRecord {
     pub rule_json: String,
     pub membership_hash: String,
     pub members_json: String,
+    #[serde(default)]
+    pub folder: String,
+    pub created_at: i64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CohortSummaryRecord {
+    pub cohort_id: i64,
+    pub name: String,
+    pub mode: String,
+    pub rule_json: String,
+    pub membership_hash: String,
+    pub member_count: usize,
+    #[serde(default)]
+    pub folder: String,
     pub created_at: i64,
 }
 
@@ -215,6 +441,8 @@ pub struct HandBookmarkRecord {
     pub note: String,
     #[serde(default)]
     pub folder_id: Option<i64>,
+    #[serde(default)]
+    pub dedup_key: u64,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -312,6 +540,8 @@ CREATE TABLE IF NOT EXISTS cohorts (
     rule_json       TEXT NOT NULL,
     membership_hash TEXT NOT NULL,
     members_json    TEXT NOT NULL,
+    member_count    INTEGER NOT NULL DEFAULT -1,
+    folder          TEXT NOT NULL DEFAULT '',
     created_at      INTEGER NOT NULL
 );
 
@@ -338,6 +568,7 @@ CREATE TABLE IF NOT EXISTS hand_bookmarks (
     target_player_id INTEGER,
     note             TEXT NOT NULL DEFAULT '',
     folder_id        INTEGER,
+    dedup_key        INTEGER NOT NULL DEFAULT 0,
     created_at       INTEGER NOT NULL,
     updated_at       INTEGER NOT NULL
 );
@@ -525,6 +756,8 @@ CREATE INDEX IF NOT EXISTS idx_bulochka_study_set_hands_ord ON bulochka_study_se
 pub struct MetaStore {
     conn: Mutex<Connection>,
     has_research_folder_col: bool,
+    has_cohorts_folder_col: bool,
+    has_cohorts_member_count_col: bool,
     has_quarantine_fingerprint_col: bool,
     has_db_settings_table: bool,
     has_player_summary_table: bool,
@@ -532,9 +765,13 @@ pub struct MetaStore {
     has_hand_bookmarks_table: bool,
     has_hand_bookmark_folders_table: bool,
     has_hand_bookmarks_folder_col: bool,
+    has_hand_bookmarks_dedup_col: bool,
     has_tournament_summaries_table: bool,
+    has_hand_accounting_ext_table: bool,
     has_name_nocase_idx: bool,
     cached_player_summary_count: Mutex<Option<u64>>,
+    #[cfg(test)]
+    pub(crate) fail_after_manifest_publish_once: AtomicBool,
 }
 
 impl MetaStore {
@@ -584,6 +821,58 @@ impl MetaStore {
             )?;
             has_research_folder_col = true;
         }
+        let (mut has_cohorts_folder_col, mut has_cohorts_member_count_col) = {
+            let mut stmt = conn.prepare("PRAGMA table_info(cohorts)")?;
+            let cols: Vec<String> = stmt
+                .query_map([], |r| r.get::<_, String>(1))?
+                .filter_map(|r| r.ok())
+                .collect();
+            (
+                cols.iter().any(|c| c == "folder"),
+                cols.iter().any(|c| c == "member_count"),
+            )
+        };
+        if !has_cohorts_folder_col && !read_only {
+            conn.execute(
+                "ALTER TABLE cohorts ADD COLUMN folder TEXT NOT NULL DEFAULT ''",
+                [],
+            )?;
+            has_cohorts_folder_col = true;
+        }
+        if !has_cohorts_member_count_col && !read_only {
+            conn.execute(
+                "ALTER TABLE cohorts ADD COLUMN member_count INTEGER NOT NULL DEFAULT -1",
+                [],
+            )?;
+            has_cohorts_member_count_col = true;
+        }
+        if has_cohorts_member_count_col && !read_only {
+            let missing_counts: Vec<(i64, usize)> = {
+                let mut stmt = conn
+                    .prepare("SELECT cohort_id, members_json FROM cohorts WHERE member_count < 0")?;
+                let rows = stmt.query_map([], |r| {
+                    let cid: i64 = r.get(0)?;
+                    let mj: String = r.get(1)?;
+                    Ok((cid, count_json_u64_array(&mj)))
+                })?;
+                let mut acc = Vec::new();
+                for r in rows {
+                    acc.push(r?);
+                }
+                acc
+            };
+            if !missing_counts.is_empty() {
+                let tx = conn.unchecked_transaction()?;
+                {
+                    let mut upd =
+                        tx.prepare_cached("UPDATE cohorts SET member_count = ?1 WHERE cohort_id = ?2")?;
+                    for (cid, cnt) in missing_counts {
+                        upd.execute(params![cnt as i64, cid])?;
+                    }
+                }
+                tx.commit()?;
+            }
+        }
         let mut has_quarantine_fingerprint_col = {
             let mut stmt = conn.prepare("PRAGMA table_info(quarantine_log)")?;
             let cols: Vec<String> = stmt
@@ -632,16 +921,20 @@ impl MetaStore {
             )
             .optional()?
             .is_some();
-        let mut has_hand_bookmarks_folder_col = if has_hand_bookmarks_table {
-            let mut stmt = conn.prepare("PRAGMA table_info(hand_bookmarks)")?;
-            let cols: Vec<String> = stmt
-                .query_map([], |r| r.get::<_, String>(1))?
-                .filter_map(|r| r.ok())
-                .collect();
-            cols.iter().any(|c| c == "folder_id")
-        } else {
-            false
-        };
+        let (mut has_hand_bookmarks_folder_col, mut has_hand_bookmarks_dedup_col) =
+            if has_hand_bookmarks_table {
+                let mut stmt = conn.prepare("PRAGMA table_info(hand_bookmarks)")?;
+                let cols: Vec<String> = stmt
+                    .query_map([], |r| r.get::<_, String>(1))?
+                    .filter_map(|r| r.ok())
+                    .collect();
+                (
+                    cols.iter().any(|c| c == "folder_id"),
+                    cols.iter().any(|c| c == "dedup_key"),
+                )
+            } else {
+                (false, false)
+            };
         if has_hand_bookmarks_table && !has_hand_bookmarks_folder_col && !read_only {
             conn.execute(
                 "ALTER TABLE hand_bookmarks ADD COLUMN folder_id INTEGER",
@@ -649,15 +942,36 @@ impl MetaStore {
             )?;
             has_hand_bookmarks_folder_col = true;
         }
+        if has_hand_bookmarks_table && !has_hand_bookmarks_dedup_col && !read_only {
+            conn.execute(
+                "ALTER TABLE hand_bookmarks ADD COLUMN dedup_key INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+            has_hand_bookmarks_dedup_col = true;
+        }
         if has_hand_bookmarks_table && has_hand_bookmarks_folder_col && !read_only {
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_hand_bookmarks_folder ON hand_bookmarks(folder_id)",
                 [],
             )?;
         }
+        if has_hand_bookmarks_table && has_hand_bookmarks_dedup_col && !read_only {
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_hand_bookmarks_dedup ON hand_bookmarks(dedup_key)",
+                [],
+            )?;
+        }
         let has_tournament_summaries_table = conn
             .query_row(
                 "SELECT name FROM sqlite_master WHERE type='table' AND name='tournament_summaries'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .is_some();
+        let has_hand_accounting_ext_table = conn
+            .query_row(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='hand_accounting_ext'",
                 [],
                 |r| r.get::<_, String>(0),
             )
@@ -674,6 +988,8 @@ impl MetaStore {
         Ok(Self {
             conn: Mutex::new(conn),
             has_research_folder_col,
+            has_cohorts_folder_col,
+            has_cohorts_member_count_col,
             has_quarantine_fingerprint_col,
             has_db_settings_table,
             has_player_summary_table,
@@ -681,9 +997,13 @@ impl MetaStore {
             has_hand_bookmarks_table,
             has_hand_bookmark_folders_table,
             has_hand_bookmarks_folder_col,
+            has_hand_bookmarks_dedup_col,
             has_tournament_summaries_table,
+            has_hand_accounting_ext_table,
             has_name_nocase_idx,
             cached_player_summary_count: Mutex::new(None),
+            #[cfg(test)]
+            fail_after_manifest_publish_once: AtomicBool::new(false),
         })
     }
 
@@ -736,8 +1056,8 @@ impl MetaStore {
                 return Err(StorageError::Cancelled);
             }
             out.push(PlayerInfo {
-                player_id: r.get::<_, i64>(0)? as u64,
-                room_id: r.get::<_, i64>(1)? as u8,
+                player_id: checked_sqlite_player_id(0, r.get::<_, i64>(0)?)?,
+                room_id: checked_sqlite_room_id(1, r.get::<_, i64>(1)?)?,
                 name: r.get(2)?,
             });
             idx += 1;
@@ -828,18 +1148,12 @@ impl MetaStore {
         Ok(())
     }
 
-    /// Atomically commit one streaming chunk's updated upload totals, quarantine entries, and
-    /// incremental `player_summary` deltas in a single SQLite WAL transaction.
-    /// `existing_q_count` avoids an O(N) `SELECT COUNT(*)` per chunk on uploads with large quarantine counts.
-    pub fn commit_upload_chunk(
-        &mut self,
+    fn apply_upload_chunk_tx(
+        tx: &rusqlite::Transaction<'_>,
         upload: &UploadRecord,
         quarantined: &[(String, String, QuarantineReason)],
         existing_q_count: u64,
-        summary_deltas: &[(u64, PlayerSummaryDelta)],
     ) -> Result<()> {
-        let mut conn = self.conn();
-        let tx = conn.transaction()?;
         tx.execute(
             "UPDATE uploads SET
                 rooms_json = ?2,
@@ -887,9 +1201,231 @@ impl MetaStore {
                 ])?;
             }
         }
+        Ok(())
+    }
+
+    /// Atomically stage SQLite upload/quarantine updates (plus durable `upload_commit_seq`),
+    /// run `publish_manifest` BEFORE committing SQLite, and abort SQLite cleanly if manifest publication fails.
+    pub(crate) fn commit_upload_chunk_and_publish<F>(
+        &mut self,
+        upload: &UploadRecord,
+        quarantined: &[(String, String, QuarantineReason)],
+        existing_q_count: u64,
+        upload_commit_seq: Option<u64>,
+        publish_manifest: F,
+    ) -> Result<()>
+    where
+        F: FnOnce() -> Result<()>,
+    {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        Self::apply_upload_chunk_tx(&tx, upload, quarantined, existing_q_count)?;
+        if let Some(seq) = upload_commit_seq {
+            if self.has_db_settings_table {
+                self.write_db_setting_conn(&tx, SETTING_UPLOAD_COMMIT_SEQ, &seq.to_string())?;
+            }
+        }
+        publish_manifest()?;
+        #[cfg(test)]
+        if self.fail_after_manifest_publish_once.swap(false, Ordering::AcqRel) {
+            return Err(StorageError::Sqlite(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_IOERR),
+                Some("injected tx.commit failure after manifest publication".into()),
+            )));
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn parse_upload_commit_seq_setting(raw: &str, path: &Path) -> Result<u64> {
+        raw.trim().parse::<u64>().map_err(|_| StorageError::Corrupt {
+            path: path.to_path_buf(),
+            detail: format!("malformed {} setting: {:?}", SETTING_UPLOAD_COMMIT_SEQ, raw),
+        })
+    }
+
+    pub(crate) fn get_last_applied_upload_commit_seq(&self) -> Result<u64> {
+        if !self.has_db_settings_table {
+            return Ok(0);
+        }
+        match self.get_db_setting(SETTING_UPLOAD_COMMIT_SEQ)? {
+            Some(raw) => Self::parse_upload_commit_seq_setting(&raw, Path::new("meta.sqlite")),
+            None => Ok(0),
+        }
+    }
+
+    /// Idempotently replay an upload chunk commit whose manifest was durably published before
+    /// SQLite committed its transaction (`seq > SETTING_UPLOAD_COMMIT_SEQ`).
+    pub(crate) fn reconcile_pending_upload_commit(
+        &mut self,
+        upload: &UploadRecord,
+        quarantined_rows: &[(String, String, String)],
+        existing_q_count: u64,
+        seq: u64,
+    ) -> Result<bool> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        if self.has_db_settings_table {
+            if let Some(raw) = self.read_db_setting_conn(&tx, SETTING_UPLOAD_COMMIT_SEQ)? {
+                let cur = Self::parse_upload_commit_seq_setting(&raw, Path::new("meta.sqlite"))?;
+                if cur >= seq {
+                    return Ok(false);
+                }
+            }
+        }
+        tx.execute(
+            "INSERT INTO uploads (
+                upload_id, created_at, source_path, rooms_json,
+                hands_parsed, hands_inserted, hands_deduped, cards_merged,
+                hands_quarantined, tombstoned
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0)
+            ON CONFLICT(upload_id) DO UPDATE SET
+                rooms_json        = excluded.rooms_json,
+                hands_parsed      = excluded.hands_parsed,
+                hands_inserted    = excluded.hands_inserted,
+                hands_deduped     = excluded.hands_deduped,
+                cards_merged      = excluded.cards_merged,
+                hands_quarantined = excluded.hands_quarantined",
+            params![
+                upload.upload_id as i64,
+                upload.created_at,
+                upload.source_path,
+                upload.rooms_json,
+                upload.hands_parsed as i64,
+                upload.hands_inserted as i64,
+                upload.hands_deduped as i64,
+                upload.cards_merged as i64,
+                upload.hands_quarantined as i64,
+            ],
+        )?;
+        if !quarantined_rows.is_empty() {
+            let mut q_stmt = tx.prepare_cached(
+                "INSERT INTO quarantine_log (
+                    upload_id, source_path, room_hint, reason, raw_snippet, created_at, fingerprint
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            )?;
+            for (idx, (room_hint, reason_str, raw_snippet)) in quarantined_rows.iter().enumerate() {
+                let fp = quarantine_fingerprint(room_hint, reason_str, raw_snippet) as i64;
+                let compact_snippet: String = if existing_q_count + (idx as u64) < 500 {
+                    compact_quarantine_preview(raw_snippet, 2048)
+                } else {
+                    compact_quarantine_header(raw_snippet, 180)
+                };
+                q_stmt.execute(params![
+                    upload.upload_id as i64,
+                    upload.source_path,
+                    room_hint,
+                    reason_str,
+                    compact_snippet,
+                    upload.created_at,
+                    fp,
+                ])?;
+            }
+        }
+        if self.has_db_settings_table {
+            self.write_db_setting_conn(&tx, SETTING_UPLOAD_COMMIT_SEQ, &seq.to_string())?;
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
+    pub(crate) fn has_any_hand_accounting_ext(&self) -> Result<bool> {
+        if !self.has_hand_accounting_ext_table {
+            return Ok(false);
+        }
+        let conn = self.conn();
+        let exists = conn
+            .query_row("SELECT 1 FROM hand_accounting_ext LIMIT 1", [], |r| r.get::<_, i64>(0))
+            .optional()?
+            .is_some();
+        Ok(exists)
+    }
+
+    pub(crate) fn load_hand_accounting_ext(
+        &self,
+        hand_uids: &[u64],
+    ) -> Result<HashMap<u64, HandAccountingExt>> {
+        let mut out = HashMap::new();
+        if hand_uids.is_empty() || !self.has_hand_accounting_ext_table {
+            return Ok(out);
+        }
+        let conn = self.conn();
+        for chunk in hand_uids.chunks(500) {
+            let placeholders = (0..chunk.len())
+                .map(|i| format!("?{}", i + 1))
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "SELECT hand_uid, splash_fee_units, splash_dropped_units, jackpot_units, cashout_fee_units
+                 FROM hand_accounting_ext WHERE hand_uid IN ({placeholders})"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let params_vec: Vec<rusqlite::types::Value> = chunk
+                .iter()
+                .map(|&uid| rusqlite::types::Value::Integer(uid as i64))
+                .collect();
+            let rows = stmt.query_map(rusqlite::params_from_iter(params_vec), |r| {
+                let uid_i: i64 = r.get(0)?;
+                Ok((
+                    uid_i as u64,
+                    HandAccountingExt {
+                        splash_fee_units: r.get(1)?,
+                        splash_dropped_units: r.get(2)?,
+                        jackpot_units: r.get(3)?,
+                        cashout_fee_units: r.get(4)?,
+                        declared_net_layers: Vec::new(),
+                    },
+                ))
+            })?;
+            for row in rows {
+                let (uid, ext) = row?;
+                out.insert(uid, ext);
+            }
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn delete_hand_accounting_ext_for_uploads(&mut self, upload_ids: &[u32]) -> Result<()> {
+        if upload_ids.is_empty() || !self.has_hand_accounting_ext_table {
+            return Ok(());
+        }
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        for chunk in upload_ids.chunks(500) {
+            let placeholders = (0..chunk.len())
+                .map(|i| format!("?{}", i + 1))
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!("DELETE FROM hand_accounting_ext WHERE upload_id IN ({placeholders})");
+            let params_vec: Vec<rusqlite::types::Value> = chunk
+                .iter()
+                .map(|&id| rusqlite::types::Value::Integer(id as i64))
+                .collect();
+            tx.execute(&sql, rusqlite::params_from_iter(params_vec))?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Atomically commit one streaming chunk's updated upload totals, quarantine entries, and
+    /// incremental `player_summary` deltas in a single SQLite WAL transaction.
+    /// `existing_q_count` avoids an O(N) `SELECT COUNT(*)` per chunk on uploads with large quarantine counts.
+    pub fn commit_upload_chunk(
+        &mut self,
+        upload: &UploadRecord,
+        quarantined: &[(String, String, QuarantineReason)],
+        existing_q_count: u64,
+        summary_deltas: &[(u64, PlayerSummaryDelta)],
+    ) -> Result<()> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        Self::apply_upload_chunk_tx(&tx, upload, quarantined, existing_q_count)?;
 
         if !summary_deltas.is_empty() {
-            apply_summary_deltas_tx(&tx, summary_deltas)?;
+            let unapplied = apply_summary_deltas_tx(&tx, summary_deltas)?;
+            if !unapplied.is_empty() && self.has_db_settings_table {
+                self.write_db_setting_conn(&tx, SETTING_SUMMARY_DIRTY, "1")?;
+            }
         }
 
         tx.commit()?;
@@ -1049,12 +1585,65 @@ impl MetaStore {
 
     /// Mark an upload tombstoned (`tombstoned = 1`). Returns `true` if a live upload was updated.
     pub fn rollback_upload(&mut self, upload_id: u32) -> Result<bool> {
-        let conn = self.conn();
-        let changed = conn.execute(
+        self.rollback_upload_with_summary(upload_id, &[])
+    }
+
+    /// Update liveness and its corresponding player totals in a single WAL transaction.
+    pub(crate) fn rollback_upload_with_summary(
+        &mut self,
+        upload_id: u32,
+        hand_deltas: &[(u64, PlayerSummaryDelta)],
+    ) -> Result<bool> {
+        self.rollback_upload_with_summary_and_ev_count(upload_id, hand_deltas, &[], None)
+            .map(|(changed, _)| changed)
+    }
+
+    /// Update liveness, player summary deltas (separating rolled-back hand deltas from surviving-hand
+    /// card-overlay EV adjustments and minimum surviving hand membership counts), and optional
+    /// `(manifest_generation, ev_overlay_count)` in a single SQLite WAL transaction.
+    /// Returns `(upload_was_changed, had_unapplied_deltas)`.
+    pub(crate) fn rollback_upload_with_summary_and_ev_count(
+        &mut self,
+        upload_id: u32,
+        hand_deltas: &[(u64, PlayerSummaryDelta)],
+        surviving_ev_checks: &[(u64, PlayerSummaryDelta, u64)],
+        ev_committed_for_gen: Option<(u64, u64)>,
+    ) -> Result<(bool, bool)> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let changed = tx.execute(
             "UPDATE uploads SET tombstoned = 1 WHERE upload_id = ?1 AND tombstoned = 0",
             params![upload_id as i64],
         )?;
-        Ok(changed > 0)
+        let mut had_unapplied = false;
+        if changed > 0 {
+            if !hand_deltas.is_empty() {
+                let unapplied = apply_summary_deltas_tx(&tx, hand_deltas)?;
+                had_unapplied |= !unapplied.is_empty();
+            }
+            if !surviving_ev_checks.is_empty() {
+                let unapplied = apply_ev_adjustments_with_min_hands_tx(&tx, surviving_ev_checks)?;
+                had_unapplied |= !unapplied.is_empty();
+            }
+            if had_unapplied && self.has_db_settings_table {
+                self.write_db_setting_conn(&tx, SETTING_SUMMARY_DIRTY, "1")?;
+            }
+            if let Some((manifest_gen, ev_cnt)) = ev_committed_for_gen {
+                if self.has_db_settings_table {
+                    self.write_db_setting_conn(
+                        &tx,
+                        SETTING_EV_OVERLAY_COMMITTED,
+                        &format!("{manifest_gen}:{ev_cnt}"),
+                    )?;
+                }
+            }
+        }
+        tx.commit()?;
+        drop(conn);
+        if changed > 0 && (!hand_deltas.is_empty() || !surviving_ev_checks.is_empty()) {
+            self.invalidate_player_summary_count();
+        }
+        Ok((changed > 0, had_unapplied))
     }
 
     pub fn list_uploads(&self) -> Result<Vec<UploadRecord>> {
@@ -1096,6 +1685,7 @@ impl MetaStore {
         offset: usize,
     ) -> Result<Vec<PlayerInfo>> {
         let conn = self.conn();
+        Self::validate_players_id_bounds_conn(&conn, self.has_player_summary_table)?;
         let mut out = Vec::new();
         let limit_i64 = limit.min(i64::MAX as usize) as i64;
         let offset_i64 = offset.min(i64::MAX as usize) as i64;
@@ -1114,8 +1704,8 @@ impl MetaStore {
                 )?;
                 let rows = stmt.query_map(params![rid as i64, pattern, limit_i64, offset_i64], |r| {
                     Ok(PlayerInfo {
-                        player_id: r.get::<_, i64>(0)? as u64,
-                        room_id: r.get::<_, i64>(1)? as u8,
+                        player_id: checked_sqlite_player_id(0, r.get::<_, i64>(0)?)?,
+                        room_id: checked_sqlite_room_id(1, r.get::<_, i64>(1)?)?,
                         name: r.get(2)?,
                     })
                 })?;
@@ -1131,8 +1721,8 @@ impl MetaStore {
                 )?;
                 let rows = stmt.query_map(params![rid as i64, limit_i64, offset_i64], |r| {
                     Ok(PlayerInfo {
-                        player_id: r.get::<_, i64>(0)? as u64,
-                        room_id: r.get::<_, i64>(1)? as u8,
+                        player_id: checked_sqlite_player_id(0, r.get::<_, i64>(0)?)?,
+                        room_id: checked_sqlite_room_id(1, r.get::<_, i64>(1)?)?,
                         name: r.get(2)?,
                     })
                 })?;
@@ -1153,8 +1743,8 @@ impl MetaStore {
                 )?;
                 let rows = stmt.query_map(params![pattern, limit_i64, offset_i64], |r| {
                     Ok(PlayerInfo {
-                        player_id: r.get::<_, i64>(0)? as u64,
-                        room_id: r.get::<_, i64>(1)? as u8,
+                        player_id: checked_sqlite_player_id(0, r.get::<_, i64>(0)?)?,
+                        room_id: checked_sqlite_room_id(1, r.get::<_, i64>(1)?)?,
                         name: r.get(2)?,
                     })
                 })?;
@@ -1169,8 +1759,8 @@ impl MetaStore {
                 )?;
                 let rows = stmt.query_map(params![limit_i64, offset_i64], |r| {
                     Ok(PlayerInfo {
-                        player_id: r.get::<_, i64>(0)? as u64,
-                        room_id: r.get::<_, i64>(1)? as u8,
+                        player_id: checked_sqlite_player_id(0, r.get::<_, i64>(0)?)?,
+                        room_id: checked_sqlite_room_id(1, r.get::<_, i64>(1)?)?,
                         name: r.get(2)?,
                     })
                 })?;
@@ -1178,6 +1768,56 @@ impl MetaStore {
                     out.push(r?);
                 }
             }
+        }
+        Ok(out)
+    }
+
+    /// Unbounded counterpart to [`Self::list_players`] for dirty-summary full-DB fallbacks:
+    /// preserves 100% search membership and exact totals across >250k-player databases.
+    pub fn list_all_players_filtered(
+        &self,
+        room_id: Option<u8>,
+        query: Option<&str>,
+    ) -> Result<Vec<PlayerInfo>> {
+        let conn = self.conn();
+        Self::validate_players_id_bounds_conn(&conn, self.has_player_summary_table)?;
+        let query_trimmed = query.map(str::trim).filter(|q| !q.is_empty());
+        let mut where_parts: Vec<String> = Vec::new();
+        let mut bind_vals: Vec<rusqlite::types::Value> = Vec::new();
+        if let Some(rid) = room_id {
+            bind_vals.push(rusqlite::types::Value::Integer(rid as i64));
+            where_parts.push(format!("room_id = ?{}", bind_vals.len()));
+        }
+        if let Some(q) = query_trimmed {
+            let escaped = q
+                .replace('\\', "\\\\")
+                .replace('%', "\\%")
+                .replace('_', "\\_");
+            bind_vals.push(rusqlite::types::Value::Text(format!("%{escaped}%")));
+            where_parts.push(format!(
+                "name LIKE ?{} ESCAPE '\\' COLLATE NOCASE",
+                bind_vals.len()
+            ));
+        }
+        let where_sql = if where_parts.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", where_parts.join(" AND "))
+        };
+        let sql = format!(
+            "SELECT player_id, room_id, name FROM players {where_sql} ORDER BY player_id ASC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(bind_vals.iter()), |r| {
+            Ok(PlayerInfo {
+                player_id: checked_sqlite_player_id(0, r.get::<_, i64>(0)?)?,
+                room_id: checked_sqlite_room_id(1, r.get::<_, i64>(1)?)?,
+                name: r.get(2)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
         }
         Ok(out)
     }
@@ -1216,6 +1856,83 @@ impl MetaStore {
         Ok(pid.map(|v| v as u64))
     }
 
+    pub fn resolve_players_by_exact_name(&self, name: &str) -> Result<Vec<(u64, u8, String)>> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT player_id, room_id, name FROM players WHERE LOWER(name) = LOWER(?1) ORDER BY player_id ASC",
+        )?;
+        let rows = stmt.query_map(params![trimmed], |r| {
+            Ok((
+                checked_sqlite_player_id(0, r.get::<_, i64>(0)?)?,
+                checked_sqlite_room_id(1, r.get::<_, i64>(1)?)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Resolve many `(room_id, name)` pairs in a single SQLite lock using cached prepared
+    /// statements, returning a map keyed by `(room_id, name.trim().to_ascii_lowercase())`.
+    pub fn resolve_players_batch(
+        &self,
+        pairs: &[(u8, String)],
+    ) -> Result<HashMap<(u8, String), u64>> {
+        if pairs.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut unique: Vec<(u8, String, String)> = Vec::new();
+        let mut seen: HashSet<(u8, String)> = HashSet::with_capacity(pairs.len());
+        for (rid, raw_name) in pairs {
+            let trimmed = raw_name.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let lower = trimmed.to_ascii_lowercase();
+            if seen.insert((*rid, lower.clone())) {
+                unique.push((*rid, trimmed.to_string(), lower));
+            }
+        }
+        if unique.is_empty() {
+            return Ok(HashMap::new());
+        }
+
+        let conn = self.conn();
+        let mut exact_stmt = conn.prepare_cached(
+            "SELECT player_id FROM players WHERE room_id = ?1 AND name = ?2 LIMIT 1",
+        )?;
+        let nocase_sql = if self.has_name_nocase_idx {
+            "SELECT player_id FROM players WHERE +room_id = ?1 AND name = ?2 COLLATE NOCASE LIMIT 1"
+        } else {
+            "SELECT player_id FROM players WHERE room_id = ?1 AND name = ?2 COLLATE NOCASE LIMIT 1"
+        };
+        let mut nocase_stmt = conn.prepare_cached(nocase_sql)?;
+
+        let mut out = HashMap::with_capacity(unique.len());
+        for (rid, trimmed, lower) in unique {
+            let exact_hit = exact_stmt
+                .query_row(params![rid as i64, &trimmed], |r| r.get::<_, i64>(0))
+                .optional()?;
+            let hit = match exact_hit {
+                Some(pid) => Some(pid),
+                None => nocase_stmt
+                    .query_row(params![rid as i64, &trimmed], |r| r.get::<_, i64>(0))
+                    .optional()?,
+            };
+            if let Some(pid) = hit {
+                out.insert((rid, lower), pid as u64);
+            }
+        }
+        Ok(out)
+    }
+
     pub fn get_player(&self, player_id: u64) -> Result<Option<PlayerInfo>> {
         let conn = self.conn();
         conn
@@ -1224,8 +1941,8 @@ impl MetaStore {
                 params![player_id as i64],
                 |r| {
                     Ok(PlayerInfo {
-                        player_id: r.get::<_, i64>(0)? as u64,
-                        room_id: r.get::<_, i64>(1)? as u8,
+                        player_id: checked_sqlite_player_id(0, r.get::<_, i64>(0)?)?,
+                        room_id: checked_sqlite_room_id(1, r.get::<_, i64>(1)?)?,
                         name: r.get(2)?,
                     })
                 },
@@ -1262,8 +1979,8 @@ impl MetaStore {
             let mut stmt = conn.prepare(&sql)?;
             let rows = stmt.query_map(rusqlite::params_from_iter(vals.iter()), |r| {
                 Ok(PlayerInfo {
-                    player_id: r.get::<_, i64>(0)? as u64,
-                    room_id: r.get::<_, i64>(1)? as u8,
+                    player_id: checked_sqlite_player_id(0, r.get::<_, i64>(0)?)?,
+                    room_id: checked_sqlite_room_id(1, r.get::<_, i64>(1)?)?,
                     name: r.get(2)?,
                 })
             })?;
@@ -1281,6 +1998,16 @@ impl MetaStore {
         Ok(c as u64)
     }
 
+    pub fn max_player_id(&self) -> Result<u64> {
+        let conn = self.conn();
+        let m: i64 = conn.query_row(
+            "SELECT COALESCE(MAX(player_id), 0) FROM players",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(m.max(0) as u64)
+    }
+
     /// Fast count of players with live hands (`player_summary` excludes tombstoned / purged players).
     pub fn count_live_players(&self, has_live_hands: bool) -> Result<u64> {
         if !has_live_hands {
@@ -1293,6 +2020,54 @@ impl MetaStore {
             }
         }
         self.count_players()
+    }
+
+    /// Return all registered `player_id` values from SQLite without loading player names.
+    pub fn list_all_player_ids(&self) -> Result<Vec<u64>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare("SELECT player_id FROM players")?;
+        let rows = stmt.query_map([], |r| Ok(r.get::<_, i64>(0)? as u64))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Return all registered `(player_id, room_id)` pairs from SQLite without loading player names.
+    pub fn list_player_rooms(&self) -> Result<Vec<(u64, u8)>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare("SELECT player_id, room_id FROM players")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                checked_sqlite_player_id(0, r.get::<_, i64>(0)?)?,
+                checked_sqlite_room_id(1, r.get::<_, i64>(1)?)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Return all registered `(player_id, room_id, xxhash_name)` triples from SQLite
+    /// without retaining full name strings in RAM.
+    pub fn list_player_rooms_and_name_hashes(&self) -> Result<Vec<(u64, u8, u64)>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare("SELECT player_id, room_id, name FROM players")?;
+        let rows = stmt.query_map([], |r| {
+            let pid = checked_sqlite_player_id(0, r.get::<_, i64>(0)?)?;
+            let rid = checked_sqlite_room_id(1, r.get::<_, i64>(1)?)?;
+            let name: String = r.get(2)?;
+            let name_hash = xxhash_rust::xxh3::xxh3_64(name.as_bytes());
+            Ok((pid, rid, name_hash))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
     }
 
     pub fn count_uploads(&self) -> Result<(u64, u64)> {
@@ -1370,6 +2145,7 @@ impl MetaStore {
             alias_id: id,
             name: name.to_string(),
             members_json: members_json.to_string(),
+            folder: String::new(),
             created_at: now,
         })
     }
@@ -1385,6 +2161,7 @@ impl MetaStore {
                         alias_id: r.get(0)?,
                         name: r.get(1)?,
                         members_json: r.get(2)?,
+                        folder: String::new(),
                         created_at: r.get(3)?,
                     })
                 },
@@ -1404,6 +2181,7 @@ impl MetaStore {
                         alias_id: r.get(0)?,
                         name: r.get(1)?,
                         members_json: r.get(2)?,
+                        folder: String::new(),
                         created_at: r.get(3)?,
                     })
                 },
@@ -1421,6 +2199,7 @@ impl MetaStore {
                 alias_id: r.get(0)?,
                 name: r.get(1)?,
                 members_json: r.get(2)?,
+                folder: String::new(),
                 created_at: r.get(3)?,
             })
         })?;
@@ -1459,12 +2238,39 @@ impl MetaStore {
         membership_hash: &str,
         members_json: &str,
     ) -> Result<CohortRecord> {
+        self.create_cohort_in_folder(name, mode, rule_json, membership_hash, members_json, "")
+    }
+
+    pub fn create_cohort_in_folder(
+        &mut self,
+        name: &str,
+        mode: &str,
+        rule_json: &str,
+        membership_hash: &str,
+        members_json: &str,
+        folder: &str,
+    ) -> Result<CohortRecord> {
+        let norm_folder = crate::config_store::normalize_folder_path(folder);
+        if !norm_folder.is_empty() {
+            let _ = self.create_cohort_folder(&norm_folder);
+        }
+        let member_count = count_json_u64_array(members_json) as i64;
         let conn = self.conn();
         let now = now_unix_secs();
         conn.execute(
-            "INSERT INTO cohorts (name, mode, rule_json, membership_hash, members_json, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![name, mode, rule_json, membership_hash, members_json, now],
+            "INSERT INTO cohorts (
+                name, mode, rule_json, membership_hash, members_json, member_count, folder, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                name,
+                mode,
+                rule_json,
+                membership_hash,
+                members_json,
+                member_count,
+                norm_folder,
+                now
+            ],
         )?;
         let id = conn.last_insert_rowid();
         Ok(CohortRecord {
@@ -1474,48 +2280,148 @@ impl MetaStore {
             rule_json: rule_json.to_string(),
             membership_hash: membership_hash.to_string(),
             members_json: members_json.to_string(),
+            folder: norm_folder,
             created_at: now,
         })
     }
 
     pub fn get_cohort(&self, cohort_id: i64) -> Result<Option<CohortRecord>> {
         let conn = self.conn();
-        conn
-            .query_row(
-                "SELECT cohort_id, name, mode, rule_json, membership_hash, members_json, created_at
-                 FROM cohorts WHERE cohort_id = ?1",
-                params![cohort_id],
-                map_cohort_row,
-            )
+        let folder_expr = if self.has_cohorts_folder_col {
+            "folder"
+        } else {
+            "'' AS folder"
+        };
+        let sql = format!(
+            "SELECT cohort_id, name, mode, rule_json, membership_hash, members_json, {folder_expr}, created_at
+             FROM cohorts WHERE cohort_id = ?1"
+        );
+        conn.query_row(&sql, params![cohort_id], map_cohort_row)
             .optional()
             .map_err(StorageError::Sqlite)
     }
 
     pub fn get_cohort_by_name(&self, name: &str) -> Result<Option<CohortRecord>> {
         let conn = self.conn();
-        conn
-            .query_row(
-                "SELECT cohort_id, name, mode, rule_json, membership_hash, members_json, created_at
-                 FROM cohorts WHERE name = ?1",
-                params![name],
-                map_cohort_row,
-            )
+        let folder_expr = if self.has_cohorts_folder_col {
+            "folder"
+        } else {
+            "'' AS folder"
+        };
+        let sql = format!(
+            "SELECT cohort_id, name, mode, rule_json, membership_hash, members_json, {folder_expr}, created_at
+             FROM cohorts WHERE name = ?1"
+        );
+        conn.query_row(&sql, params![name], map_cohort_row)
             .optional()
             .map_err(StorageError::Sqlite)
     }
 
     pub fn list_cohorts(&self) -> Result<Vec<CohortRecord>> {
         let conn = self.conn();
-        let mut stmt = conn.prepare(
-            "SELECT cohort_id, name, mode, rule_json, membership_hash, members_json, created_at
-             FROM cohorts ORDER BY name",
-        )?;
+        let folder_expr = if self.has_cohorts_folder_col {
+            "folder"
+        } else {
+            "'' AS folder"
+        };
+        let sql = format!(
+            "SELECT cohort_id, name, mode, rule_json, membership_hash, members_json, {folder_expr}, created_at
+             FROM cohorts ORDER BY name"
+        );
+        let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map([], map_cohort_row)?;
         let mut out = Vec::new();
         for r in rows {
             out.push(r?);
         }
         Ok(out)
+    }
+
+    /// Lightweight metadata-only cohort listing (skips reading/parsing `members_json` unless needed).
+    pub fn list_cohort_summaries(&self) -> Result<Vec<CohortSummaryRecord>> {
+        let conn = self.conn();
+        let folder_expr = if self.has_cohorts_folder_col {
+            "folder"
+        } else {
+            "'' AS folder"
+        };
+        if self.has_cohorts_member_count_col {
+            let sql = format!(
+                "SELECT cohort_id, name, mode, rule_json, membership_hash, member_count, {folder_expr}, created_at
+                 FROM cohorts ORDER BY name"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, i64>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, i64>(7)?,
+                ))
+            })?;
+            let mut out = Vec::new();
+            let mut unresolved_ids = Vec::new();
+            for row in rows {
+                let (cohort_id, name, mode, rule_json, membership_hash, raw_cnt, folder, created_at) = row?;
+                if raw_cnt < 0 {
+                    unresolved_ids.push(cohort_id);
+                }
+                out.push(CohortSummaryRecord {
+                    cohort_id,
+                    name,
+                    mode,
+                    rule_json,
+                    membership_hash,
+                    member_count: raw_cnt.max(0) as usize,
+                    folder,
+                    created_at,
+                });
+            }
+            if !unresolved_ids.is_empty() {
+                let mut counts: HashMap<i64, usize> = HashMap::new();
+                let mut stmt = conn.prepare("SELECT members_json FROM cohorts WHERE cohort_id = ?1")?;
+                for cid in unresolved_ids {
+                    if let Some(mj) = stmt
+                        .query_row(params![cid], |r| r.get::<_, String>(0))
+                        .optional()?
+                    {
+                        counts.insert(cid, count_json_u64_array(&mj));
+                    }
+                }
+                for item in &mut out {
+                    if let Some(&cnt) = counts.get(&item.cohort_id) {
+                        item.member_count = cnt;
+                    }
+                }
+            }
+            Ok(out)
+        } else {
+            let sql = format!(
+                "SELECT cohort_id, name, mode, rule_json, membership_hash, members_json, {folder_expr}, created_at
+                 FROM cohorts ORDER BY name"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map([], map_cohort_row)?;
+            let mut out = Vec::new();
+            for row in rows {
+                let rec = row?;
+                out.push(CohortSummaryRecord {
+                    cohort_id: rec.cohort_id,
+                    name: rec.name,
+                    mode: rec.mode,
+                    rule_json: rec.rule_json,
+                    membership_hash: rec.membership_hash,
+                    member_count: count_json_u64_array(&rec.members_json),
+                    folder: rec.folder,
+                    created_at: rec.created_at,
+                });
+            }
+            Ok(out)
+        }
     }
 
     pub fn update_cohort(
@@ -1527,13 +2433,53 @@ impl MetaStore {
         membership_hash: &str,
         members_json: &str,
     ) -> Result<bool> {
+        self.update_cohort_in_folder(
+            cohort_id,
+            name,
+            mode,
+            rule_json,
+            membership_hash,
+            members_json,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_cohort_in_folder(
+        &mut self,
+        cohort_id: i64,
+        name: &str,
+        mode: &str,
+        rule_json: &str,
+        membership_hash: &str,
+        members_json: &str,
+        folder: Option<&str>,
+    ) -> Result<bool> {
+        let norm_folder = folder.map(crate::config_store::normalize_folder_path);
+        if let Some(ref nf) = norm_folder {
+            if !nf.is_empty() {
+                let _ = self.create_cohort_folder(nf);
+            }
+        }
+        let member_count = count_json_u64_array(members_json) as i64;
         let conn = self.conn();
-        let changed = conn.execute(
-            "UPDATE cohorts
-             SET name = ?1, mode = ?2, rule_json = ?3, membership_hash = ?4, members_json = ?5
-             WHERE cohort_id = ?6",
-            params![name, mode, rule_json, membership_hash, members_json, cohort_id],
-        )?;
+        let changed = if let Some(ref nf) = norm_folder {
+            conn.execute(
+                "UPDATE cohorts
+                 SET name = ?1, mode = ?2, rule_json = ?3, membership_hash = ?4, members_json = ?5,
+                     member_count = ?6, folder = ?7
+                 WHERE cohort_id = ?8",
+                params![name, mode, rule_json, membership_hash, members_json, member_count, nf, cohort_id],
+            )?
+        } else {
+            conn.execute(
+                "UPDATE cohorts
+                 SET name = ?1, mode = ?2, rule_json = ?3, membership_hash = ?4, members_json = ?5,
+                     member_count = ?6
+                 WHERE cohort_id = ?7",
+                params![name, mode, rule_json, membership_hash, members_json, member_count, cohort_id],
+            )?
+        };
         Ok(changed > 0)
     }
 
@@ -1542,6 +2488,45 @@ impl MetaStore {
         let changed = conn
             .execute("DELETE FROM cohorts WHERE cohort_id = ?1", params![cohort_id])?;
         Ok(changed > 0)
+    }
+
+    pub fn delete_cohorts_batch(&mut self, cohort_ids: &[i64]) -> Result<usize> {
+        if cohort_ids.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let mut deleted = 0usize;
+        {
+            let mut stmt = tx.prepare_cached("DELETE FROM cohorts WHERE cohort_id = ?1")?;
+            for &cid in cohort_ids {
+                deleted += stmt.execute(params![cid])?;
+            }
+        }
+        tx.commit()?;
+        Ok(deleted)
+    }
+
+    pub fn set_cohorts_folder_batch(&mut self, cohort_ids: &[i64], folder: &str) -> Result<usize> {
+        if cohort_ids.is_empty() {
+            return Ok(0);
+        }
+        let norm = crate::config_store::normalize_folder_path(folder);
+        if !norm.is_empty() {
+            let _ = self.create_cohort_folder(&norm);
+        }
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let mut updated = 0usize;
+        {
+            let mut stmt =
+                tx.prepare_cached("UPDATE cohorts SET folder = ?1 WHERE cohort_id = ?2")?;
+            for &cid in cohort_ids {
+                updated += stmt.execute(params![norm, cid])?;
+            }
+        }
+        tx.commit()?;
+        Ok(updated)
     }
 
     // -------------------------------------------------------------------------
@@ -1612,6 +2597,51 @@ impl MetaStore {
             let rows = stmt.query_map([], map_mark_row)?;
             for r in rows {
                 out.push(r?);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn player_mark_ci_fallback_allowed(&self, room_id: u8, name: &str) -> Result<bool> {
+        if !name.is_ascii() {
+            return Ok(false);
+        }
+        let conn = self.conn();
+        let (ci_count, exact_exists): (i64, i64) = conn.query_row(
+            "SELECT COUNT(*), COALESCE(MAX(CASE WHEN name = ?1 THEN 1 ELSE 0 END), 0)
+             FROM players WHERE name = ?1 COLLATE NOCASE AND room_id = ?2",
+            params![name, room_id as i64],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        Ok(exact_exists == 0 && ci_count <= 1)
+    }
+
+    pub fn get_player_marks_for_players(
+        &self,
+        pairs: &[(u8, String)],
+    ) -> Result<Vec<PlayerMarkRecord>> {
+        if pairs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut unique: Vec<(u8, &str)> = Vec::with_capacity(pairs.len());
+        let mut seen: HashSet<(u8, &str)> = HashSet::with_capacity(pairs.len());
+        for (rid, name) in pairs {
+            if seen.insert((*rid, name.as_str())) {
+                unique.push((*rid, name.as_str()));
+            }
+        }
+        let conn = self.conn();
+        let mut stmt = conn.prepare_cached(
+            "SELECT room_id, player_name, mark, note, updated_at
+             FROM player_marks WHERE room_id = ?1 AND player_name = ?2",
+        )?;
+        let mut out = Vec::new();
+        for (rid, name) in unique {
+            if let Some(rec) = stmt
+                .query_row(params![rid as i64, name], map_mark_row)
+                .optional()?
+            {
+                out.push(rec);
             }
         }
         Ok(out)
@@ -1821,6 +2851,17 @@ impl MetaStore {
         note: Option<&str>,
         folder_id: Option<Option<i64>>,
     ) -> Result<HandBookmarkRecord> {
+        self.upsert_hand_bookmark_with_dedup(hand_uid, 0, target_player_id, note, folder_id)
+    }
+
+    pub fn upsert_hand_bookmark_with_dedup(
+        &mut self,
+        hand_uid: u64,
+        dedup_key: u64,
+        target_player_id: Option<u64>,
+        note: Option<&str>,
+        folder_id: Option<Option<i64>>,
+    ) -> Result<HandBookmarkRecord> {
         if let Some(Some(fid)) = folder_id {
             if self.get_hand_bookmark_folder(fid)?.is_none() {
                 return Err(StorageError::NotFound(format!(
@@ -1835,27 +2876,174 @@ impl MetaStore {
         let folder_val = folder_id.flatten();
         {
             let conn = self.conn();
-            conn.execute(
-                "INSERT INTO hand_bookmarks (hand_uid, target_player_id, note, folder_id, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?6, ?4, ?4)
-                 ON CONFLICT(hand_uid) DO UPDATE SET
-                     target_player_id = COALESCE(excluded.target_player_id, hand_bookmarks.target_player_id),
-                     note = CASE WHEN ?5 THEN excluded.note ELSE hand_bookmarks.note END,
-                     folder_id = CASE WHEN ?7 THEN excluded.folder_id ELSE hand_bookmarks.folder_id END,
-                     updated_at = excluded.updated_at",
-                params![
-                    hand_uid as i64,
-                    target_player_id.map(|p| p as i64),
-                    note_val,
-                    now,
-                    has_note,
-                    folder_val,
-                    update_folder,
-                ],
-            )?;
+            if self.has_hand_bookmarks_dedup_col {
+                conn.execute(
+                    "INSERT INTO hand_bookmarks (hand_uid, target_player_id, note, folder_id, dedup_key, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?6, ?8, ?4, ?4)
+                     ON CONFLICT(hand_uid) DO UPDATE SET
+                         target_player_id = COALESCE(excluded.target_player_id, hand_bookmarks.target_player_id),
+                         note = CASE WHEN ?5 THEN excluded.note ELSE hand_bookmarks.note END,
+                         folder_id = CASE WHEN ?7 THEN excluded.folder_id ELSE hand_bookmarks.folder_id END,
+                         dedup_key = CASE WHEN excluded.dedup_key != 0 THEN excluded.dedup_key ELSE hand_bookmarks.dedup_key END,
+                         updated_at = excluded.updated_at",
+                    params![
+                        hand_uid as i64,
+                        target_player_id.map(|p| p as i64),
+                        note_val,
+                        now,
+                        has_note,
+                        folder_val,
+                        update_folder,
+                        dedup_key as i64,
+                    ],
+                )?;
+            } else {
+                conn.execute(
+                    "INSERT INTO hand_bookmarks (hand_uid, target_player_id, note, folder_id, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?6, ?4, ?4)
+                     ON CONFLICT(hand_uid) DO UPDATE SET
+                         target_player_id = COALESCE(excluded.target_player_id, hand_bookmarks.target_player_id),
+                         note = CASE WHEN ?5 THEN excluded.note ELSE hand_bookmarks.note END,
+                         folder_id = CASE WHEN ?7 THEN excluded.folder_id ELSE hand_bookmarks.folder_id END,
+                         updated_at = excluded.updated_at",
+                    params![
+                        hand_uid as i64,
+                        target_player_id.map(|p| p as i64),
+                        note_val,
+                        now,
+                        has_note,
+                        folder_val,
+                        update_folder,
+                    ],
+                )?;
+            }
         }
         self.get_hand_bookmark(hand_uid)?
             .ok_or_else(|| StorageError::Sqlite(rusqlite::Error::QueryReturnedNoRows))
+    }
+
+    pub fn has_hand_bookmarks_with_dedup(&self) -> Result<bool> {
+        if !self.has_hand_bookmarks_table || !self.has_hand_bookmarks_dedup_col {
+            return Ok(false);
+        }
+        let has: i64 = self.conn().query_row(
+            "SELECT EXISTS(SELECT 1 FROM hand_bookmarks WHERE dedup_key != 0 LIMIT 1)",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(has != 0)
+    }
+
+    pub fn list_hand_bookmark_uids_missing_dedup(&self) -> Result<Vec<u64>> {
+        if !self.has_hand_bookmarks_table || !self.has_hand_bookmarks_dedup_col {
+            return Ok(Vec::new());
+        }
+        let conn = self.conn();
+        let mut stmt = conn.prepare("SELECT hand_uid FROM hand_bookmarks WHERE dedup_key = 0")?;
+        let rows = stmt.query_map([], |r| r.get::<_, i64>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?.max(0) as u64);
+        }
+        Ok(out)
+    }
+
+    pub fn backfill_hand_bookmarks_dedup(&mut self, pairs: &[(u64, u64)]) -> Result<usize> {
+        if pairs.is_empty() || !self.has_hand_bookmarks_table || !self.has_hand_bookmarks_dedup_col {
+            return Ok(0);
+        }
+        let conn = self.conn();
+        let tx = conn.unchecked_transaction()?;
+        let mut updated = 0usize;
+        {
+            let mut stmt = tx.prepare_cached(
+                "UPDATE hand_bookmarks SET dedup_key = ?2 WHERE hand_uid = ?1 AND dedup_key = 0",
+            )?;
+            for &(hand_uid, dedup_key) in pairs {
+                if dedup_key != 0 {
+                    updated += stmt.execute(params![hand_uid as i64, dedup_key as i64])?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    /// Rebind bookmarked hands after upload rollback + re-import by matching `dedup_key`
+    /// to newly assigned `(dedup_key, new_hand_uid)` pairs in O(1) memory HashMap lookup.
+    pub fn rebind_hand_bookmarks_by_dedup(&mut self, entries: &[(u64, u64)]) -> Result<usize> {
+        if entries.is_empty()
+            || !self.has_hand_bookmarks_table
+            || !self.has_hand_bookmarks_dedup_col
+        {
+            return Ok(0);
+        }
+        let conn = self.conn();
+        let tx = conn.unchecked_transaction()?;
+        let (mut existing_uids, mut by_dedup) = {
+            let mut stmt = tx.prepare("SELECT hand_uid, dedup_key FROM hand_bookmarks")?;
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?;
+            let mut uids = std::collections::HashSet::new();
+            let mut map: std::collections::HashMap<u64, Vec<u64>> =
+                std::collections::HashMap::new();
+            for row in rows {
+                let (uid_i, dk_i) = row?;
+                let uid = uid_i.max(0) as u64;
+                let dk = dk_i as u64;
+                uids.insert(uid);
+                if dk != 0 {
+                    map.entry(dk).or_default().push(uid);
+                }
+            }
+            (uids, map)
+        };
+        if by_dedup.is_empty() {
+            return Ok(0);
+        }
+
+        let mut rebound = 0usize;
+        {
+            let mut rebind_stmt = tx.prepare_cached(
+                "UPDATE hand_bookmarks SET hand_uid = ?1 WHERE hand_uid = ?2",
+            )?;
+            let mut merge_stmt = tx.prepare_cached(
+                "UPDATE hand_bookmarks AS target
+                 SET note = CASE WHEN target.note = '' THEN src.note ELSE target.note END,
+                     target_player_id = COALESCE(target.target_player_id, src.target_player_id),
+                     folder_id = COALESCE(target.folder_id, src.folder_id),
+                     updated_at = MAX(target.updated_at, src.updated_at)
+                 FROM hand_bookmarks AS src
+                 WHERE target.hand_uid = ?1 AND src.hand_uid = ?2",
+            )?;
+            let mut delete_stmt =
+                tx.prepare_cached("DELETE FROM hand_bookmarks WHERE hand_uid = ?1")?;
+
+            for &(dk, new_uid) in entries {
+                if dk == 0 || new_uid == 0 {
+                    continue;
+                }
+                let Some(old_uids) = by_dedup.remove(&dk) else {
+                    continue;
+                };
+                for old_uid in old_uids {
+                    if old_uid == new_uid {
+                        continue;
+                    }
+                    if existing_uids.insert(new_uid) {
+                        rebind_stmt.execute(params![new_uid as i64, old_uid as i64])?;
+                        existing_uids.remove(&old_uid);
+                        rebound += 1;
+                    } else {
+                        merge_stmt.execute(params![new_uid as i64, old_uid as i64])?;
+                        delete_stmt.execute(params![old_uid as i64])?;
+                        existing_uids.remove(&old_uid);
+                        rebound += 1;
+                    }
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(rebound)
     }
 
     pub fn get_hand_bookmark(&self, hand_uid: u64) -> Result<Option<HandBookmarkRecord>> {
@@ -1863,12 +3051,26 @@ impl MetaStore {
             return Ok(None);
         }
         let conn = self.conn();
-        let sql = if self.has_hand_bookmarks_folder_col {
-            "SELECT hand_uid, target_player_id, note, folder_id, created_at, updated_at
-             FROM hand_bookmarks WHERE hand_uid = ?1"
-        } else {
-            "SELECT hand_uid, target_player_id, note, NULL AS folder_id, created_at, updated_at
-             FROM hand_bookmarks WHERE hand_uid = ?1"
+        let sql = match (
+            self.has_hand_bookmarks_folder_col,
+            self.has_hand_bookmarks_dedup_col,
+        ) {
+            (true, true) => {
+                "SELECT hand_uid, target_player_id, note, folder_id, created_at, updated_at, dedup_key
+                 FROM hand_bookmarks WHERE hand_uid = ?1"
+            }
+            (true, false) => {
+                "SELECT hand_uid, target_player_id, note, folder_id, created_at, updated_at, 0 AS dedup_key
+                 FROM hand_bookmarks WHERE hand_uid = ?1"
+            }
+            (false, true) => {
+                "SELECT hand_uid, target_player_id, note, NULL AS folder_id, created_at, updated_at, dedup_key
+                 FROM hand_bookmarks WHERE hand_uid = ?1"
+            }
+            (false, false) => {
+                "SELECT hand_uid, target_player_id, note, NULL AS folder_id, created_at, updated_at, 0 AS dedup_key
+                 FROM hand_bookmarks WHERE hand_uid = ?1"
+            }
         };
         conn.query_row(sql, params![hand_uid as i64], map_hand_bookmark_row)
             .optional()
@@ -1880,14 +3082,30 @@ impl MetaStore {
             return Ok(Vec::new());
         }
         let conn = self.conn();
-        let sql = if self.has_hand_bookmarks_folder_col {
-            "SELECT hand_uid, target_player_id, note, folder_id, created_at, updated_at
-             FROM hand_bookmarks
-             ORDER BY created_at DESC, hand_uid DESC"
-        } else {
-            "SELECT hand_uid, target_player_id, note, NULL AS folder_id, created_at, updated_at
-             FROM hand_bookmarks
-             ORDER BY created_at DESC, hand_uid DESC"
+        let sql = match (
+            self.has_hand_bookmarks_folder_col,
+            self.has_hand_bookmarks_dedup_col,
+        ) {
+            (true, true) => {
+                "SELECT hand_uid, target_player_id, note, folder_id, created_at, updated_at, dedup_key
+                 FROM hand_bookmarks
+                 ORDER BY created_at DESC, hand_uid DESC"
+            }
+            (true, false) => {
+                "SELECT hand_uid, target_player_id, note, folder_id, created_at, updated_at, 0 AS dedup_key
+                 FROM hand_bookmarks
+                 ORDER BY created_at DESC, hand_uid DESC"
+            }
+            (false, true) => {
+                "SELECT hand_uid, target_player_id, note, NULL AS folder_id, created_at, updated_at, dedup_key
+                 FROM hand_bookmarks
+                 ORDER BY created_at DESC, hand_uid DESC"
+            }
+            (false, false) => {
+                "SELECT hand_uid, target_player_id, note, NULL AS folder_id, created_at, updated_at, 0 AS dedup_key
+                 FROM hand_bookmarks
+                 ORDER BY created_at DESC, hand_uid DESC"
+            }
         };
         let mut stmt = conn.prepare(sql)?;
         let rows = stmt.query_map([], map_hand_bookmark_row)?;
@@ -2244,15 +3462,21 @@ impl MetaStore {
         }
     }
 
-    pub fn list_research_runs(
+    fn list_research_runs_inner(
         &self,
         kind: Option<&str>,
         limit: usize,
         offset: usize,
+        include_payload: bool,
     ) -> Result<Vec<ResearchRunRecord>> {
         let conn = self.conn();
         let limit_i64 = limit.min(i64::MAX as usize) as i64;
         let offset_i64 = offset.min(i64::MAX as usize) as i64;
+        let payload_expr = if include_payload {
+            "payload_json"
+        } else {
+            "'' AS payload_json"
+        };
         let folder_expr = if self.has_research_folder_col {
             "folder"
         } else {
@@ -2261,7 +3485,7 @@ impl MetaStore {
         let mut out = Vec::new();
         if let Some(k) = kind {
             let sql = format!(
-                "SELECT run_id, title, kind, script_path, script_hash, params_json, payload_json, {folder_expr}, created_at
+                "SELECT run_id, title, kind, script_path, script_hash, params_json, {payload_expr}, {folder_expr}, created_at
                  FROM research_runs WHERE kind = ?1
                  ORDER BY created_at DESC, run_id DESC LIMIT ?2 OFFSET ?3"
             );
@@ -2272,7 +3496,7 @@ impl MetaStore {
             }
         } else {
             let sql = format!(
-                "SELECT run_id, title, kind, script_path, script_hash, params_json, payload_json, {folder_expr}, created_at
+                "SELECT run_id, title, kind, script_path, script_hash, params_json, {payload_expr}, {folder_expr}, created_at
                  FROM research_runs
                  ORDER BY created_at DESC, run_id DESC LIMIT ?1 OFFSET ?2"
             );
@@ -2283,6 +3507,25 @@ impl MetaStore {
             }
         }
         Ok(out)
+    }
+
+    pub fn list_research_runs(
+        &self,
+        kind: Option<&str>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<ResearchRunRecord>> {
+        self.list_research_runs_inner(kind, limit, offset, true)
+    }
+
+    /// List research run metadata without deserializing large `payload_json` blobs from SQLite.
+    pub fn list_research_run_summaries(
+        &self,
+        kind: Option<&str>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<ResearchRunRecord>> {
+        self.list_research_runs_inner(kind, limit, offset, false)
     }
 
     pub fn update_research_run(
@@ -2355,10 +3598,158 @@ impl MetaStore {
         self.write_db_setting_conn(&conn, key, val)
     }
 
-    pub fn list_research_run_folders(&self) -> Result<Vec<String>> {
+    pub fn get_summary_generation(&self) -> Result<Option<u64>> {
+        Ok(self
+            .get_db_setting(SETTING_SUMMARY_MANIFEST_GEN)?
+            .and_then(|s| s.trim().parse::<u64>().ok()))
+    }
+
+    pub fn set_summary_generation(&self, generation: u64) -> Result<()> {
+        if !self.has_db_settings_table {
+            return Ok(());
+        }
+        self.set_db_setting(SETTING_SUMMARY_MANIFEST_GEN, &generation.to_string())
+    }
+
+    fn write_summary_generation_tx(&self, tx: &Connection, generation: u64) -> Result<()> {
+        if !self.has_db_settings_table {
+            return Ok(());
+        }
+        self.write_db_setting_conn(tx, SETTING_SUMMARY_MANIFEST_GEN, &generation.to_string())
+    }
+
+    pub(crate) fn parse_ev_overlay_committed_setting(
+        raw: &str,
+        path: &Path,
+    ) -> Result<(u64, u64)> {
+        let trimmed = raw.trim();
+        let mut it = trimmed.split(':');
+        let (Some(g_str), Some(c_str), None) = (it.next(), it.next(), it.next()) else {
+            return Err(StorageError::Corrupt {
+                path: path.to_path_buf(),
+                detail: format!("malformed {} setting: {:?}", SETTING_EV_OVERLAY_COMMITTED, raw),
+            });
+        };
+        let Ok(manifest_gen) = g_str.parse::<u64>() else {
+            return Err(StorageError::Corrupt {
+                path: path.to_path_buf(),
+                detail: format!("malformed {} setting: {:?}", SETTING_EV_OVERLAY_COMMITTED, raw),
+            });
+        };
+        let Ok(cnt) = c_str.parse::<u64>() else {
+            return Err(StorageError::Corrupt {
+                path: path.to_path_buf(),
+                detail: format!("malformed {} setting: {:?}", SETTING_EV_OVERLAY_COMMITTED, raw),
+            });
+        };
+        Ok((manifest_gen, cnt))
+    }
+
+    pub fn get_ev_overlay_committed_for_gen(&self) -> Result<Option<(u64, u64)>> {
+        let Some(raw) = self.get_db_setting(SETTING_EV_OVERLAY_COMMITTED)? else {
+            return Ok(None);
+        };
+        Self::parse_ev_overlay_committed_setting(&raw, Path::new("meta.sqlite")).map(Some)
+    }
+
+    pub(crate) fn debug_drop_player_summary_for_test(&self) -> Result<()> {
+        let conn = self.conn();
+        conn.execute("DROP TABLE IF EXISTS player_summary", [])?;
+        drop(conn);
+        self.invalidate_player_summary_count();
+        Ok(())
+    }
+
+    pub(crate) fn debug_drop_players_for_test(&self) -> Result<()> {
+        let conn = self.conn();
+        conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
+        let drop_res = conn.execute("DROP TABLE IF EXISTS players", []);
+        let fk_res = conn.execute_batch("PRAGMA foreign_keys = ON;");
+        drop_res?;
+        fk_res?;
+        Ok(())
+    }
+
+    pub(crate) fn get_summary_dirty_flag(&self) -> Result<bool> {
+        if !self.has_db_settings_table {
+            return Ok(false);
+        }
+        Ok(self
+            .get_db_setting(SETTING_SUMMARY_DIRTY)?
+            .is_some_and(|v| v.trim() == "1"))
+    }
+
+    pub(crate) fn set_summary_dirty_flag(&mut self, dirty: bool) -> Result<()> {
+        if !self.has_db_settings_table {
+            return Ok(());
+        }
+        if dirty {
+            self.set_db_setting(SETTING_SUMMARY_DIRTY, "1")
+        } else {
+            let conn = self.conn();
+            conn.execute(
+                "DELETE FROM db_settings WHERE key = ?1",
+                params![SETTING_SUMMARY_DIRTY],
+            )?;
+            Ok(())
+        }
+    }
+
+    pub(crate) fn set_ev_overlay_committed_for_gen(&self, manifest_gen: u64, cnt: u64) -> Result<()> {
+        if !self.has_db_settings_table {
+            return Ok(());
+        }
+        self.set_db_setting(SETTING_EV_OVERLAY_COMMITTED, &format!("{manifest_gen}:{cnt}"))
+    }
+
+    /// Atomically commit EV-backfill summary deltas (checking surviving hand counts), any unapplied-summary
+    /// dirty latch, and `SETTING_EV_OVERLAY_COMMITTED` in a single SQLite WAL transaction.
+    /// Returns `true` when any surviving EV check failed to match a `player_summary` row with `>= min_hands`.
+    pub(crate) fn apply_summary_deltas_and_ev_count(
+        &mut self,
+        ev_checks: &[(u64, PlayerSummaryDelta, u64)],
+        manifest_gen: u64,
+        ev_committed_cnt: u64,
+        mark_summary_dirty: bool,
+    ) -> Result<bool> {
+        if ev_checks.is_empty() && !mark_summary_dirty && !self.has_db_settings_table {
+            return Ok(false);
+        }
+        let mut had_unapplied = false;
+        {
+            let mut conn = self.conn();
+            let tx = conn.transaction()?;
+            if !ev_checks.is_empty() {
+                let unapplied = apply_ev_adjustments_with_min_hands_tx(&tx, ev_checks)?;
+                had_unapplied = !unapplied.is_empty();
+            }
+            if self.has_db_settings_table {
+                if mark_summary_dirty || had_unapplied {
+                    self.write_db_setting_conn(&tx, SETTING_SUMMARY_DIRTY, "1")?;
+                }
+                self.write_db_setting_conn(
+                    &tx,
+                    SETTING_EV_OVERLAY_COMMITTED,
+                    &format!("{manifest_gen}:{ev_committed_cnt}"),
+                )?;
+            }
+            tx.commit()?;
+        }
+        if !ev_checks.is_empty() {
+            self.invalidate_player_summary_count();
+        }
+        Ok(had_unapplied)
+    }
+
+    fn list_db_folders_for(
+        &self,
+        setting_key: &str,
+        table: &str,
+        has_col: bool,
+    ) -> Result<Vec<String>> {
         let conn = self.conn();
         let mut set = std::collections::BTreeSet::new();
-        if let Some(raw) = self.read_db_setting_conn(&conn, "research_run_folders_json")? {
+        if let Some(raw) = self.read_db_setting_conn(&conn, setting_key)? {
             if let Ok(list) = serde_json::from_str::<Vec<String>>(&raw) {
                 for f in list {
                     let norm = crate::config_store::normalize_folder_path(&f);
@@ -2368,8 +3759,9 @@ impl MetaStore {
                 }
             }
         }
-        if self.has_research_folder_col {
-            let mut stmt = conn.prepare("SELECT DISTINCT folder FROM research_runs WHERE folder != ''")?;
+        if has_col {
+            let sql = format!("SELECT DISTINCT folder FROM {table} WHERE folder != ''");
+            let mut stmt = conn.prepare(&sql)?;
             let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
             for r in rows {
                 let norm = crate::config_store::normalize_folder_path(&r?);
@@ -2381,56 +3773,69 @@ impl MetaStore {
         Ok(set.into_iter().collect())
     }
 
-    pub fn create_research_run_folder(&self, folder: &str) -> Result<Vec<String>> {
+    fn create_db_folder_for(
+        &self,
+        setting_key: &str,
+        table: &str,
+        has_col: bool,
+        folder: &str,
+    ) -> Result<Vec<String>> {
         let norm = crate::config_store::normalize_folder_path(folder);
-        let mut set: std::collections::BTreeSet<String> =
-            self.list_research_run_folders()?.into_iter().collect();
+        let mut set: std::collections::BTreeSet<String> = self
+            .list_db_folders_for(setting_key, table, has_col)?
+            .into_iter()
+            .collect();
         for anc in crate::config_store::folder_ancestors(&norm) {
             set.insert(anc);
         }
         let out: Vec<String> = set.into_iter().collect();
         let json = serde_json::to_string(&out)?;
         let conn = self.conn();
-        self.write_db_setting_conn(&conn, "research_run_folders_json", &json)?;
+        self.write_db_setting_conn(&conn, setting_key, &json)?;
         Ok(out)
     }
 
-    pub fn rename_research_run_folder(
+    fn rename_db_folder_for(
         &self,
+        setting_key: &str,
+        table: &str,
+        id_col: &str,
+        has_col: bool,
         old_folder: &str,
         new_folder: &str,
     ) -> Result<Vec<String>> {
         let old_norm = crate::config_store::normalize_folder_path(old_folder);
         let new_norm = crate::config_store::normalize_folder_path(new_folder);
         if old_norm.is_empty() || new_norm.is_empty() || old_norm == new_norm {
-            return self.list_research_run_folders();
+            return self.list_db_folders_for(setting_key, table, has_col);
         }
         {
             let mut conn = self.conn();
             let tx = conn.transaction()?;
-            let rows: Vec<(i64, String)> = {
-                let mut stmt = tx
-                    .prepare("SELECT run_id, folder FROM research_runs WHERE folder != ''")?;
-                let mapped = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
-                let mut acc = Vec::new();
-                for row in mapped {
-                    acc.push(row?);
-                }
-                acc
-            };
-            for (rid, f) in rows {
-                let fn_norm = crate::config_store::normalize_folder_path(&f);
-                if let Some(updated) =
-                    crate::config_store::remap_folder_prefix(&fn_norm, &old_norm, &new_norm)
-                {
-                    tx.execute(
-                        "UPDATE research_runs SET folder = ?1 WHERE run_id = ?2",
-                        params![updated, rid],
-                    )?;
+            if has_col {
+                let sel_sql = format!("SELECT {id_col}, folder FROM {table} WHERE folder != ''");
+                let upd_sql = format!("UPDATE {table} SET folder = ?1 WHERE {id_col} = ?2");
+                let rows: Vec<(i64, String)> = {
+                    let mut stmt = tx.prepare(&sel_sql)?;
+                    let mapped =
+                        stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+                    let mut acc = Vec::new();
+                    for row in mapped {
+                        acc.push(row?);
+                    }
+                    acc
+                };
+                for (rid, f) in rows {
+                    let fn_norm = crate::config_store::normalize_folder_path(&f);
+                    if let Some(updated) =
+                        crate::config_store::remap_folder_prefix(&fn_norm, &old_norm, &new_norm)
+                    {
+                        tx.execute(&upd_sql, params![updated, rid])?;
+                    }
                 }
             }
             let existing_saved: Vec<String> = self
-                .read_db_setting_conn(&tx, "research_run_folders_json")?
+                .read_db_setting_conn(&tx, setting_key)?
                 .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
                 .unwrap_or_default();
             let mut set = std::collections::BTreeSet::new();
@@ -2447,44 +3852,52 @@ impl MetaStore {
             }
             let out: Vec<String> = set.into_iter().collect();
             let json = serde_json::to_string(&out)?;
-            self.write_db_setting_conn(&tx, "research_run_folders_json", &json)?;
+            self.write_db_setting_conn(&tx, setting_key, &json)?;
             tx.commit()?;
         }
-        self.list_research_run_folders()
+        self.list_db_folders_for(setting_key, table, has_col)
     }
 
-    pub fn delete_research_run_folder(&self, folder: &str) -> Result<Vec<String>> {
+    fn delete_db_folder_for(
+        &self,
+        setting_key: &str,
+        table: &str,
+        id_col: &str,
+        has_col: bool,
+        folder: &str,
+    ) -> Result<Vec<String>> {
         let target = crate::config_store::normalize_folder_path(folder);
         if target.is_empty() {
-            return self.list_research_run_folders();
+            return self.list_db_folders_for(setting_key, table, has_col);
         }
         let parent = crate::config_store::parent_folder(&target);
         {
             let mut conn = self.conn();
             let tx = conn.transaction()?;
-            let rows: Vec<(i64, String)> = {
-                let mut stmt = tx
-                    .prepare("SELECT run_id, folder FROM research_runs WHERE folder != ''")?;
-                let mapped = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
-                let mut acc = Vec::new();
-                for row in mapped {
-                    acc.push(row?);
-                }
-                acc
-            };
-            for (rid, f) in rows {
-                let fn_norm = crate::config_store::normalize_folder_path(&f);
-                if let Some(updated) =
-                    crate::config_store::remap_folder_prefix(&fn_norm, &target, &parent)
-                {
-                    tx.execute(
-                        "UPDATE research_runs SET folder = ?1 WHERE run_id = ?2",
-                        params![updated, rid],
-                    )?;
+            if has_col {
+                let sel_sql = format!("SELECT {id_col}, folder FROM {table} WHERE folder != ''");
+                let upd_sql = format!("UPDATE {table} SET folder = ?1 WHERE {id_col} = ?2");
+                let rows: Vec<(i64, String)> = {
+                    let mut stmt = tx.prepare(&sel_sql)?;
+                    let mapped =
+                        stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+                    let mut acc = Vec::new();
+                    for row in mapped {
+                        acc.push(row?);
+                    }
+                    acc
+                };
+                for (rid, f) in rows {
+                    let fn_norm = crate::config_store::normalize_folder_path(&f);
+                    if let Some(updated) =
+                        crate::config_store::remap_folder_prefix(&fn_norm, &target, &parent)
+                    {
+                        tx.execute(&upd_sql, params![updated, rid])?;
+                    }
                 }
             }
             let existing_saved: Vec<String> = self
-                .read_db_setting_conn(&tx, "research_run_folders_json")?
+                .read_db_setting_conn(&tx, setting_key)?
                 .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
                 .unwrap_or_default();
             let mut set = std::collections::BTreeSet::new();
@@ -2501,15 +3914,160 @@ impl MetaStore {
             }
             let out: Vec<String> = set.into_iter().collect();
             let json = serde_json::to_string(&out)?;
-            self.write_db_setting_conn(&tx, "research_run_folders_json", &json)?;
+            self.write_db_setting_conn(&tx, setting_key, &json)?;
             tx.commit()?;
         }
-        self.list_research_run_folders()
+        self.list_db_folders_for(setting_key, table, has_col)
+    }
+
+    pub fn list_research_run_folders(&self) -> Result<Vec<String>> {
+        self.list_db_folders_for(
+            "research_run_folders_json",
+            "research_runs",
+            self.has_research_folder_col,
+        )
+    }
+
+    pub fn create_research_run_folder(&self, folder: &str) -> Result<Vec<String>> {
+        self.create_db_folder_for(
+            "research_run_folders_json",
+            "research_runs",
+            self.has_research_folder_col,
+            folder,
+        )
+    }
+
+    pub fn rename_research_run_folder(
+        &self,
+        old_folder: &str,
+        new_folder: &str,
+    ) -> Result<Vec<String>> {
+        self.rename_db_folder_for(
+            "research_run_folders_json",
+            "research_runs",
+            "run_id",
+            self.has_research_folder_col,
+            old_folder,
+            new_folder,
+        )
+    }
+
+    pub fn delete_research_run_folder(&self, folder: &str) -> Result<Vec<String>> {
+        self.delete_db_folder_for(
+            "research_run_folders_json",
+            "research_runs",
+            "run_id",
+            self.has_research_folder_col,
+            folder,
+        )
+    }
+
+    pub fn list_cohort_folders(&self) -> Result<Vec<String>> {
+        self.list_db_folders_for(
+            "cohort_folders_json",
+            "cohorts",
+            self.has_cohorts_folder_col,
+        )
+    }
+
+    pub fn create_cohort_folder(&self, folder: &str) -> Result<Vec<String>> {
+        self.create_db_folder_for(
+            "cohort_folders_json",
+            "cohorts",
+            self.has_cohorts_folder_col,
+            folder,
+        )
+    }
+
+    pub fn rename_cohort_folder(
+        &self,
+        old_folder: &str,
+        new_folder: &str,
+    ) -> Result<Vec<String>> {
+        self.rename_db_folder_for(
+            "cohort_folders_json",
+            "cohorts",
+            "cohort_id",
+            self.has_cohorts_folder_col,
+            old_folder,
+            new_folder,
+        )
+    }
+
+    pub fn delete_cohort_folder(&self, folder: &str) -> Result<Vec<String>> {
+        self.delete_db_folder_for(
+            "cohort_folders_json",
+            "cohorts",
+            "cohort_id",
+            self.has_cohorts_folder_col,
+            folder,
+        )
     }
 
     // -------------------------------------------------------------------------
     // Incremental `player_summary` Aggregates (O(log P) sorted player lists)
     // -------------------------------------------------------------------------
+
+    fn validate_players_id_bounds_conn(
+        conn: &Connection,
+        has_player_summary_table: bool,
+    ) -> Result<()> {
+        if let Some(pid) = conn
+            .query_row(
+                "SELECT player_id FROM players WHERE player_id <= 0 LIMIT 1",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+        {
+            return Err(StorageError::Corrupt {
+                path: std::path::PathBuf::from("meta.sqlite"),
+                detail: format!("meta.sqlite players has non-positive player_id {pid}"),
+            });
+        }
+        if let Some(rid) = conn
+            .query_row(
+                "SELECT room_id FROM players WHERE room_id < 0 LIMIT 1",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+        {
+            return Err(StorageError::Corrupt {
+                path: std::path::PathBuf::from("meta.sqlite"),
+                detail: format!("meta.sqlite players has out-of-range room_id {rid}"),
+            });
+        }
+        if let Some(rid) = conn
+            .query_row(
+                "SELECT room_id FROM players WHERE room_id > 255 LIMIT 1",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+        {
+            return Err(StorageError::Corrupt {
+                path: std::path::PathBuf::from("meta.sqlite"),
+                detail: format!("meta.sqlite players has out-of-range room_id {rid}"),
+            });
+        }
+        if has_player_summary_table {
+            if let Some(pid) = conn
+                .query_row(
+                    "SELECT player_id FROM player_summary WHERE player_id <= 0 LIMIT 1",
+                    [],
+                    |r| r.get::<_, i64>(0),
+                )
+                .optional()?
+            {
+                return Err(StorageError::Corrupt {
+                    path: std::path::PathBuf::from("meta.sqlite"),
+                    detail: format!("meta.sqlite player_summary has non-positive player_id {pid}"),
+                });
+            }
+        }
+        Ok(())
+    }
 
     fn has_player_summary_table_conn(conn: &Connection) -> Result<bool> {
         let found: Option<String> = conn
@@ -2532,6 +4090,40 @@ impl MetaStore {
 
     pub fn has_player_summary_table(&self) -> Result<bool> {
         Ok(self.has_player_summary_table)
+    }
+
+    /// Fail closed if any `player_summary` row references a `player_id` missing from `players`.
+    pub fn check_no_orphan_player_summaries(&self) -> Result<()> {
+        if !self.has_player_summary_table {
+            return Ok(());
+        }
+        let conn = self.conn();
+        if let Some((pid, rid_opt)) = conn
+            .query_row(
+                "SELECT ps.player_id, p.room_id
+                 FROM player_summary ps
+                 LEFT JOIN players p ON p.player_id = ps.player_id
+                 WHERE p.player_id IS NULL OR p.room_id IS NULL OR p.room_id < 1 OR p.room_id > ?1
+                 LIMIT 1",
+                [pd_model::Room::MAX_VALID_ID as i64],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?)),
+            )
+            .optional()?
+        {
+            let detail = match rid_opt {
+                None => format!(
+                    "corrupt player_summary: player_id {pid} missing from meta.sqlite::players"
+                ),
+                Some(rid) => format!(
+                    "corrupt player record: player_id {pid} has invalid room {rid}"
+                ),
+            };
+            return Err(StorageError::Corrupt {
+                path: std::path::PathBuf::from("meta.sqlite"),
+                detail,
+            });
+        }
+        Ok(())
     }
 
     pub fn count_player_summaries(&self) -> Result<u64> {
@@ -2562,28 +4154,106 @@ impl MetaStore {
         Ok(val)
     }
 
+    /// Apply signed deltas (positive for ingest, negative for rollback) to `player_summary` in one WAL transaction,
+    /// optionally recording `manifest_gen` atomically in `db_settings`.
+    /// Returns any EV/net-only (`hands == 0`) deltas whose `player_id` does not yet exist in SQLite
+    /// (for example because an earlier concurrent chunk/upload holds `hands > 0` in RAM).
+    pub fn apply_player_summary_deltas_with_gen_returning_unapplied(
+        &mut self,
+        deltas: &[(u64, PlayerSummaryDelta)],
+        manifest_gen: Option<u64>,
+    ) -> Result<Vec<(u64, PlayerSummaryDelta)>> {
+        if deltas.is_empty() && manifest_gen.is_none() {
+            return Ok(Vec::new());
+        }
+        let mut unapplied = Vec::new();
+        {
+            let mut conn = self.conn();
+            let tx = conn.transaction()?;
+            if !deltas.is_empty() {
+                unapplied = apply_summary_deltas_tx(&tx, deltas)?;
+            }
+            if !unapplied.is_empty() {
+                if self.has_db_settings_table {
+                    self.write_db_setting_conn(&tx, SETTING_SUMMARY_DIRTY, "1")?;
+                }
+            } else if let Some(g) = manifest_gen {
+                self.write_summary_generation_tx(&tx, g)?;
+            }
+            tx.commit()?;
+        }
+        if !deltas.is_empty() {
+            self.invalidate_player_summary_count();
+        }
+        Ok(unapplied)
+    }
+
+    /// Apply pre-existing-hand EV adjustments (checking existing `player_summary.hands >= min_hands`
+    /// BEFORE inserting newly ingested hands in the same chunk!) and new-hand deltas atomically.
+    /// Returns `(player_id, delta, deficit_hands)` for any pre-existing EV adjustment whose SQLite
+    /// `hands < min_hands`.
+    pub(crate) fn apply_ingest_summary_deltas_with_gen_returning_unapplied(
+        &mut self,
+        ev_checks: &[(u64, PlayerSummaryDelta, u64)],
+        hand_deltas: &[(u64, PlayerSummaryDelta)],
+        manifest_gen: Option<u64>,
+    ) -> Result<Vec<(u64, PlayerSummaryDelta, u64)>> {
+        if ev_checks.is_empty() && hand_deltas.is_empty() && manifest_gen.is_none() {
+            return Ok(Vec::new());
+        }
+        let mut unapplied = Vec::new();
+        {
+            let mut conn = self.conn();
+            let tx = conn.transaction()?;
+            if !ev_checks.is_empty() {
+                unapplied = apply_ev_adjustments_with_min_hands_tx(&tx, ev_checks)?;
+            }
+            if !hand_deltas.is_empty() {
+                let extra = apply_summary_deltas_tx(&tx, hand_deltas)?;
+                for (pid, d) in extra {
+                    unapplied.push((pid, d, 1));
+                }
+            }
+            if !unapplied.is_empty() {
+                if self.has_db_settings_table {
+                    self.write_db_setting_conn(&tx, SETTING_SUMMARY_DIRTY, "1")?;
+                }
+            } else if let Some(g) = manifest_gen {
+                self.write_summary_generation_tx(&tx, g)?;
+            }
+            tx.commit()?;
+        }
+        if !ev_checks.is_empty() || !hand_deltas.is_empty() {
+            self.invalidate_player_summary_count();
+        }
+        Ok(unapplied)
+    }
+
+    /// Apply signed deltas (positive for ingest, negative for rollback) to `player_summary` in one WAL transaction,
+    /// optionally recording `manifest_gen` atomically in `db_settings`.
+    pub fn apply_player_summary_deltas_with_gen(
+        &mut self,
+        deltas: &[(u64, PlayerSummaryDelta)],
+        manifest_gen: Option<u64>,
+    ) -> Result<()> {
+        let _ = self.apply_player_summary_deltas_with_gen_returning_unapplied(deltas, manifest_gen)?;
+        Ok(())
+    }
+
     /// Apply signed deltas (positive for ingest, negative for rollback) to `player_summary` in one WAL transaction.
     pub fn apply_player_summary_deltas(
         &mut self,
         deltas: &[(u64, PlayerSummaryDelta)],
     ) -> Result<()> {
-        if deltas.is_empty() {
-            return Ok(());
-        }
-        {
-            let mut conn = self.conn();
-            let tx = conn.transaction()?;
-            apply_summary_deltas_tx(&tx, deltas)?;
-            tx.commit()?;
-        }
-        self.invalidate_player_summary_count();
-        Ok(())
+        self.apply_player_summary_deltas_with_gen(deltas, None)
     }
 
-    /// Atomically replace the entire `player_summary` table from a full recomputation.
-    pub fn replace_all_player_summaries(
+    /// Atomically replace the entire `player_summary` table from a full recomputation,
+    /// optionally recording `manifest_gen` in the same SQLite transaction.
+    pub fn replace_all_player_summaries_with_gen(
         &mut self,
         rows: &[(u64, PlayerSummaryDelta)],
+        manifest_gen: Option<u64>,
     ) -> Result<u64> {
         let mut inserted = 0u64;
         {
@@ -2620,6 +4290,15 @@ impl MetaStore {
                     inserted += 1;
                 }
             }
+            if let Some(g) = manifest_gen {
+                self.write_summary_generation_tx(&tx, g)?;
+            }
+            if self.has_db_settings_table {
+                tx.execute(
+                    "DELETE FROM db_settings WHERE key = ?1",
+                    params![SETTING_SUMMARY_DIRTY],
+                )?;
+            }
             tx.commit()?;
         }
         {
@@ -2630,6 +4309,14 @@ impl MetaStore {
             *guard = Some(inserted);
         }
         Ok(inserted)
+    }
+
+    /// Atomically replace the entire `player_summary` table from a full recomputation.
+    pub fn replace_all_player_summaries(
+        &mut self,
+        rows: &[(u64, PlayerSummaryDelta)],
+    ) -> Result<u64> {
+        self.replace_all_player_summaries_with_gen(rows, None)
     }
 
     /// O(1) lookup of one player's cached summary stats.
@@ -2651,8 +4338,93 @@ impl MetaStore {
             .map_err(StorageError::Sqlite)
     }
 
+    /// Batch lookup of `player_summary` rows chunked cleanly within SQLite's bind limit.
+    pub fn get_player_summaries_batch(
+        &self,
+        player_ids: &[u64],
+    ) -> Result<HashMap<u64, PlayerSummaryRecord>> {
+        if !self.has_player_summary_table || player_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut uniq: Vec<u64> = player_ids.to_vec();
+        uniq.sort_unstable();
+        uniq.dedup();
+
+        const CHUNK: usize = 500;
+        let conn = self.conn();
+        let mut out = HashMap::with_capacity(uniq.len());
+        for chunk in uniq.chunks(CHUNK) {
+            let placeholders = (1..=chunk.len())
+                .map(|i| format!("?{i}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "SELECT player_id, hands, vpip_opps, vpip_count, pfr_count,
+                        three_bet_opps, three_bet_count, saw_flop_count,
+                        wtsd_count, wwsf_count, won_sd_count, net_bb_sum, ev_bb_sum
+                 FROM player_summary WHERE player_id IN ({placeholders})"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let params: Vec<rusqlite::types::Value> = chunk
+                .iter()
+                .map(|&pid| rusqlite::types::Value::Integer(pid as i64))
+                .collect();
+            let rows = stmt.query_map(
+                rusqlite::params_from_iter(params.iter()),
+                map_player_summary_record,
+            )?;
+            for r in rows {
+                let rec = r?;
+                out.insert(rec.player_id, rec);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Read every row from `player_summary` directly without joining `players` or truncating.
+    pub fn list_all_player_summaries_raw(&self) -> Result<Vec<PlayerSummaryRecord>> {
+        if !self.has_player_summary_table {
+            return Ok(Vec::new());
+        }
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT player_id, hands, vpip_opps, vpip_count, pfr_count,
+                    three_bet_opps, three_bet_count, saw_flop_count,
+                    wtsd_count, wwsf_count, won_sd_count, net_bb_sum, ev_bb_sum
+             FROM player_summary",
+        )?;
+        let rows = stmt.query_map([], map_player_summary_record)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Return all `player_id` values in `player_summary` meeting `hands >= min_hands` (no `JOIN`, no limit).
+    pub fn list_player_ids_by_min_hands(&self, min_hands: u64) -> Result<Vec<u64>> {
+        if !self.has_player_summary_table {
+            return Ok(Vec::new());
+        }
+        let conn = self.conn();
+        let mut stmt = conn.prepare("SELECT player_id FROM player_summary WHERE hands >= ?1")?;
+        let rows = stmt.query_map(params![min_hands as i64], |r| r.get::<_, i64>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            let pid = r?;
+            if pid > 0 {
+                out.push(pid as u64);
+            }
+        }
+        Ok(out)
+    }
+
     /// Fast indexed query & sort over `player_summary` joined with `players` (< 5 ms on 100,000+ players).
     pub fn query_player_summaries(&self, q: &PlayerSummaryQuery<'_>) -> Result<PlayerSummaryPage> {
+        {
+            let conn = self.conn();
+            Self::validate_players_id_bounds_conn(&conn, self.has_player_summary_table)?;
+        }
         if !self.has_player_summary_table {
             return Ok(PlayerSummaryPage {
                 total: 0,
@@ -2683,18 +4455,7 @@ impl MetaStore {
 
         // Fast-path when no room/name filter is present (avoids joining all rows for COUNT!)
         if q.room_id.is_none() && name_filter.is_none() {
-            let total: i64 = if min_hands == 0 {
-                self.count_player_summaries()? as i64
-            } else {
-                let conn = self.conn();
-                conn.query_row(
-                    "SELECT COUNT(*) FROM player_summary WHERE hands >= ?1",
-                    params![min_hands as i64],
-                    |r| r.get(0),
-                )?
-            };
             let conn = self.conn();
-
             let sql = if min_hands == 0 {
                 format!(
                     "SELECT ps.player_id, p.room_id, p.name,
@@ -2723,7 +4484,7 @@ impl MetaStore {
             };
 
             let mut stmt = conn.prepare(&sql)?;
-            let mut out = Vec::with_capacity(q.limit.min(total.max(0) as usize));
+            let mut out = Vec::with_capacity(q.limit.min(4096));
             if min_hands == 0 {
                 let rows = stmt.query_map(params![limit_i64, offset_i64], map_player_summary_row)?;
                 for r in rows {
@@ -2738,6 +4499,21 @@ impl MetaStore {
                     out.push(r?);
                 }
             }
+            drop(stmt);
+            drop(conn);
+
+            let total: i64 = if q.offset == 0 && out.len() < q.limit {
+                out.len() as i64
+            } else if min_hands == 0 {
+                self.count_player_summaries()? as i64
+            } else {
+                let conn = self.conn();
+                conn.query_row(
+                    "SELECT COUNT(*) FROM player_summary WHERE hands >= ?1",
+                    params![min_hands as i64],
+                    |r| r.get(0),
+                )?
+            };
             return Ok(PlayerSummaryPage {
                 total: total.max(0) as u64,
                 rows: out,
@@ -2772,20 +4548,10 @@ impl MetaStore {
         } else {
             format!("WHERE {}", where_parts.join(" AND "))
         };
+        let where_binds_len = bind_vals.len();
 
-        let count_sql = format!(
-            "SELECT COUNT(*) FROM player_summary ps
-             INNER JOIN players p ON p.player_id = ps.player_id
-             {where_sql}"
-        );
-        let total: i64 = conn.query_row(
-            &count_sql,
-            rusqlite::params_from_iter(bind_vals.iter()),
-            |r| r.get(0),
-        )?;
-
-        let lim_idx = bind_vals.len() + 1;
-        let off_idx = bind_vals.len() + 2;
+        let lim_idx = where_binds_len + 1;
+        let off_idx = where_binds_len + 2;
         let select_sql = format!(
             "SELECT ps.player_id, p.room_id, p.name,
                     ps.hands, ps.vpip_opps, ps.vpip_count, ps.pfr_count,
@@ -2806,10 +4572,24 @@ impl MetaStore {
             rusqlite::params_from_iter(bind_vals.iter()),
             map_player_summary_row,
         )?;
-        let mut out = Vec::with_capacity(q.limit.min(total.max(0) as usize));
+        let mut out = Vec::with_capacity(q.limit.min(4096));
         for r in rows {
             out.push(r?);
         }
+        let total: i64 = if q.offset == 0 && out.len() < q.limit {
+            out.len() as i64
+        } else {
+            let count_sql = format!(
+                "SELECT COUNT(*) FROM player_summary ps
+                 INNER JOIN players p ON p.player_id = ps.player_id
+                 {where_sql}"
+            );
+            conn.query_row(
+                &count_sql,
+                rusqlite::params_from_iter(bind_vals[..where_binds_len].iter()),
+                |r| r.get(0),
+            )?
+        };
         Ok(PlayerSummaryPage {
             total: total.max(0) as u64,
             rows: out,
@@ -2820,7 +4600,7 @@ impl MetaStore {
 fn apply_summary_deltas_tx(
     tx: &rusqlite::Transaction<'_>,
     deltas: &[(u64, PlayerSummaryDelta)],
-) -> Result<()> {
+) -> Result<Vec<(u64, PlayerSummaryDelta)>> {
     // Sort by primary key `player_id` so SQLite B-tree updates hit leaf pages sequentially!
     let mut sorted: Vec<(u64, PlayerSummaryDelta)> = deltas.to_vec();
     sorted.sort_unstable_by_key(|(pid, _)| *pid);
@@ -2848,12 +4628,39 @@ fn apply_summary_deltas_tx(
                                    THEN 0.0
                                    ELSE player_summary.ev_bb_sum + excluded.ev_bb_sum END",
     )?;
+    let mut ev_only_stmt = tx.prepare_cached(
+        "UPDATE player_summary
+         SET net_bb_sum = net_bb_sum + ?2,
+             ev_bb_sum  = ev_bb_sum  + ?3
+         WHERE player_id = ?1 AND hands > 0",
+    )?;
+    let mut check_hands_stmt = tx.prepare_cached("SELECT hands FROM player_summary WHERE player_id = ?1")?;
     let mut had_negative = false;
+    let mut unapplied_ev_only = Vec::new();
     for (pid, d) in &sorted {
         if d.hands == 0 {
+            if d.net_bb_sum != 0.0 || d.ev_bb_sum != 0.0 {
+                let updated = ev_only_stmt.execute(params![*pid as i64, d.net_bb_sum, d.ev_bb_sum])?;
+                if updated == 0 {
+                    unapplied_ev_only.push((*pid, *d));
+                }
+            }
             continue;
         }
         if d.hands < 0 {
+            let existing_hands: Option<i64> = check_hands_stmt
+                .query_row(params![*pid as i64], |r| r.get(0))
+                .optional()?;
+            match existing_hands {
+                None => {
+                    unapplied_ev_only.push((*pid, *d));
+                    continue;
+                }
+                Some(cur) if cur < -d.hands => {
+                    unapplied_ev_only.push((*pid, *d));
+                }
+                Some(_) => {}
+            }
             had_negative = true;
         }
         upsert_stmt.execute(params![
@@ -2875,7 +4682,43 @@ fn apply_summary_deltas_tx(
     if had_negative {
         tx.execute("DELETE FROM player_summary WHERE hands <= 0", [])?;
     }
-    Ok(())
+    Ok(unapplied_ev_only)
+}
+
+fn apply_ev_adjustments_with_min_hands_tx(
+    tx: &rusqlite::Transaction<'_>,
+    ev_checks: &[(u64, PlayerSummaryDelta, u64)],
+) -> Result<Vec<(u64, PlayerSummaryDelta, u64)>> {
+    let mut sorted: Vec<(u64, PlayerSummaryDelta, u64)> = ev_checks.to_vec();
+    sorted.sort_unstable_by_key(|(pid, _, _)| *pid);
+    let mut check_hands_stmt =
+        tx.prepare_cached("SELECT hands FROM player_summary WHERE player_id = ?1")?;
+    let mut ev_only_stmt = tx.prepare_cached(
+        "UPDATE player_summary
+         SET net_bb_sum = net_bb_sum + ?2,
+             ev_bb_sum  = ev_bb_sum  + ?3
+         WHERE player_id = ?1 AND hands > 0",
+    )?;
+    let mut unapplied = Vec::new();
+    for (pid, d, min_hands) in sorted {
+        let req_hands = min_hands.max(1) as i64;
+        let existing_hands: Option<i64> = check_hands_stmt
+            .query_row(params![pid as i64], |r| r.get(0))
+            .optional()?;
+        let cur_hands = existing_hands.unwrap_or(0).max(0);
+        if cur_hands < req_hands {
+            let deficit = (req_hands - cur_hands) as u64;
+            unapplied.push((pid, d, deficit));
+            continue;
+        }
+        if d.net_bb_sum != 0.0 || d.ev_bb_sum != 0.0 {
+            let updated = ev_only_stmt.execute(params![pid as i64, d.net_bb_sum, d.ev_bb_sum])?;
+            if updated == 0 {
+                unapplied.push((pid, d, req_hands as u64));
+            }
+        }
+    }
+    Ok(unapplied)
 }
 
 fn extract_id_token(after_hash: &str) -> &str {
@@ -2943,6 +4786,10 @@ fn extract_quarantine_identity(raw_snippet: &str) -> Option<(&'static str, Strin
             ("WPTG Hand #", "wpt"),
             ("SupremaPoker Hand #", "suprema"),
             ("Suprema Hand #", "suprema"),
+            ("PPPoker Hand #", "pppoker"),
+            ("Pokerdom Hand #", "pokerdom"),
+            ("XPoker Hand #", "xpoker"),
+            ("VBet Hand #", "vbet"),
             ("IPoker Hand #", "ipoker"),
             ("iPoker Hand #", "ipoker"),
         ] {
@@ -3039,10 +4886,10 @@ fn map_player_summary_record(r: &rusqlite::Row<'_>) -> rusqlite::Result<PlayerSu
 }
 
 fn map_player_summary_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PlayerSummaryRow> {
-    let player_id = r.get::<_, i64>(0)?.max(0) as u64;
+    let player_id = checked_sqlite_player_id(0, r.get::<_, i64>(0)?)?;
     Ok(PlayerSummaryRow {
         player_id,
-        room_id: r.get::<_, i64>(1)?.max(0) as u8,
+        room_id: checked_sqlite_room_id(1, r.get::<_, i64>(1)?)?,
         name: r.get(2)?,
         summary: PlayerSummaryRecord {
             player_id,
@@ -3112,6 +4959,10 @@ fn map_quarantine_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<QuarantineRecor
     })
 }
 
+fn count_json_u64_array(members_json: &str) -> usize {
+    serde_json::from_str::<Vec<u64>>(members_json).map_or(0, |v| v.len())
+}
+
 fn map_cohort_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<CohortRecord> {
     Ok(CohortRecord {
         cohort_id: r.get(0)?,
@@ -3120,13 +4971,14 @@ fn map_cohort_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<CohortRecord> {
         rule_json: r.get(3)?,
         membership_hash: r.get(4)?,
         members_json: r.get(5)?,
-        created_at: r.get(6)?,
+        folder: r.get(6)?,
+        created_at: r.get(7)?,
     })
 }
 
 fn map_mark_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PlayerMarkRecord> {
     Ok(PlayerMarkRecord {
-        room_id: r.get::<_, i64>(0)? as u8,
+        room_id: checked_sqlite_room_id(0, r.get::<_, i64>(0)?)?,
         player_name: r.get(1)?,
         mark: r.get(2)?,
         note: r.get(3)?,
@@ -3153,6 +5005,7 @@ fn map_hand_bookmark_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<HandBookmark
         target_player_id: r.get::<_, Option<i64>>(1)?.map(|v| v.max(0) as u64),
         note: r.get(2)?,
         folder_id: r.get(3)?,
+        dedup_key: r.get::<_, i64>(6)? as u64,
         created_at: r.get(4)?,
         updated_at: r.get(5)?,
     })
@@ -3160,7 +5013,7 @@ fn map_hand_bookmark_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<HandBookmark
 
 fn map_tournament_summary_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<TournamentSummaryRecord> {
     Ok(TournamentSummaryRecord {
-        room_id: r.get::<_, i64>(0)? as u8,
+        room_id: checked_sqlite_room_id(0, r.get::<_, i64>(0)?)?,
         tournament_hash: r.get::<_, i64>(1)? as u64,
         tournament_id: r.get(2)?,
         title: r.get(3)?,
@@ -3274,6 +5127,15 @@ pub struct BulochkaBadgeRecord {
     pub reviewed: bool,
     pub starred: bool,
     pub has_ask: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct BulochkaLocalBadgeRow {
+    pub badge: BulochkaBadgeRecord,
+    pub source: String,
+    pub updated_at: i64,
+    pub model_ver: u32,
+    pub payload_hero: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -3562,8 +5424,17 @@ impl MetaStore {
     }
 
     pub fn upsert_bulochka_hand_eval(&self, rec: &BulochkaHandEvalRecord) -> Result<()> {
+        self.upsert_bulochka_hand_eval_with_flags(rec, false)
+    }
+
+    pub fn upsert_bulochka_hand_eval_with_flags(
+        &self,
+        rec: &BulochkaHandEvalRecord,
+        overwrite_flags: bool,
+    ) -> Result<()> {
         let conn = self.conn();
         let now = now_unix_secs();
+        let overwrite_flag_int = i64::from(overwrite_flags);
         conn.execute(
             "INSERT INTO bulochka_hand_evals (
                 hand_uid, hero_player_id, source, worst_zone, primary_topic,
@@ -3597,8 +5468,24 @@ impl MetaStore {
                         THEN bulochka_hand_evals.min_hero_prob
                     ELSE excluded.min_hero_prob
                 END,
-                reviewed = CASE WHEN excluded.reviewed != 0 THEN 1 ELSE bulochka_hand_evals.reviewed END,
-                starred = CASE WHEN excluded.starred != 0 THEN 1 ELSE bulochka_hand_evals.starred END,
+                reviewed = CASE
+                    WHEN ?13 != 0 THEN
+                        CASE WHEN bulochka_hand_evals.source = 'evaluate' AND excluded.source != 'evaluate'
+                            THEN bulochka_hand_evals.reviewed
+                            ELSE excluded.reviewed
+                        END
+                    WHEN excluded.reviewed != 0 THEN 1
+                    ELSE bulochka_hand_evals.reviewed
+                END,
+                starred = CASE
+                    WHEN ?13 != 0 THEN
+                        CASE WHEN bulochka_hand_evals.source = 'evaluate' AND excluded.source != 'evaluate'
+                            THEN bulochka_hand_evals.starred
+                            ELSE excluded.starred
+                        END
+                    WHEN excluded.starred != 0 THEN 1
+                    ELSE bulochka_hand_evals.starred
+                END,
                 payload_json = CASE
                     WHEN bulochka_hand_evals.source = 'evaluate' AND excluded.source != 'evaluate'
                         THEN bulochka_hand_evals.payload_json
@@ -3618,6 +5505,7 @@ impl MetaStore {
                 i64::from(rec.starred),
                 rec.payload_json,
                 if rec.updated_at > 0 { rec.updated_at } else { now },
+                overwrite_flag_int,
             ],
         )?;
         Ok(())
@@ -3629,7 +5517,7 @@ impl MetaStore {
         hero_player_id: Option<u64>,
     ) -> Result<Option<BulochkaHandEvalRecord>> {
         let conn = self.conn();
-        if let Some(pid) = hero_player_id {
+        if let Some(pid) = hero_player_id.filter(|&p| p > 0) {
             let exact = conn
                 .query_row(
                     "SELECT hand_uid, hero_player_id, source, worst_zone, primary_topic,
@@ -3644,6 +5532,20 @@ impl MetaStore {
             if exact.is_some() {
                 return Ok(exact);
             }
+            // Only fall back to legacy anonymous (`hero_player_id = 0`) rows; NEVER return another player's eval!
+            let legacy = conn
+                .query_row(
+                    "SELECT hand_uid, hero_player_id, source, worst_zone, primary_topic,
+                            primary_street, hero_dec_index, min_hero_prob, reviewed, starred,
+                            payload_json, updated_at
+                     FROM bulochka_hand_evals
+                     WHERE hand_uid = ?1 AND hero_player_id = 0
+                     ORDER BY updated_at DESC LIMIT 1",
+                    params![hand_uid as i64],
+                    map_bulochka_eval_row,
+                )
+                .optional()?;
+            return Ok(legacy);
         }
         let any = conn
             .query_row(
@@ -3821,6 +5723,108 @@ impl MetaStore {
         Ok(n > 0)
     }
 
+    /// Prune stale `source != 'evaluate'` cabinet Vychitka eval rows in this `.pddb` when synced
+    /// months are refreshed (e.g. V7 -> V9.1 model upgrades remove resolved flags). Never touches
+    /// `'evaluate'` or non-cabinet local uploads/Study Sets recorded in `bulochka_sent_hands`.
+    pub fn prune_stale_cabinet_hand_evals(
+        &self,
+        months: &[String],
+        hero_pids: &[u64],
+        keep_pairs: &HashSet<(u64, u64)>,
+        full_prune: bool,
+    ) -> Result<usize> {
+        if !full_prune && months.is_empty() {
+            return Ok(0);
+        }
+        if hero_pids.is_empty() && full_prune {
+            return Ok(0);
+        }
+        #[derive(Deserialize)]
+        struct MonthOnly {
+            #[serde(default)]
+            month: Option<String>,
+        }
+        let month_set: HashSet<&str> = months
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let mut conn = self.conn();
+        let mut vals: Vec<rusqlite::types::Value> = Vec::new();
+        let mut where_sql = String::from(
+            "source != 'evaluate' AND NOT EXISTS (
+                 SELECT 1 FROM bulochka_sent_hands s
+                 WHERE s.hand_uid = bulochka_hand_evals.hand_uid
+                   AND (s.hero_player_id = bulochka_hand_evals.hero_player_id OR bulochka_hand_evals.hero_player_id = 0)
+                   AND s.remote_upload_id != ''
+                   AND s.remote_upload_id != 'cabinet'
+             )",
+        );
+        if !hero_pids.is_empty() {
+            let phs: Vec<String> = hero_pids
+                .iter()
+                .map(|&pid| {
+                    vals.push(rusqlite::types::Value::Integer(pid as i64));
+                    format!("?{}", vals.len())
+                })
+                .collect();
+            where_sql.push_str(&format!(" AND hero_player_id IN ({})", phs.join(",")));
+        }
+        let sql = format!(
+            "SELECT hand_uid, hero_player_id, payload_json
+             FROM bulochka_hand_evals
+             WHERE {where_sql}"
+        );
+        let to_delete: Vec<(i64, i64)> = {
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(vals.iter()), |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?;
+            let mut del = Vec::new();
+            for row_res in rows {
+                let (uid_i64, pid_i64, payload_json) = row_res?;
+                let uid = uid_i64.max(0) as u64;
+                let pid = pid_i64.max(0) as u64;
+                if keep_pairs.contains(&(uid, pid))
+                    || (pid == 0 && keep_pairs.iter().any(|&(u, _)| u == uid))
+                {
+                    continue;
+                }
+                if full_prune {
+                    del.push((uid_i64, pid_i64));
+                } else if let Ok(parsed) = serde_json::from_str::<MonthOnly>(&payload_json) {
+                    if parsed
+                        .month
+                        .as_deref()
+                        .map(str::trim)
+                        .is_some_and(|m| month_set.contains(m))
+                    {
+                        del.push((uid_i64, pid_i64));
+                    }
+                }
+            }
+            del
+        };
+        if to_delete.is_empty() {
+            return Ok(0);
+        }
+        let tx = conn.transaction()?;
+        {
+            let mut del_stmt = tx.prepare(
+                "DELETE FROM bulochka_hand_evals WHERE hand_uid = ?1 AND hero_player_id = ?2",
+            )?;
+            for &(uid_i64, pid_i64) in &to_delete {
+                del_stmt.execute(params![uid_i64, pid_i64])?;
+            }
+        }
+        tx.commit()?;
+        Ok(to_delete.len())
+    }
+
     pub fn get_bulochka_badges_for_hands(
         &self,
         hand_uids: &[u64],
@@ -3838,6 +5842,18 @@ impl MetaStore {
         hand_uids: &[u64],
         hero_player_ids: Option<&[u64]>,
     ) -> Result<Vec<BulochkaBadgeRecord>> {
+        Ok(self
+            .get_bulochka_badges_with_meta_for_hands_players(hand_uids, hero_player_ids)?
+            .into_iter()
+            .map(|r| r.badge)
+            .collect())
+    }
+
+    pub fn get_bulochka_badges_with_meta_for_hands_players(
+        &self,
+        hand_uids: &[u64],
+        hero_player_ids: Option<&[u64]>,
+    ) -> Result<Vec<BulochkaLocalBadgeRow>> {
         if hand_uids.is_empty() {
             return Ok(Vec::new());
         }
@@ -3869,54 +5885,87 @@ impl MetaStore {
         let sql = format!(
             "SELECT e.hand_uid, e.hero_player_id, e.worst_zone, e.primary_topic,
                     e.primary_street, e.hero_dec_index, e.min_hero_prob, e.reviewed, e.starred,
-                    EXISTS(SELECT 1 FROM bulochka_hand_asks a WHERE a.hand_uid = e.hand_uid AND a.status = 'done') AS has_ask
+                    EXISTS(
+                        SELECT 1 FROM bulochka_hand_asks a
+                        WHERE a.hand_uid = e.hand_uid
+                          AND a.status = 'done'
+                          AND (e.hero_player_id = 0 OR a.hero_player_id = 0 OR a.hero_player_id = e.hero_player_id)
+                    ) AS has_ask,
+                    e.source, e.updated_at, e.payload_json
              FROM bulochka_hand_evals e
-             WHERE e.hand_uid IN ({placeholders}){hero_clause}"
+             WHERE e.hand_uid IN ({placeholders}){hero_clause}
+             ORDER BY (e.hero_player_id > 0) ASC, e.updated_at ASC"
         );
         let mut stmt = conn.prepare(&sql)?;
         let mut rows = stmt
             .query_map(rusqlite::params_from_iter(vals.iter()), |r| {
-                Ok(BulochkaBadgeRecord {
-                    hand_uid: r.get::<_, i64>(0)?.max(0) as u64,
-                    hero_player_id: r.get::<_, i64>(1)?.max(0) as u64,
-                    worst_zone: r.get(2)?,
-                    primary_topic: r.get(3)?,
-                    primary_street: r.get(4)?,
-                    hero_dec_index: r.get::<_, i64>(5)?.max(0) as u32,
-                    min_hero_prob: r.get(6)?,
-                    reviewed: r.get::<_, i64>(7)? != 0,
-                    starred: r.get::<_, i64>(8)? != 0,
-                    has_ask: r.get::<_, i64>(9)? != 0,
+                let payload_str = r
+                    .get_ref(12)
+                    .ok()
+                    .and_then(|v| v.as_str().ok());
+                let model_ver = payload_str
+                    .map(crate::bulochka_cabinet::extract_json_model_ver)
+                    .unwrap_or(0);
+                let payload_hero = payload_str
+                    .and_then(crate::bulochka_cabinet::extract_json_hero_nick);
+                Ok(BulochkaLocalBadgeRow {
+                    badge: BulochkaBadgeRecord {
+                        hand_uid: r.get::<_, i64>(0)?.max(0) as u64,
+                        hero_player_id: r.get::<_, i64>(1)?.max(0) as u64,
+                        worst_zone: r.get(2)?,
+                        primary_topic: r.get(3)?,
+                        primary_street: r.get(4)?,
+                        hero_dec_index: r.get::<_, i64>(5)?.max(0) as u32,
+                        min_hero_prob: r.get(6)?,
+                        reviewed: r.get::<_, i64>(7)? != 0,
+                        starred: r.get::<_, i64>(8)? != 0,
+                        has_ask: r.get::<_, i64>(9)? != 0,
+                    },
+                    source: r.get(10)?,
+                    updated_at: r.get(11)?,
+                    model_ver,
+                    payload_hero,
                 })
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
 
-        // Also include hands that only have a completed Bulochka Ask thread (even without model eval).
-        let have: HashSet<u64> = rows.iter().map(|b| b.hand_uid).collect();
+        // Also include hands that only have a completed Bulochka Ask thread (even without model eval),
+        // keyed per `(hand_uid, hero_player_id)` so one player's eval never hides another player's ask.
+        let have: HashSet<(u64, u64)> = rows
+            .iter()
+            .map(|b| (b.badge.hand_uid, b.badge.hero_player_id))
+            .collect();
+        let ask_hero_clause = hero_clause.replace("e.hero_player_id", "hero_player_id");
         let ask_sql = format!(
             "SELECT DISTINCT hand_uid, hero_player_id FROM bulochka_hand_asks
-             WHERE hand_uid IN ({placeholders}) AND status = 'done'"
+             WHERE hand_uid IN ({placeholders}) AND status = 'done'{ask_hero_clause}"
         );
         let mut ask_stmt = conn.prepare(&ask_sql)?;
         let ask_rows = ask_stmt
             .query_map(
-                rusqlite::params_from_iter(capped.iter().map(|&u| rusqlite::types::Value::Integer(u as i64))),
+                rusqlite::params_from_iter(vals.iter()),
                 |r| Ok((r.get::<_, i64>(0)?.max(0) as u64, r.get::<_, i64>(1)?.max(0) as u64)),
             )?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         for (uid, pid) in ask_rows {
-            if !have.contains(&uid) {
-                rows.push(BulochkaBadgeRecord {
-                    hand_uid: uid,
-                    hero_player_id: pid,
-                    worst_zone: "ask".to_string(),
-                    primary_topic: String::new(),
-                    primary_street: String::new(),
-                    hero_dec_index: 0,
-                    min_hero_prob: 1.0,
-                    reviewed: false,
-                    starred: false,
-                    has_ask: true,
+            if !have.contains(&(uid, pid)) {
+                rows.push(BulochkaLocalBadgeRow {
+                    badge: BulochkaBadgeRecord {
+                        hand_uid: uid,
+                        hero_player_id: pid,
+                        worst_zone: "ask".to_string(),
+                        primary_topic: String::new(),
+                        primary_street: String::new(),
+                        hero_dec_index: 0,
+                        min_hero_prob: 1.0,
+                        reviewed: false,
+                        starred: false,
+                        has_ask: true,
+                    },
+                    source: String::new(),
+                    updated_at: 0,
+                    model_ver: 0,
+                    payload_hero: None,
                 });
             }
         }
@@ -3989,6 +6038,22 @@ impl MetaStore {
             )
             .optional()?;
         Ok(row)
+    }
+
+    pub fn list_all_bulochka_hand_asks(&self, limit: usize) -> Result<Vec<BulochkaHandAskRecord>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT ask_id, hand_uid, hero_player_id, thread_id, model, effort,
+                    prompt_text, status, answer_md, answered_by, price_credits,
+                    error_text, created_at, updated_at
+             FROM bulochka_hand_asks
+             ORDER BY created_at ASC, ask_id ASC
+             LIMIT ?1",
+        )?;
+        let rows = stmt
+            .query_map(params![limit.max(1) as i64], map_bulochka_ask_row)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
     }
 
     pub fn upsert_bulochka_study_set(&self, rec: &BulochkaStudySetRecord) -> Result<()> {
@@ -4181,12 +6246,12 @@ impl MetaStore {
         Ok(rows)
     }
 
-    pub fn get_bulochka_hand_evals_for_uids(
+    pub fn get_bulochka_hand_evals_all_for_uids(
         &self,
         hand_uids: &[u64],
         hero_player_ids: Option<&[u64]>,
-    ) -> Result<HashMap<u64, BulochkaHandEvalRecord>> {
-        let mut out: HashMap<u64, BulochkaHandEvalRecord> = HashMap::new();
+    ) -> Result<HashMap<u64, Vec<BulochkaHandEvalRecord>>> {
+        let mut out: HashMap<u64, Vec<BulochkaHandEvalRecord>> = HashMap::new();
         if hand_uids.is_empty() {
             return Ok(out);
         }
@@ -4215,20 +6280,38 @@ impl MetaStore {
                 .query_map(rusqlite::params_from_iter(vals.iter()), map_bulochka_eval_row)?;
             for row_res in rows {
                 let rec = row_res?;
-                let rank_of = |r: &BulochkaHandEvalRecord| -> (u8, u8, i64) {
-                    let hero_hit = match &pid_set {
-                        Some(set) => u8::from(set.contains(&r.hero_player_id)),
-                        None => 1u8,
-                    };
-                    let eval_hit = u8::from(r.source == "evaluate");
-                    (hero_hit, eval_hit, r.updated_at)
-                };
-                match out.get(&rec.hand_uid) {
-                    Some(existing) if rank_of(existing) >= rank_of(&rec) => {}
-                    _ => {
-                        out.insert(rec.hand_uid, rec);
+                if let Some(ref set) = pid_set {
+                    if rec.hero_player_id != 0 && !set.contains(&rec.hero_player_id) {
+                        continue;
                     }
                 }
+                out.entry(rec.hand_uid).or_default().push(rec);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn get_bulochka_hand_evals_for_uids(
+        &self,
+        hand_uids: &[u64],
+        hero_player_ids: Option<&[u64]>,
+    ) -> Result<HashMap<u64, BulochkaHandEvalRecord>> {
+        let pid_set: Option<HashSet<u64>> = hero_player_ids
+            .filter(|s| !s.is_empty())
+            .map(|s| s.iter().copied().collect());
+        let all = self.get_bulochka_hand_evals_all_for_uids(hand_uids, hero_player_ids)?;
+        let mut out: HashMap<u64, BulochkaHandEvalRecord> = HashMap::with_capacity(all.len());
+        let rank_of = |r: &BulochkaHandEvalRecord| -> (u8, u8, i64) {
+            let hero_hit = match &pid_set {
+                Some(set) => u8::from(set.contains(&r.hero_player_id)),
+                None => 1u8,
+            };
+            let eval_hit = u8::from(r.source == "evaluate");
+            (hero_hit, eval_hit, r.updated_at)
+        };
+        for (uid, recs) in all {
+            if let Some(best) = recs.into_iter().max_by_key(|r| rank_of(r)) {
+                out.insert(uid, best);
             }
         }
         Ok(out)
@@ -4619,6 +6702,42 @@ pub fn read_legacy_study_data_from_inactive_db(
     }))
 }
 
+/// Read all `bulochka_hand_asks` rows from another database's `meta.sqlite` (strictly read-only).
+pub fn read_legacy_asks_from_inactive_db(
+    db_path: impl AsRef<Path>,
+) -> Result<Vec<BulochkaHandAskRecord>> {
+    let meta_path = db_path.as_ref().join("meta.sqlite");
+    if !meta_path.is_file() {
+        return Ok(Vec::new());
+    }
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(&meta_path, flags)?;
+    let _ = conn.busy_timeout(std::time::Duration::from_millis(2_000));
+    let has_asks: bool = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='bulochka_hand_asks'",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()?
+        .is_some();
+    if !has_asks {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn.prepare(
+        "SELECT ask_id, hand_uid, hero_player_id, thread_id, model, effort,
+                prompt_text, status, answer_md, answered_by, price_credits,
+                error_text, created_at, updated_at
+         FROM bulochka_hand_asks
+         ORDER BY created_at ASC, ask_id ASC
+         LIMIT 10000",
+    )?;
+    let rows = stmt
+        .query_map([], map_bulochka_ask_row)?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
 /// Read `player_id -> name` from an inactive database's `meta.sqlite::players` (strictly read-only).
 pub fn read_player_names_from_inactive_db(
     db_path: impl AsRef<Path>,
@@ -4866,6 +6985,273 @@ mod tests {
         assert!(preserved.reviewed);
         assert!(preserved.starred);
         assert_eq!(preserved.updated_at, 300);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn meta_v5089_has_ask_isolated_by_hero_player_id() {
+        let dir = std::env::temp_dir().join(format!(
+            "pd_meta_v5089_ask_iso_{}_{}",
+            std::process::id(),
+            now_unix_secs()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = MetaStore::open_or_create(&dir.join("meta.sqlite"), false).unwrap();
+
+        for (pid, zone) in [(10u64, "10-20%"), (20u64, "<10%")] {
+            store
+                .upsert_bulochka_hand_eval(&BulochkaHandEvalRecord {
+                    hand_uid: 201,
+                    hero_player_id: pid,
+                    source: "evaluate".into(),
+                    worst_zone: zone.into(),
+                    primary_topic: "vs3Bet".into(),
+                    primary_street: "preflop".into(),
+                    hero_dec_index: 0,
+                    min_hero_prob: 0.08,
+                    reviewed: false,
+                    starred: false,
+                    payload_json: "{\"model_ver\":9,\"source\":\"evaluate\",\"decisions\":[]}"
+                        .into(),
+                    updated_at: 500,
+                })
+                .unwrap();
+        }
+        store
+            .upsert_bulochka_hand_ask(&BulochkaHandAskRecord {
+                ask_id: "ask_hero_20".into(),
+                hand_uid: 201,
+                hero_player_id: 20,
+                thread_id: "th_20".into(),
+                model: "neon".into(),
+                effort: "medium".into(),
+                prompt_text: "check".into(),
+                status: "done".into(),
+                answer_md: "ok".into(),
+                answered_by: "bulochka".into(),
+                price_credits: 1,
+                error_text: String::new(),
+                created_at: 600,
+                updated_at: 600,
+            })
+            .unwrap();
+
+        let villain_badges = store
+            .get_bulochka_badges_with_meta_for_hands_players(&[201], Some(&[10]))
+            .unwrap();
+        assert_eq!(villain_badges.len(), 1);
+        assert!(
+            !villain_badges[0].badge.has_ask,
+            "Hero ask (pid=20) must not mark villain eval (pid=10) as has_ask"
+        );
+
+        let hero_badges = store
+            .get_bulochka_badges_with_meta_for_hands_players(&[201], Some(&[20]))
+            .unwrap();
+        assert_eq!(hero_badges.len(), 1);
+        assert!(hero_badges[0].badge.has_ask);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v5091_cohort_folders_summaries_batch_and_all_hero_evals() {
+        let dir = std::env::temp_dir().join(format!(
+            "pd_meta_v5091_cohorts_fld_{}_{}",
+            std::process::id(),
+            now_unix_secs()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut store = MetaStore::open_or_create(&dir.join("meta.sqlite"), false).unwrap();
+
+        let c1 = store
+            .create_cohort_in_folder("G | First", "explicit", "", "", "[10,20,30]", "GroupG")
+            .unwrap();
+        let c2 = store
+            .create_cohort_in_folder("G | Second", "explicit", "", "", "[40,50]", "")
+            .unwrap();
+        assert_eq!(c1.folder, "GroupG");
+
+        let summaries = store.list_cohort_summaries().unwrap();
+        assert_eq!(summaries.len(), 2);
+        let s1 = summaries.iter().find(|s| s.cohort_id == c1.cohort_id).unwrap();
+        assert_eq!(s1.member_count, 3);
+        assert_eq!(s1.folder, "GroupG");
+
+        store.create_cohort_folder("GroupH").unwrap();
+        assert_eq!(store.set_cohorts_folder_batch(&[c2.cohort_id], "GroupH").unwrap(), 1);
+        let renamed = store.rename_cohort_folder("GroupH", "GroupH2").unwrap();
+        assert!(renamed.contains(&"GroupH2".to_string()));
+        assert_eq!(
+            store
+                .list_cohort_summaries()
+                .unwrap()
+                .iter()
+                .find(|s| s.cohort_id == c2.cohort_id)
+                .unwrap()
+                .folder,
+            "GroupH2"
+        );
+
+        store.delete_cohort_folder("GroupH2").unwrap();
+        assert_eq!(
+            store
+                .list_cohort_summaries()
+                .unwrap()
+                .iter()
+                .find(|s| s.cohort_id == c2.cohort_id)
+                .unwrap()
+                .folder,
+            ""
+        );
+        assert_eq!(store.delete_cohorts_batch(&[c1.cohort_id, c2.cohort_id]).unwrap(), 2);
+        assert!(store.list_cohort_summaries().unwrap().is_empty());
+
+        for (pid, zone) in [(11u64, "<10%"), (22u64, "10-20%")] {
+            store
+                .upsert_bulochka_hand_eval(&BulochkaHandEvalRecord {
+                    hand_uid: 901,
+                    hero_player_id: pid,
+                    source: "evaluate".into(),
+                    worst_zone: zone.into(),
+                    primary_topic: "".into(),
+                    primary_street: "flop".into(),
+                    hero_dec_index: 1,
+                    min_hero_prob: 0.08,
+                    reviewed: false,
+                    starred: false,
+                    payload_json: "{\"model_ver\":91,\"source\":\"evaluate\",\"decisions\":[]}".into(),
+                    updated_at: 700,
+                })
+                .unwrap();
+        }
+        let all_rows = store.get_bulochka_hand_evals_all_for_uids(&[901], None).unwrap();
+        assert_eq!(all_rows.get(&901).map(|v| v.len()), Some(2));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v5092_batch_resolve_summaries_marks_and_skip_count() {
+        let dir = std::env::temp_dir().join(format!(
+            "pd_meta_v5092_batch_{}_{}",
+            std::process::id(),
+            now_unix_secs()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut store = MetaStore::open_or_create(&dir.join("meta.sqlite"), false).unwrap();
+
+        let ensured = store
+            .ensure_players_batch(&[
+                (1, "AlicePro".to_string()),
+                (1, "BobFish".to_string()),
+                (2, "AlicePro".to_string()),
+            ])
+            .unwrap();
+        assert_eq!(ensured.len(), 3);
+        let pid_a1 = ensured.iter().find(|r| r.0 == 1 && r.1 == "AlicePro").unwrap().2;
+        let pid_b1 = ensured.iter().find(|r| r.0 == 1 && r.1 == "BobFish").unwrap().2;
+        let pid_a2 = ensured.iter().find(|r| r.0 == 2 && r.1 == "AlicePro").unwrap().2;
+
+        // Batch resolve supports exact match, case-insensitive match, trimming & skips missing
+        let resolved = store
+            .resolve_players_batch(&[
+                (1, "  alicepro ".to_string()),
+                (1, "BobFish".to_string()),
+                (2, "ALICEPRO".to_string()),
+                (1, "NoSuchPlayer".to_string()),
+            ])
+            .unwrap();
+        assert_eq!(resolved.get(&(1, "alicepro".to_string())), Some(&pid_a1));
+        assert_eq!(resolved.get(&(1, "bobfish".to_string())), Some(&pid_b1));
+        assert_eq!(resolved.get(&(2, "alicepro".to_string())), Some(&pid_a2));
+        assert!(!resolved.contains_key(&(1, "nosuchplayer".to_string())));
+
+        store
+            .replace_all_player_summaries(&[
+                (
+                    pid_a1,
+                    PlayerSummaryDelta {
+                        hands: 250,
+                        vpip_opps: 250,
+                        vpip_count: 60,
+                        ..Default::default()
+                    },
+                ),
+                (
+                    pid_b1,
+                    PlayerSummaryDelta {
+                        hands: 40,
+                        vpip_opps: 40,
+                        vpip_count: 20,
+                        ..Default::default()
+                    },
+                ),
+                (
+                    pid_a2,
+                    PlayerSummaryDelta {
+                        hands: 150,
+                        vpip_opps: 150,
+                        vpip_count: 35,
+                        ..Default::default()
+                    },
+                ),
+            ])
+            .unwrap();
+
+        let batch_sums = store.get_player_summaries_batch(&[pid_a1, pid_a2, 99999]).unwrap();
+        assert_eq!(batch_sums.len(), 2);
+        assert_eq!(batch_sums[&pid_a1].hands, 250);
+        assert_eq!(batch_sums[&pid_a2].hands, 150);
+
+        let all_raw = store.list_all_player_summaries_raw().unwrap();
+        assert_eq!(all_raw.len(), 3);
+
+        let mut min100 = store.list_player_ids_by_min_hands(100).unwrap();
+        min100.sort_unstable();
+        let mut exp_min = vec![pid_a1, pid_a2];
+        exp_min.sort_unstable();
+        assert_eq!(min100, exp_min);
+
+        store.upsert_player_mark(1, "AlicePro", "shark", "good").unwrap();
+        store.upsert_player_mark(2, "AlicePro", "reg", "").unwrap();
+        let page_marks = store
+            .get_player_marks_for_players(&[(1, "AlicePro".to_string()), (1, "BobFish".to_string())])
+            .unwrap();
+        assert_eq!(page_marks.len(), 1);
+        assert_eq!(page_marks[0].mark, "shark");
+
+        // `query_player_summaries`: `offset == 0 && rows.len() < limit` (skips COUNT) AND `rows.len() == limit` (runs COUNT)
+        let page_short = store
+            .query_player_summaries(&PlayerSummaryQuery {
+                room_id: None,
+                name_contains: Some("alice"),
+                min_hands: Some(100),
+                sort_by: "hands",
+                limit: 10,
+                offset: 0,
+            })
+            .unwrap();
+        assert_eq!(page_short.total, 2);
+        assert_eq!(page_short.rows.len(), 2);
+
+        let page_full = store
+            .query_player_summaries(&PlayerSummaryQuery {
+                room_id: None,
+                name_contains: Some("alice"),
+                min_hands: Some(100),
+                sort_by: "hands",
+                limit: 1,
+                offset: 0,
+            })
+            .unwrap();
+        assert_eq!(page_full.total, 2);
+        assert_eq!(page_full.rows.len(), 1);
+        assert_eq!(page_full.rows[0].player_id, pid_a1);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

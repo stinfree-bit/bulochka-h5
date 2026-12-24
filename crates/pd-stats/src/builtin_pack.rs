@@ -417,8 +417,8 @@ impl BuiltinPreds {
     }
 }
 
-/// Clean 52 built-in core stats exposed in the public catalog, Starter Demo/Spin, and Research Compare.
-/// Uses the non-overlapping 8-seat scale (`MP` instead of `UTG+2`) with 2-max (`HU`) isolated into `RFI_HU`,
+/// Clean 53 built-in core stats exposed in the public catalog, Starter Demo/Spin, and Research Compare.
+/// Uses the canonical cut-from-left scale (`EP`..`BB`) with 2-max (`HU`) isolated into `RFI_HU`,
 /// plus 4 canonical Spin/short-stack preflop stats (`OPEN_SHOVE`, `LIMP_FOLD`, `LIMP_CALL`, `LIMP_RAISE`).
 pub const CORE_BUILTIN_STAT_IDS: &[&str] = &[
     // Overview, Winrate, Showdown & Aggression (9)
@@ -431,10 +431,11 @@ pub const CORE_BUILTIN_STAT_IDS: &[&str] = &[
     "WTSD",
     "WSD",
     "AFQ",
-    // RFI non-overlapping MP scale + HU (10)
+    // RFI non-overlapping cut-from-left EP..SB + HU (11)
     "RFI",
-    "RFI_UTG",
-    "RFI_UTG+1",
+    "RFI_EP_10M",
+    "RFI_EP1",
+    "RFI_EP2",
     "RFI_MP",
     "RFI_LJ",
     "RFI_HJ",
@@ -487,7 +488,7 @@ pub fn is_core_builtin_stat_id(id: &str) -> bool {
 }
 
 /// Internal legacy regression pack — NOT exposed as public built-in catalog.
-/// Call [`core_builtin_pack`] for the minimal 17 public built-in stats.
+/// Call [`core_builtin_pack`] for the minimal 53 public built-in stats.
 pub fn canonical_pack() -> StatRegistry {
     let p = BuiltinPreds::new();
     let mut reg = StatRegistry::new();
@@ -707,14 +708,15 @@ pub fn canonical_pack() -> StatRegistry {
     );
 
     for (suffix, pos, desc) in [
-        ("UTG", Position::Utg, "RFI from UTG (9-max seat 1; 3..9-max tables only)."),
-        ("UTG+1", Position::Utg1, "RFI from UTG+1 (8-max first seat / 9-max seat 2; 3..9-max tables only)."),
-        ("MP", Position::Utg2, "RFI from MP (7-max first seat / 8-max seat 2 / 9-max seat 3; 3..9-max tables only)."),
-        ("LJ", Position::Lj, "RFI from LJ (6-max first seat / 7..9-max LJ; 3..9-max tables only)."),
-        ("HJ", Position::Hj, "RFI from HJ (3..9-max tables only)."),
-        ("CO", Position::Co, "RFI from CO (3..9-max tables only)."),
-        ("BTN", Position::Btn, "RFI from BTN (3..9-max tables only)."),
-        ("SB", Position::Sb, "RFI from SB (3..9-max tables only; excludes 2-max HU)."),
+        ("EP_10M", Position::Ep, "RFI from EP (10-max seat 1; 3..10-max tables only)."),
+        ("EP1", Position::Utg, "RFI from EP1 (9-max seat 1 / 10-max seat 2; 3..10-max tables only)."),
+        ("EP2", Position::Utg1, "RFI from EP2 (8-max first seat / 9-max seat 2; 3..10-max tables only)."),
+        ("MP", Position::Utg2, "RFI from MP (7-max first seat / 8-max seat 2 / 9-max seat 3; 3..10-max tables only)."),
+        ("LJ", Position::Lj, "RFI from LJ (6-max first seat / 7..10-max LJ; 3..10-max tables only)."),
+        ("HJ", Position::Hj, "RFI from HJ (3..10-max tables only)."),
+        ("CO", Position::Co, "RFI from CO (3..10-max tables only)."),
+        ("BTN", Position::Btn, "RFI from BTN (3..10-max tables only)."),
+        ("SB", Position::Sb, "RFI from SB (3..10-max tables only; excludes 2-max HU)."),
     ] {
         reg.register_plain(
             PlainStatDef::freq(
@@ -733,23 +735,33 @@ pub fn canonical_pack() -> StatRegistry {
             .with_group("Preflop"),
         );
     }
-    // Hidden legacy alias preserved for saved user popups/formulas created before `RFI_MP` naming.
-    reg.register_plain(
-        PlainStatDef::freq(
+    // Hidden legacy aliases preserved for saved user popups/formulas created before `EP1/EP2/MP` naming.
+    for (legacy_id, pos, desc) in [
+        ("RFI_UTG", Position::Utg, "Legacy alias for RFI_EP1."),
+        ("RFI_UTG+1", Position::Utg1, "Legacy alias for RFI_EP2."),
+        (
             "RFI_UTG+2",
-            StatScope::Preflop,
-            Pred::and(vec![
-                Pred::not(Pred::IsHuTable),
-                Pred::Unopened,
-                cmp_gt(NumericField::ToCallBb, 0.0),
-                Pred::HeroPosIn(pos_bit(Position::Utg2)),
-                Pred::RaiseAvail,
-            ]),
-            act_raise.clone(),
+            Position::Utg2,
             "Legacy alias for RFI_MP (7-max first seat / 8-max seat 2 / 9-max seat 3).",
-        )
-        .with_group("Preflop"),
-    );
+        ),
+    ] {
+        reg.register_plain(
+            PlainStatDef::freq(
+                legacy_id,
+                StatScope::Preflop,
+                Pred::and(vec![
+                    Pred::not(Pred::IsHuTable),
+                    Pred::Unopened,
+                    cmp_gt(NumericField::ToCallBb, 0.0),
+                    Pred::HeroPosIn(pos_bit(pos)),
+                    Pred::RaiseAvail,
+                ]),
+                act_raise.clone(),
+                desc,
+            )
+            .with_group("Preflop"),
+        );
+    }
     reg.register_plain(
         PlainStatDef::freq(
             "RFI_HU",
@@ -774,11 +786,11 @@ pub fn canonical_pack() -> StatRegistry {
                 Pred::not(Pred::IsHuTable),
                 Pred::Unopened,
                 cmp_gt(NumericField::ToCallBb, 0.0),
-                Pred::HeroPosIn(pos_bit(Position::Utg) | pos_bit(Position::Utg1) | pos_bit(Position::Utg2)),
+                Pred::HeroPosIn(pos_bit(Position::Ep) | pos_bit(Position::Utg) | pos_bit(Position::Utg1)),
                 Pred::RaiseAvail,
             ]),
             act_raise.clone(),
-            "RFI from any Early Position (UTG, UTG+1 or MP; 3..9-max tables only).",
+            "RFI from any Early Position (EP, EP1 or EP2; 8..10-max tables only).",
         )
         .with_group("Preflop"),
     );
@@ -2366,7 +2378,7 @@ pub fn portrait_cubes_pack() -> PortraitCubesPack {
     }
 }
 
-/// Build the **52-stat public built-in registry** (`CORE_BUILTIN_STAT_IDS`).
+/// Build the **53-stat public built-in registry** (`CORE_BUILTIN_STAT_IDS`).
 pub fn core_builtin_pack() -> StatRegistry {
     let canon = canonical_pack();
     let mut core = StatRegistry::new();

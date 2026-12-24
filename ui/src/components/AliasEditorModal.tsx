@@ -22,6 +22,10 @@ export const ALIAS_ROOM_OPTIONS = [
   { value: 'suprema', label: 'Suprema' },
   { value: 'clawpoker', label: 'ClawPoker' },
   { value: 'partypoker', label: 'PartyPoker' },
+  { value: 'pppoker', label: 'PPPoker' },
+  { value: 'pokerdom', label: 'Pokerdom' },
+  { value: 'xpoker', label: 'XPoker' },
+  { value: 'vbet', label: 'VBet' },
 ];
 
 interface DraftMember {
@@ -39,12 +43,20 @@ function memberKey(room: string, name: string, playerId?: number | null): string
   return `rn:${(room || '').toLowerCase()}:${(name || '').trim().toLowerCase()}`;
 }
 
+function toLocalDateStr(ts?: number | null): string {
+  if (!ts) return '';
+  const d = new Date(ts * 1000);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
+
 interface AliasEditorModalProps {
   open: boolean;
   onClose: () => void;
   dbKey: string;
   dbIdentity?: string;
   editingAlias?: AliasDto | null;
+  existingFolders?: string[];
   allowSelectOnSave?: boolean;
   selectButtonLabel?: string;
   onSaved: (saved: AliasDto, selectImmediately: boolean) => void | Promise<void>;
@@ -59,6 +71,7 @@ export const AliasEditorModal: React.FC<AliasEditorModalProps> = ({
   dbKey,
   dbIdentity,
   editingAlias = null,
+  existingFolders = [],
   allowSelectOnSave = false,
   selectButtonLabel,
   onSaved,
@@ -66,6 +79,7 @@ export const AliasEditorModal: React.FC<AliasEditorModalProps> = ({
 }) => {
   const { tr } = useI18n();
   const [name, setName] = useState('');
+  const [folder, setFolder] = useState('');
   const [members, setMembers] = useState<DraftMember[]>([]);
   const [minDate, setMinDate] = useState('');
   const [maxDate, setMaxDate] = useState('');
@@ -73,6 +87,7 @@ export const AliasEditorModal: React.FC<AliasEditorModalProps> = ({
 
   // Live server-side player search across ALL players in active DB
   const [searchQ, setSearchQ] = useState('');
+  const [memberQuery, setMemberQuery] = useState('');
   const [roomFilter, setRoomFilter] = useState('');
   const [players, setPlayers] = useState<PlayerDto[]>([]);
   const [totalPlayers, setTotalPlayers] = useState(0);
@@ -90,14 +105,40 @@ export const AliasEditorModal: React.FC<AliasEditorModalProps> = ({
   const [discardConfirmOpen, setDiscardConfirmOpen] = useState(false);
   const initialSigRef = useRef<string>('');
   const initialDatesRef = useRef<{ min: string; max: string }>({ min: '', max: '' });
+  const datesEditedRef = useRef<boolean>(false);
+  const membersRef = useRef<DraftMember[]>([]);
+  membersRef.current = members;
 
-  const buildDraftSig = (nm: string, ms: DraftMember[], d1: string, d2: string) =>
-    `${nm.trim()}|${d1}|${d2}|${ms.map((m) => `${m.room.toLowerCase()}:${m.player_name.toLowerCase()}`).sort().join(',')}`;
+  const applyMembersChange = (updater: (prev: DraftMember[]) => DraftMember[]) => {
+    const next = updater(membersRef.current);
+    membersRef.current = next;
+    setMembers(next);
+    if (!datesEditedRef.current) {
+      let nextMin = '';
+      let nextMax = '';
+      if (next.length > 0) {
+        const sigs = new Set(
+          next.map((m) => `${toLocalDateStr(m.min_timestamp_utc)}|${toLocalDateStr(m.max_timestamp_utc)}`)
+        );
+        if (sigs.size === 1) {
+          nextMin = toLocalDateStr(next[0].min_timestamp_utc);
+          nextMax = toLocalDateStr(next[0].max_timestamp_utc);
+        }
+      }
+      setMinDate(nextMin);
+      setMaxDate(nextMax);
+      initialDatesRef.current = { min: nextMin, max: nextMax };
+    }
+  };
+
+  const buildDraftSig = (nm: string, fl: string, ms: DraftMember[], d1: string, d2: string) =>
+    `${nm.trim()}|${fl.trim()}|${d1}|${d2}|${ms.map((m) => `${m.room.toLowerCase()}:${m.player_name.toLowerCase()}`).sort().join(',')}`;
 
   // Initialize form whenever modal opens or target alias changes
   useEffect(() => {
     if (!open) return;
     setSearchQ('');
+    setMemberQuery('');
     setRoomFilter('');
     setOffset(0);
     setManualOpen(false);
@@ -105,7 +146,9 @@ export const AliasEditorModal: React.FC<AliasEditorModalProps> = ({
     setDiscardConfirmOpen(false);
 
     if (editingAlias) {
+      const initFolder = (editingAlias.folder ?? '').trim();
       setName(editingAlias.name);
+      setFolder(initFolder);
       const mapped: DraftMember[] = editingAlias.members
         .filter((m) => (m.player_name && m.player_name.trim()) || m.player_id != null)
         .map((m) => {
@@ -121,30 +164,29 @@ export const AliasEditorModal: React.FC<AliasEditorModalProps> = ({
             max_timestamp_utc: m.max_timestamp_utc ?? null,
           };
         });
+      membersRef.current = mapped;
       setMembers(mapped);
       const firstMin = editingAlias.members.find((m) => m.min_timestamp_utc)?.min_timestamp_utc;
       const firstMax = editingAlias.members.find((m) => m.max_timestamp_utc)?.max_timestamp_utc;
-      const toLocalDateStr = (ts?: number | null) => {
-        if (!ts) return '';
-        const d = new Date(ts * 1000);
-        const pad = (n: number) => String(n).padStart(2, '0');
-        return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
-      };
       const d1 = toLocalDateStr(firstMin);
       const d2 = toLocalDateStr(firstMax);
       setMinDate(d1);
       setMaxDate(d2);
       setShowDates(Boolean(firstMin || firstMax));
+      datesEditedRef.current = false;
       initialDatesRef.current = { min: d1, max: d2 };
-      initialSigRef.current = buildDraftSig(editingAlias.name, mapped, d1, d2);
+      initialSigRef.current = buildDraftSig(editingAlias.name, initFolder, mapped, d1, d2);
     } else {
       setName('');
+      setFolder('');
       setMembers([]);
       setMinDate('');
       setMaxDate('');
       setShowDates(false);
+      membersRef.current = [];
+      datesEditedRef.current = false;
       initialDatesRef.current = { min: '', max: '' };
-      initialSigRef.current = buildDraftSig('', [], '', '');
+      initialSigRef.current = buildDraftSig('', '', [], '', '');
     }
   }, [open, editingAlias, effectiveDbKey]);
 
@@ -239,7 +281,7 @@ export const AliasEditorModal: React.FC<AliasEditorModalProps> = ({
     const idKey = `id:${p.player_id}`;
     const rnKey = `rn:${p.room.toLowerCase()}:${p.name.trim().toLowerCase()}`;
     if (isPlayerSelected(p)) {
-      setMembers((prev) =>
+      applyMembersChange((prev) =>
         prev.filter(
           (m) =>
             m.key !== idKey &&
@@ -247,7 +289,7 @@ export const AliasEditorModal: React.FC<AliasEditorModalProps> = ({
         )
       );
     } else {
-      setMembers((prev) => [
+      applyMembersChange((prev) => [
         ...prev,
         {
           key: idKey,
@@ -266,7 +308,7 @@ export const AliasEditorModal: React.FC<AliasEditorModalProps> = ({
       .map((s) => s.trim())
       .filter(Boolean);
     if (names.length === 0) return;
-    setMembers((prev) => {
+    applyMembersChange((prev) => {
       const next = [...prev];
       const existingRn = new Set(
         prev.map((m) => `rn:${m.room.toLowerCase()}:${m.player_name.toLowerCase()}`)
@@ -308,6 +350,7 @@ export const AliasEditorModal: React.FC<AliasEditorModalProps> = ({
       const saved = await api.saveAlias({
         alias_id: editingAlias?.alias_id,
         name: trimmed,
+        folder: folder.trim(),
         members: payloadMembers,
       });
       onNotify?.(
@@ -337,8 +380,8 @@ export const AliasEditorModal: React.FC<AliasEditorModalProps> = ({
   );
 
   const isDirty = useMemo(
-    () => buildDraftSig(name, members, minDate, maxDate) !== initialSigRef.current,
-    [name, members, minDate, maxDate]
+    () => buildDraftSig(name, folder, members, minDate, maxDate) !== initialSigRef.current,
+    [name, folder, members, minDate, maxDate]
   );
 
   const selectedHandsSum = useMemo(
@@ -346,9 +389,27 @@ export const AliasEditorModal: React.FC<AliasEditorModalProps> = ({
     [members]
   );
 
+  const hasMixedDates = useMemo(() => {
+    if (members.length <= 1) return false;
+    const sigs = new Set(
+      members.map((m) => `${m.min_timestamp_utc ?? ''}:${m.max_timestamp_utc ?? ''}`)
+    );
+    return sigs.size > 1;
+  }, [members]);
+
+  const visibleMembers = useMemo(() => {
+    const q = memberQuery.trim().toLowerCase();
+    if (!q) return members;
+    return members.filter(
+      (m) =>
+        m.player_name.toLowerCase().includes(q) ||
+        roomLabel(m.room).toLowerCase().includes(q)
+    );
+  }, [members, memberQuery]);
+
   const attemptClose = () => {
     if (saving) return;
-    if (isDirty && members.length > 0) {
+    if (isDirty && (Boolean(editingAlias) || members.length > 0)) {
       setDiscardConfirmOpen(true);
       return;
     }
@@ -361,9 +422,12 @@ export const AliasEditorModal: React.FC<AliasEditorModalProps> = ({
       onClose={attemptClose}
       size="wide"
       title={
-        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
-          <Users size={16} style={{ color: 'var(--accent)' }} />
-          <span>
+        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8, minWidth: 0, maxWidth: '100%' }}>
+          <Users size={16} style={{ color: 'var(--accent)', flex: 'none' }} />
+          <span
+            style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', minWidth: 0 }}
+            title={editingAlias ? editingAlias.name : undefined}
+          >
             {editingAlias
               ? tr(`Редактировать алиас «${editingAlias.name}»`, `Edit Alias "${editingAlias.name}"`)
               : tr('Создать мультирумный алиас', 'Create Multi-Room Alias')}
@@ -432,8 +496,15 @@ export const AliasEditorModal: React.FC<AliasEditorModalProps> = ({
       }
     >
       <div className="form-grid" style={{ gap: 10 }}>
-        {/* Row 1: Alias name + optional date toggle */}
-        <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) auto', gap: 8, alignItems: 'end' }}>
+        {/* Row 1: Alias name + optional Group + optional date toggle */}
+        <div
+          style={{
+            display: 'grid',
+            gridTemplateColumns: 'minmax(0, 1.3fr) minmax(130px, 0.9fr) auto',
+            gap: 8,
+            alignItems: 'end',
+          }}
+        >
           <div className="form-row" style={{ margin: 0 }}>
             <label>{tr('Название алиаса', 'Alias name')}</label>
             <input
@@ -450,6 +521,21 @@ export const AliasEditorModal: React.FC<AliasEditorModalProps> = ({
               autoFocus
             />
           </div>
+          <div className="form-row" style={{ margin: 0 }}>
+            <label>{tr('Группа (необяз.)', 'Group (optional)')}</label>
+            <input
+              className="pd-input"
+              list="alias-editor-folder-opts"
+              value={folder}
+              onChange={(e) => setFolder(e.target.value)}
+              placeholder={tr('Напр. PS10 GROUP', 'e.g. PS10 GROUP')}
+            />
+            <datalist id="alias-editor-folder-opts">
+              {existingFolders.map((f) => (
+                <option key={f} value={f} />
+              ))}
+            </datalist>
+          </div>
           <button
             type="button"
             className={`pd-btn sm ${showDates ? 'active' : 'ghost'}`}
@@ -460,53 +546,92 @@ export const AliasEditorModal: React.FC<AliasEditorModalProps> = ({
         </div>
 
         {showDates ? (
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
-            <div className="form-row" style={{ margin: 0 }}>
-              <label>{tr('Дата от', 'Date from')}</label>
-              <input
-                className="pd-input"
-                type="date"
-                value={minDate}
-                onChange={(e) => setMinDate(e.target.value)}
-              />
+          <div style={{ display: 'grid', gap: 6 }}>
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+              <div className="form-row" style={{ margin: 0 }}>
+                <label>{tr('Дата от', 'Date from')}</label>
+                <input
+                  className="pd-input"
+                  type="date"
+                  value={minDate}
+                  onChange={(e) => {
+                    datesEditedRef.current = true;
+                    setMinDate(e.target.value);
+                  }}
+                />
+              </div>
+              <div className="form-row" style={{ margin: 0 }}>
+                <label>{tr('Дата до', 'Date to')}</label>
+                <input
+                  className="pd-input"
+                  type="date"
+                  value={maxDate}
+                  onChange={(e) => {
+                    datesEditedRef.current = true;
+                    setMaxDate(e.target.value);
+                  }}
+                />
+              </div>
             </div>
-            <div className="form-row" style={{ margin: 0 }}>
-              <label>{tr('Дата до', 'Date to')}</label>
-              <input
-                className="pd-input"
-                type="date"
-                value={maxDate}
-                onChange={(e) => setMaxDate(e.target.value)}
-              />
-            </div>
+            {hasMixedDates ? (
+              <div className="faint" style={{ fontSize: 11.5 }}>
+                {tr(
+                  'У участников заданы разные даты; изменение поля «Дата от»/«Дата до» применится ко всем участникам алиаса.',
+                  'Members currently have different date bounds; editing From/To here will apply to all members.'
+                )}
+              </div>
+            ) : null}
           </div>
         ) : null}
 
         {/* Selected Members Chips */}
         <div className="alias-chips-box">
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
             <span style={{ fontSize: 11.5, fontWeight: 650, color: 'var(--dim)' }}>
               {tr('Игроки в алиасе', 'Alias Members')} ({members.length}
               {selectedHandsSum > 0 ? ` · ${fmtInt(selectedHandsSum)} ${tr('рук', 'hands')}` : ''})
+              {memberQuery.trim() ? ` · ${tr(`показано ${visibleMembers.length}`, `shown ${visibleMembers.length}`)}` : ''}
             </span>
-            {members.length > 0 ? (
-              <button
-                type="button"
-                className="pd-btn xs ghost"
-                style={{ color: 'var(--dim)' }}
-                onClick={() => setMembers([])}
-              >
-                {tr('Очистить', 'Clear')}
-              </button>
-            ) : null}
+            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+              {members.length > 8 || memberQuery.trim() ? (
+                <div style={{ position: 'relative', display: 'inline-flex', alignItems: 'center' }}>
+                  <Search size={11} style={{ position: 'absolute', left: 7, color: 'var(--faint)', pointerEvents: 'none' }} />
+                  <input
+                    className="pd-input xs"
+                    data-testid="alias-member-filter"
+                    style={{ width: 170, paddingLeft: 23, height: 24, fontSize: 11.5 }}
+                    value={memberQuery}
+                    onChange={(e) => setMemberQuery(e.target.value)}
+                    placeholder={tr('Фильтр участников…', 'Filter members…')}
+                  />
+                </div>
+              ) : null}
+              {members.length > 0 ? (
+                <button
+                  type="button"
+                  className="pd-btn xs ghost"
+                  style={{ color: 'var(--dim)' }}
+                  onClick={() => {
+                    applyMembersChange(() => []);
+                    setMemberQuery('');
+                  }}
+                >
+                  {tr('Очистить', 'Clear')}
+                </button>
+              ) : null}
+            </div>
           </div>
           {members.length === 0 ? (
             <div className="faint" style={{ fontSize: 12 }}>
               {tr('Выберите ники ниже.', 'Select nicknames below.')}
             </div>
+          ) : visibleMembers.length === 0 ? (
+            <div className="faint" style={{ fontSize: 12 }}>
+              {tr('Никто из участников не подходит под фильтр.', 'No alias members match filter.')}
+            </div>
           ) : (
             <div className="alias-chips-list">
-              {members.map((m) => (
+              {visibleMembers.map((m) => (
                 <span key={m.key} className="alias-chip">
                   <b>{m.player_name}</b>
                   <small>
@@ -516,7 +641,7 @@ export const AliasEditorModal: React.FC<AliasEditorModalProps> = ({
                   <button
                     type="button"
                     aria-label={tr(`Убрать ${m.player_name}`, `Remove ${m.player_name}`)}
-                    onClick={() => setMembers((prev) => prev.filter((x) => x.key !== m.key))}
+                    onClick={() => applyMembersChange((prev) => prev.filter((x) => x.key !== m.key))}
                   >
                     <X size={11} />
                   </button>

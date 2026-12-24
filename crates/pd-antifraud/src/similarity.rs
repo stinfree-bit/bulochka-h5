@@ -397,7 +397,7 @@ pub fn extract_player_fingerprint_cancellable<F: Fn() -> bool + Sync>(
                     return Err(AntiFraudError::Stats(pd_stats::StatsError::Cancelled));
                 }
                 let mut part = PlayerFingerprint::default();
-                let mut recs = seg.read_player_hands_ephemeral(player_id)?;
+                let mut recs = db.read_player_hands_checked(seg, player_id)?;
                 if recs.is_empty() {
                     return Ok(part);
                 }
@@ -425,22 +425,10 @@ pub fn extract_player_fingerprint_cancellable<F: Fn() -> bool + Sync>(
                     if !compiled.matches_hand(hand, &rec) {
                         continue;
                     }
-                    part.hands += 1;
-                    if hand.timestamp_utc > 0 {
-                        part.first_timestamp_utc = Some(
-                            part.first_timestamp_utc
-                                .map_or(hand.timestamp_utc, |t| t.min(hand.timestamp_utc)),
-                        );
-                        part.last_timestamp_utc = Some(
-                            part.last_timestamp_utc
-                                .map_or(hand.timestamp_utc, |t| t.max(hand.timestamp_utc)),
-                        );
-                    }
-
                     let ev_slice: &[EventV2Rec] = if hand.event_count == 0 {
                         &[]
                     } else if !is_v2 {
-                        seg.hand_events(hand)
+                        seg.try_hand_events_v1(hand)?
                     } else {
                         let b_idx = seg.event_block_for_hand_idx(rec.hand_local_idx);
                         if cur_blk.as_ref().is_none_or(|(b, _, _)| *b != b_idx) {
@@ -456,6 +444,22 @@ pub fn extract_player_fingerprint_cancellable<F: Fn() -> bool + Sync>(
                             &[]
                         }
                     };
+                    if compiled.has_decision_stack_filter()
+                        && !pd_stats::hand_matches_decision_stacks(hand, &rec, ev_slice, &compiled)
+                    {
+                        continue;
+                    }
+                    part.hands += 1;
+                    if hand.timestamp_utc > 0 {
+                        part.first_timestamp_utc = Some(
+                            part.first_timestamp_utc
+                                .map_or(hand.timestamp_utc, |t| t.min(hand.timestamp_utc)),
+                        );
+                        part.last_timestamp_utc = Some(
+                            part.last_timestamp_utc
+                                .map_or(hand.timestamp_utc, |t| t.max(hand.timestamp_utc)),
+                        );
+                    }
                     accumulate_hand_into_fingerprint(&mut part, hand, &rec, ev_slice);
                 }
                 Ok(part)
@@ -538,10 +542,7 @@ fn accumulate_hand_into_fingerprint(
     let pos_tag: &'static str = if is_hu_table {
         "HU"
     } else {
-        match Position::from_u8(canonical_hero_position(hand, player)) {
-            Position::Utg2 => "MP",
-            p => p.as_str(),
-        }
+        Position::from_u8(canonical_hero_position(hand, player)).as_str()
     };
     let combo_opt = if player.hole_len == 2 {
         Card::matrix_169_index(Card(player.hole_cards[0]), Card(player.hole_cards[1]))

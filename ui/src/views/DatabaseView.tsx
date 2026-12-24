@@ -8,6 +8,7 @@ import {
   Layers,
   Plus,
   RotateCcw,
+  Search,
   Settings,
   Square,
   Trash2,
@@ -24,6 +25,7 @@ import type {
   DatabaseInfo,
   ImportJobStatus,
   QuarantineItem,
+  StatCatalogItem,
   UploadRecord,
 } from '../api/types';
 import { useI18n } from '../i18n';
@@ -34,12 +36,13 @@ import {
   fmtDateCompact,
   fmtDurationSec,
   fmtInt,
-  fmtNum,
+  formatQuarantineReason,
   gameTypeLabel,
   roomLabel,
 } from '../utils/format';
 import { AliasEditorModal } from '../components/AliasEditorModal';
 import { AliasListPane } from '../components/AliasListPane';
+import { CohortListPane } from '../components/CohortListPane';
 import { H2nAliasImportModal } from '../components/H2nAliasImportModal';
 import type { ActiveSubjectInfo } from '../components/SubjectPickerModal';
 import { AutoImportCard } from '../components/database/AutoImportCard';
@@ -102,7 +105,11 @@ interface DatabaseViewProps {
   onOpenSettings: () => void;
   onDatabasesChanged: () => Promise<void>;
   onSubjectsChanged: () => Promise<void>;
+  subjectsRev?: number;
+  catalog?: StatCatalogItem[];
   aliases?: AliasDto[];
+  aliasFolders?: string[];
+  cohortFolders?: string[];
   onDetachSubject?: (info: ActiveSubjectInfo) => void;
   onNotify: (tone: 'info' | 'good' | 'bad', msg: string) => void;
 }
@@ -129,7 +136,11 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
   onOpenSettings,
   onDatabasesChanged,
   onSubjectsChanged,
+  subjectsRev = 0,
+  catalog = [],
   aliases = [],
+  aliasFolders = [],
+  cohortFolders = [],
   onDetachSubject,
   onNotify,
 }) => {
@@ -192,8 +203,17 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
   const [confirmBusy, setConfirmBusy] = useState(false);
 
   const [uploads, setUploads] = useState<UploadRecord[]>([]);
+  const [uploadsDbUuid, setUploadsDbUuid] = useState<string>('');
+  const [uploadsGen, setUploadsGen] = useState<number | null>(null);
+  const [uploadSearch, setUploadSearch] = useState('');
+  const [dbSearch, setDbSearch] = useState('');
+  const [dbSort, setDbSort] = useState<'default' | 'name' | 'hands_desc' | 'size_desc'>('default');
   const [quarantine, setQuarantine] = useState<QuarantineItem[]>([]);
   const [quarantineTotal, setQuarantineTotal] = useState(0);
+  const [quarantineOffset, setQuarantineOffset] = useState(0);
+  const [quarantineLoading, setQuarantineLoading] = useState(false);
+  const [quarantineSearch, setQuarantineSearch] = useState('');
+  const [quarantineRoomFilter, setQuarantineRoomFilter] = useState('');
   const [expandedQId, setExpandedQId] = useState<number | null>(null);
 
   const [aliasEditorOpen, setAliasEditorOpen] = useState(false);
@@ -202,6 +222,8 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
 
   const [cohorts, setCohorts] = useState<CohortDto[]>([]);
   const [cohortName, setCohortName] = useState('');
+  const [cohortFolder, setCohortFolder] = useState('');
+  const [creatingCohort, setCreatingCohort] = useState(false);
   const [cohortMinHandsText, setCohortMinHandsText] = useState('300');
   const [cohortConds, setCohortConds] = useState<Array<CohortCondition & { valueText: string }>>([
     { stat_id: 'VPIP', op: '>=', value: 20, valueText: '20' },
@@ -209,19 +231,55 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
   ]);
 
   const loadSeqRef = useRef(0);
+  const QUARANTINE_PAGE_SIZE = 100;
+
+  const loadQuarantinePage = useCallback(
+    async (nextOffset: number) => {
+      if (!activeDbPath) return;
+      const safeOffset = Math.max(0, nextOffset);
+      const seq = loadSeqRef.current;
+      setQuarantineLoading(true);
+      try {
+        const qRes = await api.listQuarantine({ limit: QUARANTINE_PAGE_SIZE, offset: safeOffset });
+        if (seq !== loadSeqRef.current) return;
+        if (qRes.items.length === 0 && safeOffset > 0 && qRes.total_live_quarantined > 0) {
+          const fallbackRes = await api.listQuarantine({ limit: QUARANTINE_PAGE_SIZE, offset: 0 });
+          if (seq !== loadSeqRef.current) return;
+          setQuarantine(fallbackRes.items);
+          setQuarantineTotal(fallbackRes.total_live_quarantined);
+          setQuarantineOffset(0);
+          setExpandedQId(null);
+          return;
+        }
+        setQuarantine(qRes.items);
+        setQuarantineTotal(qRes.total_live_quarantined);
+        setQuarantineOffset(safeOffset);
+        setExpandedQId(null);
+      } catch {
+        // Ignore if DB not initialized
+      } finally {
+        if (seq === loadSeqRef.current) setQuarantineLoading(false);
+      }
+    },
+    [activeDbPath]
+  );
+
   const loadOperationalData = useCallback(async () => {
     if (!activeDbPath) return;
     const seq = ++loadSeqRef.current;
     try {
       const [uRes, qRes, cRes] = await Promise.all([
         api.listUploads(),
-        api.listQuarantine({ limit: 100 }),
+        api.listQuarantine({ limit: QUARANTINE_PAGE_SIZE, offset: 0 }),
         api.listCohorts(),
       ]);
       if (seq !== loadSeqRef.current) return; // a newer load or a DB switch superseded this one
       setUploads(uRes.uploads);
+      setUploadsDbUuid(uRes.db_uuid);
+      setUploadsGen(uRes.manifest_generation);
       setQuarantine(qRes.items);
       setQuarantineTotal(qRes.total_live_quarantined);
+      setQuarantineOffset(0);
       setCohorts(cRes.cohorts);
     } catch {
       // Ignore if DB not initialized
@@ -232,18 +290,30 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
     setCompactTargetDb(null);
     setConfirmModal(null);
     setExpandedQId(null);
+    setUploads([]);
+    setUploadsDbUuid('');
+    setUploadsGen(null);
+    setQuarantineOffset(0);
+    setQuarantineSearch('');
+    setQuarantineRoomFilter('');
+    setUploadSearch('');
     setImportPath('');
     setSelectedImportPaths([]);
+  }, [activeDbPath]);
+
+  useEffect(() => {
     if (!activeDbPath) {
       loadSeqRef.current++;
       setUploads([]);
+      setUploadsDbUuid('');
+      setUploadsGen(null);
       setQuarantine([]);
       setQuarantineTotal(0);
       setCohorts([]);
       return;
     }
     void loadOperationalData();
-  }, [activeDbPath, loadOperationalData]);
+  }, [activeDbPath, subjectsRev, loadOperationalData]);
 
   // Reload uploads & quarantine automatically when a hoisted streaming import job completes
   useEffect(() => {
@@ -367,25 +437,6 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
       onNotify(
         'bad',
         err instanceof Error ? err.message : tr('Не удалось открыть диалог выбора файлов', 'Failed to open file picker')
-      );
-    }
-  };
-
-  const handlePickH2nConfigDir = async () => {
-    try {
-      const res = await api.pickFolder({
-        title: tr('Выбрать папку Hand2Note 3 Config', 'Select Hand2Note 3 Config Folder'),
-        initial_dir: h2nConfigPath.trim() || undefined,
-      });
-      if (!res.cancelled && res.path) {
-        onChangeH2nConfigPath(cleanPath(res.path));
-      }
-    } catch (err: unknown) {
-      onNotify(
-        'bad',
-        err instanceof Error
-          ? err.message
-          : tr('Не удалось открыть диалог выбора папки', 'Failed to open folder picker')
       );
     }
   };
@@ -552,6 +603,18 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
 
   const handleRollback = (upload: UploadRecord) => {
     if (activeImportJob?.status === 'running') return;
+    if (!uploadsDbUuid) {
+      onNotify(
+        'bad',
+        tr(
+          'Список заливок не привязан к активной базе — обновите список',
+          'Uploads list is not bound to the active database — please reload'
+        )
+      );
+      return;
+    }
+    const targetDbUuid = uploadsDbUuid;
+    const targetGen = uploadsGen;
     setConfirmModal({
       title: tr(`Откатить заливку #${upload.upload_id}?`, `Roll back upload #${upload.upload_id}?`),
       body: tr(
@@ -561,8 +624,24 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
       confirmLabel: tr('Откатить', 'Rollback'),
       onConfirm: async () => {
         try {
-          await api.rollbackUpload(upload.upload_id);
-          onNotify('info', tr(`Заливка #${upload.upload_id} откачена мгновенно`, `Upload #${upload.upload_id} rolled back`));
+          const res = await api.rollbackUpload(upload.upload_id, {
+            expected_db_uuid: targetDbUuid,
+            expected_generation: targetGen,
+          });
+          if (!res.rolled_back) {
+            onNotify(
+              'info',
+              tr(
+                `Заливка #${upload.upload_id} уже была откачена или отсутствует`,
+                `Upload #${upload.upload_id} was already rolled back or missing`
+              )
+            );
+          } else {
+            onNotify(
+              'info',
+              tr(`Заливка #${upload.upload_id} откачена мгновенно`, `Upload #${upload.upload_id} rolled back`)
+            );
+          }
           await onDatabasesChanged();
           await onSubjectsChanged();
           await loadOperationalData();
@@ -573,26 +652,42 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
     });
   };
 
+  const parsedMinHandsTrim = cohortMinHandsText.trim();
+  const parsedMinHandsNum = Number(parsedMinHandsTrim);
+  const cohortMinHandsValid =
+    /^\d+$/.test(parsedMinHandsTrim) && Number.isFinite(parsedMinHandsNum) && parsedMinHandsNum >= 1;
+  const cohortInvalidCondIndices = useMemo(() => {
+    const invalid = new Set<number>();
+    cohortConds.forEach((c, idx) => {
+      const t = c.valueText.trim();
+      const v = Number(t);
+      if (!t || !Number.isFinite(v)) invalid.add(idx);
+    });
+    return invalid;
+  }, [cohortConds]);
+  const cohortFormValid =
+    Boolean(cohortName.trim()) && cohortMinHandsValid && cohortInvalidCondIndices.size === 0;
+
   const handleCreateCohort = async () => {
-    if (!cohortName.trim()) return;
-    const parsedMinHands = Math.max(1, Math.floor(Number(cohortMinHandsText) || 1));
+    if (!cohortFormValid || creatingCohort) return;
+    const parsedMinHands = Math.floor(parsedMinHandsNum);
+    setCreatingCohort(true);
     try {
       const created = await api.createCohort({
         name: cohortName.trim(),
         mode: 'dynamic',
+        folder: cohortFolder.trim(),
         rule: {
           min_hands: parsedMinHands,
-          conditions: cohortConds.map(({ stat_id, op, valueText }) => {
-            const parsed = parseFloat(valueText);
-            return {
-              stat_id,
-              op,
-              value: Number.isFinite(parsed) ? parsed : 0,
-            };
-          }),
+          conditions: cohortConds.map(({ stat_id, op, valueText }) => ({
+            stat_id,
+            op,
+            value: Number(valueText.trim()),
+          })),
         },
       });
       setCohortName('');
+      setCohortFolder('');
       onNotify(
         'good',
         tr(
@@ -604,6 +699,8 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
       await onSubjectsChanged();
     } catch (err: unknown) {
       onNotify('bad', err instanceof Error ? err.message : tr('Ошибка создания когорты', 'Failed to create cohort'));
+    } finally {
+      setCreatingCohort(false);
     }
   };
 
@@ -637,6 +734,7 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
       return Math.min(99, Math.round(96 + frac * 3));
     }
     if (j.phase === 'indexing') return 94;
+    if (j.phase === 'backfilling_ev') return 2;
     if (j.hands_total > 0) {
       return Math.min(92, Math.round((j.hands_done / j.hands_total) * 92));
     }
@@ -705,13 +803,17 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
           <div className="db-action-grid" style={{ flex: 'none' }}>
             {/* Streaming Folder/File Importer */}
             <div className="pd-panel" style={{ padding: 13, display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: 9, alignContent: 'start', minWidth: 0 }}>
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-                <div style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
+              <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 8, minWidth: 0 }}>
+                <div style={{ display: 'inline-flex', alignItems: 'center', gap: 7, flex: 'none' }}>
                   <Upload size={15} style={{ color: 'var(--hero)' }} />
                   <b>{tr('Импорт рук в базу', 'Import Hands')}</b>
                 </div>
                 {activeDbPath ? (
-                  <span className="pd-badge gold" title={cleanPath(activeDbPath)}>
+                  <span
+                    className="pd-badge gold"
+                    title={cleanPath(activeDbPath)}
+                    style={{ maxWidth: '100%', minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', display: 'inline-block' }}
+                  >
                     {fileBasename(activeDbPath)}
                   </span>
                 ) : null}
@@ -1182,7 +1284,9 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
                   ? tr('Компакция остановлена', 'Compaction stopped')
                   : cj.status === 'error'
                     ? tr('Ошибка компакции', 'Compaction error')
-                    : cj.phase === 'flushing'
+                    : cj.phase === 'backfilling_ev'
+                      ? tr('Досчёт EV-оверлеев…', 'Backfilling EV overlays…')
+                      : cj.phase === 'flushing'
                       ? tr('Сжатие нового сегмента…', 'Compressing new segment…')
                       : cj.phase === 'indexing'
                         ? tr('Пересборка индексов…', 'Rebuilding indices…')
@@ -1356,18 +1460,74 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
           })() : null}
 
           {/* Active & Registered .pddb Cards (clean ellipsis path, nowrap Б/руку, hide unneeded Компакция & Карантин: 0!) */}
+          {databases.length > 4 || dbSearch.trim() ? (
+            <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8, flex: 'none' }}>
+              <div style={{ position: 'relative', flex: '1 1 220px', maxWidth: 340, display: 'flex', alignItems: 'center' }}>
+                <Search size={13} style={{ position: 'absolute', left: 9, color: 'var(--faint)', pointerEvents: 'none' }} />
+                <input
+                  className="pd-input sm"
+                  data-testid="db-list-search"
+                  style={{ width: '100%', paddingLeft: 28 }}
+                  value={dbSearch}
+                  onChange={(e) => setDbSearch(e.target.value)}
+                  placeholder={tr('Поиск баз данных…', 'Search databases…')}
+                />
+              </div>
+              <PdSelect
+                size="sm"
+                ariaLabel={tr('Сортировка баз данных', 'Sort databases')}
+                style={{ width: 195 }}
+                value={dbSort}
+                onChange={(v) => setDbSort(v as 'default' | 'name' | 'hands_desc' | 'size_desc')}
+                options={[
+                  { value: 'default', label: tr('По умолчанию (активная)', 'Default (active)') },
+                  { value: 'name', label: tr('По названию (A–Z)', 'By name (A–Z)') },
+                  { value: 'hands_desc', label: tr('Больше рук сначала', 'Most hands first') },
+                  { value: 'size_desc', label: tr('Больше на диске', 'Largest size first') },
+                ]}
+              />
+            </div>
+          ) : null}
           <div className="db-grid" style={{ flex: 'none' }}>
-            {databases.map((db) => {
+            {(() => {
+              const dq = dbSearch.trim().toLowerCase();
+              const filteredDbs = databases.filter(
+                (db) => !dq || db.name.toLowerCase().includes(dq) || cleanPath(db.path).toLowerCase().includes(dq)
+              );
+              const visibleDbs =
+                dbSort === 'default'
+                  ? filteredDbs
+                  : [...filteredDbs].sort((a, b) => {
+                      if (dbSort === 'name') return a.name.localeCompare(b.name);
+                      if (dbSort === 'hands_desc') return b.total_hands - a.total_hands || a.name.localeCompare(b.name);
+                      return b.disk_bytes - a.disk_bytes || a.name.localeCompare(b.name);
+                    });
+              if (databases.length > 0 && visibleDbs.length === 0) {
+                return (
+                  <div className="pd-empty" style={{ gridColumn: '1 / -1' }}>
+                    {tr('Базы данных по фильтру не найдены.', 'No databases match filter.')}
+                  </div>
+                );
+              }
+              return visibleDbs.map((db) => {
               const displayPath = cleanPath(db.path);
-              const bytesPerHand =
-                db.bytes_per_hand != null
+              const isSummaryLoading = Boolean(db.summary_loading);
+              const bytesPerHand = isSummaryLoading
+                ? null
+                : db.bytes_per_hand != null
                   ? db.bytes_per_hand
                   : db.total_hands > 0
                     ? db.disk_bytes / db.total_hands
                     : null;
               const optimalSegments = Math.max(1, Math.ceil(db.total_hands / 500_000));
               const needsCompaction =
-                db.tombstoned_hands > 0 || db.active_segments > optimalSegments + 1;
+                !isSummaryLoading &&
+                (db.tombstoned_hands > 0 ||
+                  (db.active_segments >= 12 &&
+                    (db.active_segments >= optimalSegments * 2 ||
+                      db.active_segments >= optimalSegments + 20)));
+              const needsFormatsBackfill =
+                !isSummaryLoading && Boolean(db.needs_formats_backfill) && db.total_hands > 0;
               const compactBtnLabel =
                 db.tombstoned_hands > 0
                   ? tr(`Компакция (−${fmtInt(db.tombstoned_hands)} отк.)`, `Compact (−${fmtInt(db.tombstoned_hands)} purged)`)
@@ -1394,12 +1554,12 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
                     {displayPath}
                   </div>
                   <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '5px 12px', fontSize: 12.5 }}>
-                    <span style={{ whiteSpace: 'nowrap' }}>{tr('Рук:', 'Hands:')} <b>{fmtInt(db.total_hands)}</b></span>
-                    <span style={{ whiteSpace: 'nowrap' }}>{tr('Игроков:', 'Players:')} <b>{fmtInt(db.unique_players)}</b></span>
-                    <span style={{ whiteSpace: 'nowrap' }}>{tr('На диске:', 'On disk:')} <b>{fmtBytes(db.disk_bytes, lang)}</b></span>
+                    <span style={{ whiteSpace: 'nowrap' }}>{tr('Рук:', 'Hands:')} <b>{isSummaryLoading ? '…' : fmtInt(db.total_hands)}</b></span>
+                    <span style={{ whiteSpace: 'nowrap' }}>{tr('Игроков:', 'Players:')} <b>{isSummaryLoading ? '…' : fmtInt(db.unique_players)}</b></span>
+                    <span style={{ whiteSpace: 'nowrap' }}>{tr('На диске:', 'On disk:')} <b>{isSummaryLoading ? '…' : fmtBytes(db.disk_bytes, lang)}</b></span>
                     <span style={{ whiteSpace: 'nowrap' }}>
                       {tr('Плотность:', 'Density:')}{' '}
-                      <b>{bytesPerHand != null ? `${fmtInt(bytesPerHand)} ${tr('Б/руку', 'B/hand')}` : '--'}</b>
+                      <b>{isSummaryLoading ? '…' : bytesPerHand != null ? `${fmtInt(bytesPerHand)} ${tr('Б/руку', 'B/hand')}` : '--'}</b>
                     </span>
                     {db.active_segments > 1 ? (
                       <span style={{ whiteSpace: 'nowrap' }}>{tr('Сегментов:', 'Segments:')} <b>{fmtInt(db.active_segments)}</b></span>
@@ -1420,7 +1580,7 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
                       ))}
                     </div>
                   ) : null}
-                  {db.is_active && db.summary_dirty ? (
+                  {db.is_active && (db.summary_dirty || db.ev_overlay_backfill_pending) ? (
                     <div
                       style={{
                         display: 'flex',
@@ -1436,10 +1596,20 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
                       }}
                     >
                       <span>
-                        {tr(
-                          'Сводка игроков устарела после прерванного импорта (попапы точны).',
-                          'Player counters need a refresh after an interrupted import (popups stay exact).'
-                        )}
+                        {db.ev_overlay_backfill_pending && db.summary_dirty
+                          ? tr(
+                              'Нужен пересчёт All-in EV для ранее догруженных карт и обновление сводки игроков (EV в статах, графиках и счётчиках устарел).',
+                              'All-in EV backfill for legacy merged hole cards and player counter refresh are pending (EV in stats, graphs, and counters is stale).'
+                            )
+                          : db.ev_overlay_backfill_pending
+                            ? tr(
+                                'Для ранее догруженных шоудаун-карт не завершён пересчёт All-in EV (EV в статах, графиках и сводке устарел до пересчёта).',
+                                'All-in EV backfill is pending for legacy merged hole cards (EV in stats, graphs, and summary is stale until refreshed).'
+                              )
+                            : tr(
+                                'Сводка игроков устарела после прерванного импорта (попапы точны).',
+                                'Player counters need a refresh after an interrupted import (popups stay exact).'
+                              )}
                       </span>
                       <button
                         type="button"
@@ -1448,13 +1618,25 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
                         onClick={() => void handleRebuildSummary()}
                         style={{ flex: 'none' }}
                       >
-                        {rebuildingSummary
-                          ? tr('Обновляю…', 'Refreshing…')
-                          : tr('Обновить счётчики', 'Refresh counters')}
+                        {db.ev_overlay_backfill_pending
+                          ? rebuildingSummary
+                            ? tr('Пересчитываю EV…', 'Recalculating EV…')
+                            : tr('Пересчитать EV', 'Recalculate EV')
+                          : rebuildingSummary
+                            ? tr('Обновляю…', 'Refreshing…')
+                            : tr('Обновить счётчики', 'Refresh counters')}
                       </button>
                     </div>
                   ) : null}
-                  {!db.is_active || needsCompaction || (db.is_active && db.total_hands > 0) ? (
+                  {!db.is_active && db.ev_overlay_backfill_pending ? (
+                    <div style={{ fontSize: 11, color: '#f59e0b' }}>
+                      {tr(
+                        'Ожидает пересчёт All-in EV для ранее догруженных карт (откройте базу и нажмите «Пересчитать EV»).',
+                        'All-in EV backfill pending for legacy merged hole cards (activate DB and click "Recalculate EV").'
+                      )}
+                    </div>
+                  ) : null}
+                  {!db.is_active || needsCompaction || (db.is_active && needsFormatsBackfill) ? (
                     <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 2, justifyContent: 'space-between', alignItems: 'center' }}>
                       {!db.is_active ? (
                         <>
@@ -1503,7 +1685,7 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
                                   : compactBtnLabel}
                             </button>
                           ) : null}
-                          {db.total_hands > 0 ? (
+                          {needsFormatsBackfill ? (
                             <button
                               type="button"
                               className="pd-btn sm"
@@ -1526,20 +1708,48 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
                   ) : null}
                 </div>
               );
-            })}
+            });
+            })()}
           </div>
         </div>
       ) : null}
 
       {/* TAB 2: Upload Journal + Ghost Rollback */}
-      {tab === 'uploads' ? (
+      {tab === 'uploads' ? (() => {
+        const uq = uploadSearch.trim().toLowerCase();
+        const filteredUploads = uq
+          ? uploads.filter((u) =>
+              `#${u.upload_id} ${cleanPath(u.source_path)} ${u.rooms.map(roomLabel).join(' ')}`
+                .toLowerCase()
+                .includes(uq)
+            )
+          : uploads;
+        return (
         <div className="pd-panel scroll-col">
-          <div className="pd-panel-head">
-            <h3 className="pd-panel-title">{tr('Журнал заливок', 'Upload Journal')}</h3>
+          <div className="pd-panel-head" style={{ gap: 10, flexWrap: 'wrap' }}>
+            <h3 className="pd-panel-title">
+              {tr('Журнал заливок', 'Upload Journal')} ({fmtInt(filteredUploads.length)}
+              {uq ? ` / ${fmtInt(uploads.length)}` : ''})
+            </h3>
+            {uploads.length > 5 || uploadSearch.trim() ? (
+              <div style={{ position: 'relative', width: 250, maxWidth: '100%', display: 'flex', alignItems: 'center', marginLeft: 'auto' }}>
+                <Search size={13} style={{ position: 'absolute', left: 9, color: 'var(--faint)', pointerEvents: 'none' }} />
+                <input
+                  className="pd-input xs"
+                  data-testid="db-uploads-search"
+                  style={{ width: '100%', paddingLeft: 28, height: 27 }}
+                  value={uploadSearch}
+                  onChange={(e) => setUploadSearch(e.target.value)}
+                  placeholder={tr('Поиск заливки (путь, рум, #ID)…', 'Search uploads (path, room, #ID)…')}
+                />
+              </div>
+            ) : null}
           </div>
           <div className="scroll-body">
             {uploads.length === 0 ? (
               <div className="pd-empty">{tr('В этой базе ещё нет заливок.', 'No uploads in this database yet.')}</div>
+            ) : filteredUploads.length === 0 ? (
+              <div className="pd-empty">{tr('По фильтру заливок не найдено.', 'No uploads match filter.')}</div>
             ) : (
               <div className="pd-table-wrap">
                 <table className="pd-table">
@@ -1557,7 +1767,7 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
                     </tr>
                   </thead>
                   <tbody>
-                    {uploads.map((u) => {
+                    {filteredUploads.map((u) => {
                       const fullPath = cleanPath(u.source_path);
                       const roomsPretty = u.rooms.map(roomLabel).join(', ') || '--';
                       return (
@@ -1596,26 +1806,132 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
             )}
           </div>
         </div>
-      ) : null}
+        );
+      })() : null}
 
       {/* TAB 3: Quarantine Inspector */}
-      {tab === 'quarantine' ? (
+      {tab === 'quarantine' ? (() => {
+        const roomSet = Array.from(
+          new Set(quarantine.map((q) => (q.room_hint || 'unknown').toLowerCase()))
+        ).sort();
+        const qq = quarantineSearch.trim().toLowerCase();
+        const formattedItems = quarantine.map((q) => ({
+          q,
+          formattedReason: formatQuarantineReason(q.reason, lang, q.raw_snippet),
+        }));
+        const filteredQuarantine = formattedItems.filter(({ q, formattedReason }) => {
+          const r = (q.room_hint || 'unknown').toLowerCase();
+          if (quarantineRoomFilter && r !== quarantineRoomFilter) return false;
+          if (!qq) return true;
+          return (
+            q.reason.toLowerCase().includes(qq) ||
+            formattedReason.headline.toLowerCase().includes(qq) ||
+            (formattedReason.technical || '').toLowerCase().includes(qq) ||
+            roomLabel(r).toLowerCase().includes(qq) ||
+            `#${q.upload_id}`.includes(qq) ||
+            (q.raw_snippet || '').toLowerCase().includes(qq)
+          );
+        });
+        const pageStart = quarantineTotal > 0 ? quarantineOffset + 1 : 0;
+        const pageEnd = quarantineOffset + quarantine.length;
+        const hasPrev = quarantineOffset > 0;
+        const hasNext = quarantineOffset + quarantine.length < quarantineTotal;
+        return (
         <div className="pd-panel scroll-col">
-          <div className="pd-panel-head">
-            <h3 className="pd-panel-title">
-              <AlertTriangle size={15} style={{ color: 'var(--a-allin)' }} />
-              {tr('Карантин раздач', 'Quarantined Hands')} ({fmtInt(quarantineTotal)})
-            </h3>
-            <span className="dim" style={{ fontSize: 12 }}>
-              {tr('0 тихих потерь — каждая проблемная раздача сохранена с причиной', 'Zero silent drops — every rejected hand is stored with its exact reason')}
-            </span>
+          <div className="pd-panel-head" style={{ gap: 8, flexWrap: 'wrap' }}>
+            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              <h3 className="pd-panel-title">
+                <AlertTriangle size={15} style={{ color: 'var(--a-allin)' }} />
+                {tr('Карантин раздач', 'Quarantined Hands')} ({fmtInt(quarantineTotal)})
+              </h3>
+              {quarantine.length > 0 && pageEnd >= pageStart && (quarantineTotal > quarantine.length || quarantineOffset > 0) ? (
+                <span className="pd-badge gold" data-testid="quarantine-range-badge" style={{ fontSize: 11 }}>
+                  {tr(
+                    `Показано ${fmtInt(pageStart)}–${fmtInt(pageEnd)} из ${fmtInt(quarantineTotal)}`,
+                    `Showing ${fmtInt(pageStart)}–${fmtInt(pageEnd)} of ${fmtInt(quarantineTotal)}`
+                  )}
+                </span>
+              ) : null}
+            </div>
+            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', marginLeft: 'auto' }}>
+              {quarantine.length > 0 ? (
+                <>
+                  <div style={{ position: 'relative', width: 200, display: 'flex', alignItems: 'center' }}>
+                    <Search size={12} style={{ position: 'absolute', left: 8, color: 'var(--faint)', pointerEvents: 'none' }} />
+                    <input
+                      className="pd-input xs"
+                      data-testid="quarantine-search"
+                      style={{ width: '100%', paddingLeft: 24, height: 27 }}
+                      value={quarantineSearch}
+                      onChange={(e) => setQuarantineSearch(e.target.value)}
+                      placeholder={tr('Причина, #заливка, текст…', 'Reason, #upload, text…')}
+                    />
+                  </div>
+                  <PdSelect
+                    size="xs"
+                    ariaLabel={tr('Фильтр рума в карантине', 'Filter quarantine room')}
+                    style={{ width: 135 }}
+                    value={quarantineRoomFilter}
+                    onChange={setQuarantineRoomFilter}
+                    options={[
+                      { value: '', label: tr('Все румы', 'All rooms') },
+                      ...roomSet.map((r) => ({ value: r, label: roomLabel(r) })),
+                    ]}
+                  />
+                </>
+              ) : null}
+              {quarantineTotal > QUARANTINE_PAGE_SIZE ? (
+                <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                  <button
+                    type="button"
+                    className="pd-btn xs"
+                    disabled={!hasPrev || quarantineLoading}
+                    onClick={() => void loadQuarantinePage(Math.max(0, quarantineOffset - QUARANTINE_PAGE_SIZE))}
+                  >
+                    {tr('← Назад', '← Prev')}
+                  </button>
+                  <button
+                    type="button"
+                    className="pd-btn xs"
+                    disabled={!hasNext || quarantineLoading}
+                    onClick={() => void loadQuarantinePage(quarantineOffset + QUARANTINE_PAGE_SIZE)}
+                  >
+                    {tr('Вперёд →', 'Next →')}
+                  </button>
+                </div>
+              ) : null}
+              {(() => {
+                const liveUploads = uploads.filter((u) => !u.tombstoned);
+                const confirmedHands = liveUploads.reduce((acc, u) => acc + u.hands_inserted, 0);
+                const dedupedHands = liveUploads.reduce((acc, u) => acc + u.hands_deduped, 0);
+                const jobWarnings = visibleJob?.warnings?.length ?? 0;
+                return (
+                  <span
+                    className="dim"
+                    data-testid="quarantine-reconcile-summary"
+                    style={{ fontSize: 11.5, fontVariantNumeric: 'tabular-nums' }}
+                    title={tr(
+                      'Сверка по активным заливкам текущей базы: подтверждённые руки, дубликаты, карантин и предупреждения',
+                      'Reconciliation across live uploads: confirmed hands, duplicates, quarantine, and import warnings'
+                    )}
+                  >
+                    {tr(
+                      `Сверка: подтверждено ${fmtInt(confirmedHands)} · дублей ${fmtInt(dedupedHands)} · карантин ${fmtInt(quarantineTotal)}${jobWarnings > 0 ? ` · предупреждений ${fmtInt(jobWarnings)}` : ''}`,
+                      `Reconciled: ${fmtInt(confirmedHands)} saved · ${fmtInt(dedupedHands)} dupes · ${fmtInt(quarantineTotal)} quarantined${jobWarnings > 0 ? ` · ${fmtInt(jobWarnings)} warnings` : ''}`
+                    )}
+                  </span>
+                );
+              })()}
+            </div>
           </div>
           <div className="scroll-body">
             {quarantine.length === 0 ? (
               <div className="pd-empty">{tr('Карантин пуст — проблемных раздач нет.', 'Quarantine is empty — no problematic hands.')}</div>
+            ) : filteredQuarantine.length === 0 ? (
+              <div className="pd-empty">{tr('На этой странице нет записей по выбранному фильтру.', 'No entries on this page match the filter.')}</div>
             ) : (
               <div style={{ display: 'grid', gap: 8 }}>
-                {quarantine.map((q) => {
+                {filteredQuarantine.map(({ q, formattedReason }) => {
                   const open = expandedQId === q.id;
                   return (
                     <div
@@ -1629,9 +1945,16 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
                       }}
                     >
                       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
-                        <div style={{ display: 'inline-flex', alignItems: 'center', gap: 7, flexWrap: 'wrap', minWidth: 0 }}>
-                          <span className="pd-badge red">{roomLabel(q.room_hint || 'unknown')}</span>
-                          <b style={{ fontSize: 13 }}>{q.reason}</b>
+                        <div style={{ display: 'grid', gap: 2, minWidth: 0 }}>
+                          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 7, flexWrap: 'wrap', minWidth: 0 }}>
+                            <span className="pd-badge red">{roomLabel(q.room_hint || 'unknown')}</span>
+                            <b style={{ fontSize: 13 }}>{formattedReason.headline}</b>
+                          </div>
+                          {formattedReason.technical ? (
+                            <span className="mono dim" style={{ fontSize: 11 }}>
+                              {formattedReason.technical}
+                            </span>
+                          ) : null}
                         </div>
                         <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
                           <span className="dim" style={{ fontSize: 12 }}>
@@ -1654,94 +1977,42 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
             )}
           </div>
         </div>
-      ) : null}
+        );
+      })() : null}
 
-      {/* TAB 4: Aliases */}
+      {/* TAB 4: Aliases (full width — toolbar inside AliasListPane owns Create & H2N3 Import) */}
       {tab === 'aliases' ? (
-        <div className="split-2-wide">
-          <div className="pd-panel scroll-col">
-            <div className="pd-panel-head">
-              <h3 className="pd-panel-title">{tr('Создать алиас или импортировать из H2N3', 'Create Alias or Import from H2N3')}</h3>
-            </div>
-            <div className="scroll-body form-grid">
-              <div className="sb-street-card">
-                <div style={{ fontSize: 13, fontWeight: 700 }}>{tr('Импорт .alias из Hand2Note 3 Config', 'Import .alias from Hand2Note 3 Config')}</div>
-                <div className="form-inline">
-                  <input
-                    className="pd-input mono"
-                    style={{ flex: '1 1 200px', fontSize: 12 }}
-                    value={h2nConfigPath}
-                    onChange={(e) => onChangeH2nConfigPath(e.target.value)}
-                  />
-                  <button
-                    type="button"
-                    className="pd-btn sm"
-                    onClick={() => void handlePickH2nConfigDir()}
-                    title={tr('Выбрать папку Hand2Note 3 Config', 'Select Hand2Note 3 Config folder')}
-                  >
-                    <FolderOpen size={13} />
-                    {tr('Папка…', 'Browse…')}
-                  </button>
-                  <button
-                    type="button"
-                    className="pd-btn gold sm"
-                    onClick={() => setH2nAliasImportOpen(true)}
-                  >
-                    {tr('Выбрать и импортировать…', 'Select & Import…')}
-                  </button>
-                </div>
-              </div>
-
-              <div className="sb-street-card" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
-                <div style={{ fontSize: 13, fontWeight: 700 }}>
-                  {tr('Мультирумные алиасы', 'Multi-Room Aliases')}
-                </div>
-                <button
-                  type="button"
-                  className="pd-btn gold sm"
-                  onClick={() => {
-                    setEditingAlias(null);
-                    setAliasEditorOpen(true);
-                  }}
-                >
-                  <Plus size={14} />
-                  {tr('Создать алиас', 'Create Alias')}
-                </button>
-              </div>
-            </div>
+        <div className="pd-panel scroll-col" data-testid="db-aliases-fullwidth-pane">
+          <div className="pd-panel-head">
+            <h3 className="pd-panel-title">{tr('Сохранённые алиасы', 'Saved Aliases')} ({aliases.length})</h3>
           </div>
-
-          <div className="pd-panel scroll-col">
-            <div className="pd-panel-head">
-              <h3 className="pd-panel-title">{tr('Сохранённые алиасы', 'Saved Aliases')} ({aliases.length})</h3>
-            </div>
-            <div className="scroll-body">
-              <AliasListPane
-                aliases={aliases}
-                onEditAlias={(a) => {
-                  setEditingAlias(a);
-                  setAliasEditorOpen(true);
-                }}
-                onDetachAlias={
-                  onDetachSubject
-                    ? (a) =>
-                        onDetachSubject({
-                          spec: { kind: 'alias', alias_id: a.alias_id },
-                          label: a.name,
-                          kindLabel: tr('Алиас', 'Alias'),
-                          hands: a.total_hands,
-                        })
-                    : undefined
-                }
-                onCreateAlias={() => {
-                  setEditingAlias(null);
-                  setAliasEditorOpen(true);
-                }}
-                onOpenH2nImport={() => setH2nAliasImportOpen(true)}
-                onDeleted={onSubjectsChanged}
-                onNotify={onNotify}
-              />
-            </div>
+          <div className="scroll-body" style={{ display: 'flex', flexDirection: 'column' }}>
+            <AliasListPane
+              aliases={aliases}
+              folders={aliasFolders}
+              onEditAlias={(a) => {
+                setEditingAlias(a);
+                setAliasEditorOpen(true);
+              }}
+              onDetachAlias={
+                onDetachSubject
+                  ? (a) =>
+                      onDetachSubject({
+                        spec: { kind: 'alias', alias_id: a.alias_id },
+                        label: a.name,
+                        kindLabel: tr('Алиас', 'Alias'),
+                        hands: a.total_hands,
+                      })
+                  : undefined
+              }
+              onCreateAlias={() => {
+                setEditingAlias(null);
+                setAliasEditorOpen(true);
+              }}
+              onOpenH2nImport={() => setH2nAliasImportOpen(true)}
+              onDeleted={onSubjectsChanged}
+              onNotify={onNotify}
+            />
           </div>
         </div>
       ) : null}
@@ -1767,11 +2038,28 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
                 />
               </div>
               <div className="form-row">
+                <label>{tr('Группа (необязат.)', 'Group (optional)')}</label>
+                <input
+                  className="pd-input"
+                  list="cohort-create-folder-opts"
+                  value={cohortFolder}
+                  onChange={(e) => setCohortFolder(e.target.value)}
+                  placeholder={tr('Напр. PS10 TOP', 'e.g. PS10 TOP')}
+                />
+                <datalist id="cohort-create-folder-opts">
+                  {cohortFolders.map((f) => (
+                    <option key={f} value={f} />
+                  ))}
+                </datalist>
+              </div>
+              <div className="form-row">
                 <label>{tr('Минимум рук на игрока', 'Min hands per player')}</label>
                 <input
                   className="pd-input"
                   type="number"
                   min={1}
+                  style={!cohortMinHandsValid ? { borderColor: 'var(--a-allin)' } : undefined}
+                  aria-invalid={!cohortMinHandsValid}
                   value={cohortMinHandsText}
                   onChange={(e) => setCohortMinHandsText(e.target.value)}
                 />
@@ -1791,18 +2079,39 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
                     {tr('Условие', 'Condition')}
                   </button>
                 </div>
-                {cohortConds.map((c, idx) => (
+                {cohortConds.map((c, idx) => {
+                  const fallbackStatIds = ['VPIP', 'PFR', 'THREEBET', 'CBET_FLOP', 'WWSF', 'WTSD', 'WSD', 'BB_PER_100', 'EV_BB_PER_100', 'AFQ'];
+                  const baseOpts =
+                    catalog.length > 0
+                      ? catalog.map((s) => ({
+                          value: s.id,
+                          label: s.description && s.description !== s.id ? `${s.id} — ${s.description}` : s.id,
+                          selectedLabel: s.id,
+                        }))
+                      : fallbackStatIds.map((id) => ({ value: id, label: id, selectedLabel: id }));
+                  const statOpts = baseOpts.some((o) => o.value === c.stat_id)
+                    ? baseOpts
+                    : [{ value: c.stat_id, label: c.stat_id, selectedLabel: c.stat_id }, ...baseOpts];
+                  const condInvalid = cohortInvalidCondIndices.has(idx);
+                  return (
                   <div key={idx} className="form-inline">
-                    <input
-                      className="pd-input mono"
-                      style={{ flex: '1 1 110px' }}
-                      value={c.stat_id}
-                      onChange={(e) =>
-                        setCohortConds((prev) =>
-                          prev.map((x, i) => (i === idx ? { ...x, stat_id: e.target.value } : x))
-                        )
-                      }
-                    />
+                    <div style={{ flex: '1 1 130px', minWidth: 0 }}>
+                      <PdSelect<string>
+                        size="sm"
+                        fullWidth
+                        searchable
+                        testId={`cohort-cond-stat-${idx}`}
+                        ariaLabel={tr('Стат условия когорты', 'Cohort condition stat')}
+                        searchPlaceholder={tr('Поиск стата…', 'Search stat…')}
+                        value={c.stat_id}
+                        options={statOpts}
+                        onChange={(val) =>
+                          setCohortConds((prev) =>
+                            prev.map((x, i) => (i === idx ? { ...x, stat_id: val } : x))
+                          )
+                        }
+                      />
+                    </div>
                     <PdSelect
                       ariaLabel={tr('Оператор условия когорты', 'Cohort condition operator')}
                       style={{ width: 58, flex: 'none' }}
@@ -1825,7 +2134,8 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
                       className="pd-input"
                       type="number"
                       step="any"
-                      style={{ width: 82 }}
+                      style={{ width: 82, ...(condInvalid ? { borderColor: 'var(--a-allin)' } : {}) }}
+                      aria-invalid={condInvalid}
                       value={c.valueText}
                       onChange={(e) => {
                         const raw = e.target.value;
@@ -1851,17 +2161,29 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
                       <Trash2 size={12} />
                     </button>
                   </div>
-                ))}
+                  );
+                })}
               </div>
+
+              {(!cohortMinHandsValid || cohortInvalidCondIndices.size > 0) ? (
+                <div style={{ fontSize: 12, color: 'var(--a-allin)' }} data-testid="cohort-validation-error">
+                  {tr(
+                    'Заполните корректные числа (минимум рук ≥ 1 и все пороги условий).',
+                    'Enter valid numbers (min hands ≥ 1 and all condition thresholds).'
+                  )}
+                </div>
+              ) : null}
 
               <button
                 type="button"
                 className="pd-btn gold"
-                disabled={!cohortName.trim()}
+                disabled={creatingCohort || !cohortFormValid}
                 onClick={() => void handleCreateCohort()}
               >
                 <Plus size={14} />
-                {tr('Рассчитать и сохранить когорту', 'Compute & Save Cohort')}
+                {creatingCohort
+                  ? tr('Расчёт и сохранение…', 'Computing & saving…')
+                  : tr('Рассчитать и сохранить когорту', 'Compute & Save Cohort')}
               </button>
             </div>
           </div>
@@ -1870,61 +2192,26 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
             <div className="pd-panel-head">
               <h3 className="pd-panel-title">{tr('Сохранённые когорты', 'Saved Cohorts')} ({cohorts.length})</h3>
             </div>
-            <div className="scroll-body">
-              {cohorts.length === 0 ? (
-                <div className="pd-empty">{tr('Когорт пока нет.', 'No cohorts yet.')}</div>
-              ) : (
-                <div style={{ display: 'grid', gap: 8 }}>
-                  {cohorts.map((c) => (
-                    <div key={c.cohort_id} className="db-card">
-                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                        <div style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
-                          <b>{c.name}</b>
-                          <span className="pd-badge gold">
-                            {c.mode === 'dynamic' ? tr('Динамическая', 'Dynamic') : tr('Список', 'List')}
-                          </span>
-                        </div>
-                        <button
-                          type="button"
-                          className="pd-btn xs ghost-danger"
-                          onClick={() => {
-                            setConfirmModal({
-                              title: tr(`Удалить когорту «${c.name}»?`, `Delete cohort "${c.name}"?`),
-                              body: tr(
-                                `Когорта «${c.name}» будет удалена. Игроки и раздачи в базе останутся нетронутыми.`,
-                                `Cohort "${c.name}" will be removed. Players and hands in the database stay untouched.`
-                              ),
-                              confirmLabel: tr('Удалить', 'Delete'),
-                              onConfirm: async () => {
-                                try {
-                                  await api.deleteCohort(c.cohort_id);
-                                  onNotify('info', tr(`Когорта «${c.name}» удалена`, `Cohort "${c.name}" deleted`));
-                                  await loadOperationalData();
-                                  await onSubjectsChanged();
-                                } catch (err: unknown) {
-                                  onNotify('bad', err instanceof Error ? err.message : tr('Ошибка удаления когорты', 'Failed to delete cohort'));
-                                }
-                              },
-                            });
-                          }}
-                          aria-label={tr('Удалить когорту', 'Delete cohort')}
-                        >
-                          <Trash2 size={13} />
-                        </button>
-                      </div>
-                      <div className="dim" style={{ fontSize: 12.5 }}>
-                        {tr('Игроков:', 'Players:')} <b style={{ color: 'var(--text)' }}>{fmtInt(c.member_count)}</b>
-                      </div>
-                      {c.rule ? (
-                        <div className="faint mono" style={{ fontSize: 11.5 }}>
-                          {tr('рук', 'hands')} ≥ {fmtNum(c.rule.min_hands, 0)}
-                          {c.rule.conditions.map((x) => ` · ${x.stat_id} ${x.op} ${x.value}`).join('')}
-                        </div>
-                      ) : null}
-                    </div>
-                  ))}
-                </div>
-              )}
+            <div className="scroll-body" style={{ display: 'flex', flexDirection: 'column' }}>
+              <CohortListPane
+                cohorts={cohorts}
+                folders={cohortFolders}
+                onDetachCohort={
+                  onDetachSubject
+                    ? (c) =>
+                        onDetachSubject({
+                          spec: { kind: 'cohort', cohort_id: c.cohort_id },
+                          label: c.name,
+                          kindLabel: tr('Когорта', 'Cohort'),
+                        })
+                    : undefined
+                }
+                onChanged={async () => {
+                  await loadOperationalData();
+                  await onSubjectsChanged();
+                }}
+                onNotify={onNotify}
+              />
             </div>
           </div>
         </div>
@@ -1936,6 +2223,7 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
         dbKey={activeDbPath ?? ''}
         dbIdentity={activeDbPath ?? ''}
         editingAlias={editingAlias}
+        existingFolders={aliasFolders}
         onNotify={onNotify}
         onSaved={async () => {
           await onSubjectsChanged();

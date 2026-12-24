@@ -14,8 +14,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_SEEN_ENTRIES: usize = 50_000;
 const MAX_WALK_DEPTH: usize = 6;
@@ -105,17 +105,20 @@ pub struct AutoImportRuntimeDto {
     pub folder_stats: HashMap<String, FolderRuntimeStats>,
 }
 
-type SeenMap = HashMap<String, [u64; 2]>; // key -> [size_bytes, mtime_secs]
+type SeenMap = HashMap<String, [u64; 2]>; // key -> [size_bytes, mtime_nanos]
 
 pub struct AutoImportRuntime {
     pub scanning: AtomicBool,
     pub shutdown: Arc<AtomicBool>,
     pub status: Mutex<AutoImportRuntimeDto>,
     pub id_seq: AtomicU64,
+    /// Active `run_auto_import_cycle` workers count + idle condition variable for bounded shutdown join.
+    active_workers: Mutex<usize>,
+    worker_idle_cv: Condvar,
     /// In-memory cache of `config.sqlite::auto_import_seen` so background polls never re-parse
     /// tens of thousands of JSON entries from SQLite every 15 seconds.
     pub seen_cache: Mutex<Option<SeenMap>>,
-    /// Fast pre-`canonicalize()` cache: `"{db_key}|{watch_id}" -> (raw_path -> [size_bytes, mtime_secs])`.
+    /// Fast pre-`canonicalize()` cache: `"v2|{db_uuid}|{db_key}|{watch_id}" -> (raw_path -> [size_bytes, mtime_nanos])`.
     pub raw_seen_fast: Mutex<HashMap<String, HashMap<String, [u64; 2]>>>,
 }
 
@@ -126,8 +129,59 @@ impl Default for AutoImportRuntime {
             shutdown: Arc::new(AtomicBool::new(false)),
             status: Mutex::new(AutoImportRuntimeDto::default()),
             id_seq: AtomicU64::new(1),
+            active_workers: Mutex::new(0),
+            worker_idle_cv: Condvar::new(),
             seen_cache: Mutex::new(None),
             raw_seen_fast: Mutex::new(HashMap::new()),
+        }
+    }
+}
+
+impl AutoImportRuntime {
+    /// Blocks until every active `run_auto_import_cycle` worker exits or `deadline` expires.
+    pub fn wait_idle_by(&self, deadline: Instant) -> bool {
+        let mut count = self.active_workers.lock().unwrap_or_else(|e| e.into_inner());
+        while *count > 0 {
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let wait_dur = deadline.saturating_duration_since(now);
+            let (guard, timeout_res) = self
+                .worker_idle_cv
+                .wait_timeout(count, wait_dur)
+                .unwrap_or_else(|e| e.into_inner());
+            count = guard;
+            if *count > 0 && timeout_res.timed_out() {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+struct ActiveAutoImportGuard<'a> {
+    rt: &'a AutoImportRuntime,
+}
+
+impl<'a> ActiveAutoImportGuard<'a> {
+    fn enter(rt: &'a AutoImportRuntime) -> Self {
+        let mut count = rt.active_workers.lock().unwrap_or_else(|e| e.into_inner());
+        *count = count.saturating_add(1);
+        Self { rt }
+    }
+}
+
+impl Drop for ActiveAutoImportGuard<'_> {
+    fn drop(&mut self) {
+        let mut count = self
+            .rt
+            .active_workers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            self.rt.worker_idle_cv.notify_all();
         }
     }
 }
@@ -252,7 +306,12 @@ fn load_seen_map_from_sqlite(state: &AppState) -> SeenMap {
         .ok()
         .and_then(|cfg| cfg.get_setting(SETTING_AUTO_IMPORT_SEEN).ok().flatten());
     match raw {
-        Some(s) if !s.trim().is_empty() => serde_json::from_str(&s).unwrap_or_default(),
+        Some(s) if !s.trim().is_empty() => {
+            let mut m: SeenMap = serde_json::from_str(&s).unwrap_or_default();
+            // Upgrade cleanly from v1 path-only keys to v2 db_uuid+mtime_ns keys.
+            m.retain(|k, _| k.starts_with("v2|"));
+            m
+        }
         _ => HashMap::new(),
     }
 }
@@ -304,13 +363,13 @@ fn is_watchable_hand_file(path: &Path) -> bool {
 }
 
 fn file_fp_from_meta(meta: &std::fs::Metadata) -> [u64; 2] {
-    let mtime = meta
+    let mtime_ns = meta
         .modified()
         .ok()
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_secs())
+        .map(|d| d.as_nanos().min(u64::MAX as u128) as u64)
         .unwrap_or(0);
-    [meta.len(), mtime]
+    [meta.len(), mtime_ns]
 }
 
 struct ChangedWatchFile {
@@ -322,6 +381,7 @@ struct ChangedWatchFile {
 
 fn collect_changed_files(
     root: &Path,
+    db_uuid_str: &str,
     db_key_str: &str,
     watch_id: &str,
     seen: &SeenMap,
@@ -354,8 +414,8 @@ fn collect_changed_files(
                 continue;
             }
             let fp = file_fp_from_meta(&meta);
-            let mtime = fp[1];
-            if debounce_secs > 0 && (now_secs - mtime as i64).abs() < debounce_secs {
+            let mtime = (fp[1] / 1_000_000_000) as i64;
+            if debounce_secs > 0 && (now_secs - mtime).abs() < debounce_secs {
                 // Skip file actively being written/copied right now; next tick will pick it up cleanly
                 continue;
             }
@@ -367,7 +427,7 @@ fn collect_changed_files(
                 }
             }
             let key = format!(
-                "{db_key_str}|{watch_id}|{}",
+                "v2|{db_uuid_str}|{db_key_str}|{watch_id}|{}",
                 norm_path_key(&p.display().to_string())
             );
             if seen.get(&key).copied() == Some(fp) {
@@ -403,14 +463,44 @@ fn collect_changed_files(
     out
 }
 
-#[derive(Default)]
 struct AutoImportObs {
+    shutdown: Arc<AtomicBool>,
+    job_cancel: Arc<AtomicBool>,
     warnings: Mutex<Vec<String>>,
+    no_hands_msg: Mutex<Option<String>>,
+    entry_failed_msgs: Mutex<Vec<String>>,
 }
 
 impl AutoImportObs {
+    fn new(shutdown: Arc<AtomicBool>, job_cancel: Arc<AtomicBool>) -> Self {
+        Self {
+            shutdown,
+            job_cancel,
+            warnings: Mutex::new(Vec::new()),
+            no_hands_msg: Mutex::new(None),
+            entry_failed_msgs: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn sync_shutdown(&self) {
+        if self.shutdown.load(Ordering::Relaxed) {
+            self.job_cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
     fn take_warnings(&self) -> Vec<String> {
         self.warnings
+            .lock()
+            .map(|mut g| std::mem::take(&mut *g))
+            .unwrap_or_default()
+    }
+
+    fn take_no_hands_msg(&self) -> Option<String> {
+        self.no_hands_msg.lock().ok().and_then(|mut g| g.take())
+    }
+
+    fn take_entry_failed_msgs(&self) -> Vec<String> {
+        self.entry_failed_msgs
             .lock()
             .map(|mut g| std::mem::take(&mut *g))
             .unwrap_or_default()
@@ -418,15 +508,34 @@ impl AutoImportObs {
 }
 
 impl ImportLiveObserver for AutoImportObs {
-    fn on_phase(&self, _: &str, _: Option<&str>) {}
-    fn on_discovered(&self, _: u64, _: u64) {}
-    fn on_file_started(&self, _: &str) {}
-    fn on_file_finished(&self, _: u64) {}
+    fn on_phase(&self, _: &str, _: Option<&str>) {
+        self.sync_shutdown();
+    }
+    fn on_discovered(&self, _: u64, _: u64) {
+        self.sync_shutdown();
+    }
+    fn on_file_started(&self, _: &str) {
+        self.sync_shutdown();
+    }
+    fn on_file_finished(&self, _: u64) {
+        self.sync_shutdown();
+    }
     fn on_warning(&self, msg: String) {
         if let Ok(mut g) = self.warnings.lock() {
             if g.len() < 128 {
                 g.push(msg);
             }
+        }
+    }
+    fn on_no_hands_recognised(&self, msg: &str) {
+        if let Ok(mut g) = self.no_hands_msg.lock() {
+            *g = Some(msg.to_string());
+        }
+    }
+    fn on_archive_entry_failed(&self, msg: &str) {
+        self.on_warning(msg.to_string());
+        if let Ok(mut g) = self.entry_failed_msgs.lock() {
+            g.push(msg.to_string());
         }
     }
 }
@@ -443,7 +552,8 @@ pub struct CycleSummary {
 /// Execute one bounded incremental auto-import pass over all enabled watch folders.
 /// Safe to call from both the background tokio worker and `POST /api/auto-import/scan-now`.
 pub fn run_auto_import_cycle(state: &Arc<AppState>, force_immediate: bool) -> CycleSummary {
-    if state.auto_import.shutdown.load(Ordering::Relaxed) {
+    let _worker_guard = ActiveAutoImportGuard::enter(&state.auto_import);
+    if state.auto_import.shutdown.load(Ordering::Acquire) {
         return CycleSummary {
             ran: false,
             skipped_reason: Some("server shutting down".to_string()),
@@ -536,10 +646,10 @@ pub fn run_auto_import_cycle(state: &Arc<AppState>, force_immediate: bool) -> Cy
     }
 
     let active_db_norm = norm_path_key(&active_db_path.display().to_string());
-    let active_db_hands = db_arc
+    let (active_db_hands, active_db_uuid) = db_arc
         .read()
-        .map(|db| db.fast_live_hand_count())
-        .unwrap_or_else(|_| state.get_cached_db_hands(&active_db_path));
+        .map(|db| (db.fast_live_hand_count(), db.db_uuid().to_string()))
+        .unwrap_or_else(|_| (state.get_cached_db_hands(&active_db_path), String::new()));
     let now = now_unix_secs();
     let debounce = if force_immediate {
         0
@@ -595,7 +705,7 @@ pub fn run_auto_import_cycle(state: &Arc<AppState>, force_immediate: bool) -> Cy
             continue;
         }
 
-        let scope_key = format!("{active_db_norm}|{}", folder.id);
+        let scope_key = format!("v2|{active_db_uuid}|{active_db_norm}|{}", folder.id);
         let changed = {
             let seen_guard = state
                 .auto_import
@@ -616,6 +726,7 @@ pub fn run_auto_import_cycle(state: &Arc<AppState>, force_immediate: bool) -> Cy
             let seen_ref = seen_guard.as_ref().unwrap_or(&empty_map);
             collect_changed_files(
                 &dir_path,
+                &active_db_uuid,
                 &active_db_norm,
                 &folder.id,
                 seen_ref,
@@ -651,6 +762,9 @@ pub fn run_auto_import_cycle(state: &Arc<AppState>, force_immediate: bool) -> Cy
             let mut db = db_arc
                 .write()
                 .map_err(|_| "db lock poisoned".to_string())?;
+            if state.auto_import.shutdown.load(Ordering::Acquire) {
+                return Err("auto-import shutting down".to_string());
+            }
             let uid = db
                 .begin_streaming_upload(
                     &source_label,
@@ -673,6 +787,9 @@ pub fn run_auto_import_cycle(state: &Arc<AppState>, force_immediate: bool) -> Cy
         let (upload_id, dedup_handle, known_summaries) = match prep {
             Ok(v) => v,
             Err(err_msg) => {
+                if state.auto_import.shutdown.load(Ordering::Acquire) {
+                    break;
+                }
                 if let Ok(mut st) = state.auto_import.status.lock() {
                     st.last_error = Some(err_msg.clone());
                     let entry = st.folder_stats.entry(folder.id.clone()).or_default();
@@ -684,28 +801,41 @@ pub fn run_auto_import_cycle(state: &Arc<AppState>, force_immediate: bool) -> Cy
             }
         };
 
-        let cancel = Arc::clone(&state.auto_import.shutdown);
+        let job_cancel = Arc::new(AtomicBool::new(false));
+        let shutdown_flag = Arc::clone(&state.auto_import.shutdown);
         let bytes_counter = Arc::new(AtomicU64::new(0));
         let tmp_guard = DbImportTmpGuard::for_db(&active_db_path);
         let state_bg = state.clone();
         let db_path_cl = active_db_path.clone();
         let db_arc_cl = db_arc.clone();
-        let obs = AutoImportObs::default();
+        let obs = AutoImportObs::new(Arc::clone(&shutdown_flag), Arc::clone(&job_cancel));
         let collector = crate::importer::SummaryCollector::new(&obs);
+        let shutdown_prog = Arc::clone(&shutdown_flag);
+        let job_cancel_prog = Arc::clone(&job_cancel);
+        let shutdown_chunk = Arc::clone(&shutdown_flag);
+        let job_cancel_chunk = Arc::clone(&job_cancel);
 
         let stream_res = stream_process_paths_with_dedup_in_dir(
             &src_paths,
             folder.store_raw_text,
             BACKGROUND_IMPORT_THREADS,
             Some(tmp_guard.path()),
-            cancel,
+            Arc::clone(&job_cancel),
             bytes_counter,
             None,
             None,
             Some(dedup_handle),
             &collector,
-            |_| {},
-            |mut canonical_hands, quarantined, _prog| {
+            move |_| {
+                if shutdown_prog.load(Ordering::Relaxed) {
+                    job_cancel_prog.store(true, Ordering::Relaxed);
+                }
+            },
+            move |mut canonical_hands, quarantined, _prog| {
+                if shutdown_chunk.load(Ordering::Acquire) {
+                    job_cancel_chunk.store(true, Ordering::Release);
+                    return Err(anyhow::anyhow!("auto-import shutting down"));
+                }
                 apply_hero_rename_to_chunk(&mut canonical_hands, rename_hero.as_deref());
                 if !known_summaries.is_empty() {
                     crate::importer::enrich_chunk_from_summaries(
@@ -717,46 +847,77 @@ pub fn run_auto_import_cycle(state: &Arc<AppState>, force_immediate: bool) -> Cy
                     let mut db = db_arc_cl
                         .write()
                         .map_err(|_| anyhow::anyhow!("db lock poisoned"))?;
+                    if shutdown_chunk.load(Ordering::Acquire) {
+                        job_cancel_chunk.store(true, Ordering::Release);
+                        return Err(anyhow::anyhow!("auto-import shutting down"));
+                    }
                     db.prepare_upload_chunk(upload_id, canonical_hands, quarantined)?
                 };
                 let built = prepared.build_segment()?;
-                let (h_cnt, sig) = {
-                    let mut db = db_arc_cl
-                        .write()
-                        .map_err(|_| anyhow::anyhow!("db lock poisoned"))?;
-                    db.commit_prepared_chunk(built)?;
-                    (db.fast_live_hand_count(), db.db_snapshot_sig())
-                };
-                state_bg.update_cached_db_meta(&db_path_cl, h_cnt, Some(sig));
+                commit_built_chunk_unless_shutting_down(
+                    &db_arc_cl,
+                    built,
+                    &shutdown_chunk,
+                    &job_cancel_chunk,
+                    &state_bg,
+                    &db_path_cl,
+                )?;
                 Ok(())
             },
         );
 
         let collected_sums = collector.take_summaries();
         match stream_res {
-            Ok((_, fast_deduped, fast_rooms)) => {
-                let finish_res = {
-                    let mut db = match db_arc.write() {
-                        Ok(g) => g,
-                        Err(_) => continue,
-                    };
+            Ok((cancelled, fast_deduped, fast_rooms)) => {
+                let finish_res: anyhow::Result<Option<pd_storage::UploadReceipt>> = (|| {
+                    let mut db = db_arc
+                        .write()
+                        .map_err(|_| anyhow::anyhow!("db lock poisoned"))?;
+                    let cancelled = cancelled || state.auto_import.shutdown.load(Ordering::Acquire);
+                    let mut post_err: Option<anyhow::Error> = None;
                     if fast_deduped > 0 {
-                        let _ = db.record_fast_deduped(upload_id, fast_deduped, &fast_rooms);
+                        if let Err(e) = db.record_fast_deduped(upload_id, fast_deduped, &fast_rooms)
+                        {
+                            post_err.get_or_insert_with(|| anyhow::anyhow!(e));
+                        }
                     }
-                    let _ = crate::importer::finalize_import_summaries(&mut db, collected_sums);
-                    let r = db.finish_streaming_upload(upload_id);
+                    if !cancelled && post_err.is_none() {
+                        if let Err(e) =
+                            crate::importer::finalize_import_summaries(&mut db, collected_sums)
+                        {
+                            post_err.get_or_insert_with(|| anyhow::anyhow!(e));
+                        }
+                    }
+                    let res = if cancelled || post_err.is_some() {
+                        let _ = db.cancel_streaming_upload(upload_id, false);
+                        match post_err {
+                            Some(e) => Err(e),
+                            None => Ok(None),
+                        }
+                    } else {
+                        db.finish_streaming_upload(upload_id)
+                            .map(Some)
+                            .map_err(|e| anyhow::anyhow!(e))
+                    };
                     state.update_cached_db_meta(
                         &active_db_path,
                         db.fast_live_hand_count(),
                         Some(db.db_snapshot_sig()),
                     );
-                    r
-                };
+                    res
+                })();
                 match finish_res {
-                    Ok(receipt) => {
+                    Ok(Some(receipt)) => {
                         let warnings = obs.take_warnings();
-                        let batch_has_unattributed_warning = !warnings.is_empty()
-                            && warnings.iter().any(|w| {
+                        let no_hands_msg = obs.take_no_hands_msg();
+                        let entry_failed_msgs = obs.take_entry_failed_msgs();
+                        let failure_warnings: Vec<&String> = warnings
+                            .iter()
+                            .filter(|w| no_hands_msg.as_ref() != Some(*w))
+                            .filter(|w| !entry_failed_msgs.contains(*w))
+                            .collect();
+                        let batch_has_unattributed_warning = !failure_warnings.is_empty()
+                            && failure_warnings.iter().any(|w| {
                                 !changed.iter().any(|f| {
                                     f.path
                                         .file_name()
@@ -783,7 +944,8 @@ pub fn run_auto_import_cycle(state: &Arc<AppState>, force_immediate: bool) -> Cy
                                     .file_name()
                                     .and_then(|n| n.to_str())
                                     .is_some_and(|fnm| {
-                                        !fnm.is_empty() && warnings.iter().any(|w| w.contains(fnm))
+                                        !fnm.is_empty()
+                                            && failure_warnings.iter().any(|w| w.contains(fnm))
                                     });
                                 if file_warned {
                                     continue;
@@ -823,6 +985,14 @@ pub fn run_auto_import_cycle(state: &Arc<AppState>, force_immediate: bool) -> Cy
                             }
                         }
                     }
+                    Ok(None) => {
+                        // Cooperative cancellation: NEVER mark unprocessed files as seen.
+                        if let Ok(mut st) = state.auto_import.status.lock() {
+                            let entry = st.folder_stats.entry(folder.id.clone()).or_default();
+                            entry.exists = true;
+                            entry.last_scan_at = Some(now);
+                        }
+                    }
                     Err(e) => {
                         let msg = e.to_string();
                         if let Ok(mut st) = state.auto_import.status.lock() {
@@ -837,20 +1007,23 @@ pub fn run_auto_import_cycle(state: &Arc<AppState>, force_immediate: bool) -> Cy
             }
             Err(err) => {
                 if let Ok(mut db) = db_arc.write() {
-                    let _ = db.cancel_streaming_upload(upload_id, true);
+                    let rollback = !state.auto_import.shutdown.load(Ordering::Acquire);
+                    let _ = db.cancel_streaming_upload(upload_id, rollback);
                     state.update_cached_db_meta(
                         &active_db_path,
                         db.fast_live_hand_count(),
                         Some(db.db_snapshot_sig()),
                     );
                 }
-                let msg = err.to_string();
-                if let Ok(mut st) = state.auto_import.status.lock() {
-                    st.last_error = Some(msg.clone());
-                    let entry = st.folder_stats.entry(folder.id.clone()).or_default();
-                    entry.exists = true;
-                    entry.last_scan_at = Some(now);
-                    entry.last_error = Some(msg);
+                if !state.auto_import.shutdown.load(Ordering::Acquire) {
+                    let msg = err.to_string();
+                    if let Ok(mut st) = state.auto_import.status.lock() {
+                        st.last_error = Some(msg.clone());
+                        let entry = st.folder_stats.entry(folder.id.clone()).or_default();
+                        entry.exists = true;
+                        entry.last_scan_at = Some(now);
+                        entry.last_error = Some(msg);
+                    }
                 }
             }
         }
@@ -912,6 +1085,35 @@ pub fn run_auto_import_cycle(state: &Arc<AppState>, force_immediate: bool) -> Cy
     }
 }
 
+fn commit_built_chunk_unless_shutting_down(
+    db_arc: &std::sync::RwLock<pd_storage::Database>,
+    built: pd_storage::BuiltChunkWork,
+    shutdown_flag: &AtomicBool,
+    job_cancel: &AtomicBool,
+    state: &AppState,
+    db_path: &Path,
+) -> anyhow::Result<()> {
+    if shutdown_flag.load(Ordering::Acquire) {
+        built.discard();
+        job_cancel.store(true, Ordering::Release);
+        return Err(anyhow::anyhow!("auto-import shutting down"));
+    }
+    let (h_cnt, sig) = {
+        let mut db = db_arc
+            .write()
+            .map_err(|_| anyhow::anyhow!("db lock poisoned"))?;
+        if shutdown_flag.load(Ordering::Acquire) {
+            built.discard();
+            job_cancel.store(true, Ordering::Release);
+            return Err(anyhow::anyhow!("auto-import shutting down"));
+        }
+        db.commit_prepared_chunk(built)?;
+        (db.fast_live_hand_count(), db.db_snapshot_sig())
+    };
+    state.update_cached_db_meta(db_path, h_cnt, Some(sig));
+    Ok(())
+}
+
 /// Spawn the lightweight background auto-import watcher task.
 /// Runs with 0% CPU while disabled or idle; checks every `poll_interval_secs`.
 pub fn spawn_auto_import_worker(state: Arc<AppState>) {
@@ -919,12 +1121,12 @@ pub fn spawn_auto_import_worker(state: Arc<AppState>) {
         let mut secs_since_last = 0u64;
         loop {
             for _ in 0..8 {
-                if state.auto_import.shutdown.load(Ordering::Relaxed) {
+                if state.auto_import.shutdown.load(Ordering::Acquire) {
                     return;
                 }
                 tokio::time::sleep(Duration::from_millis(250)).await;
             }
-            if state.auto_import.shutdown.load(Ordering::Relaxed) {
+            if state.auto_import.shutdown.load(Ordering::Acquire) {
                 return;
             }
             secs_since_last = secs_since_last.saturating_add(2);
@@ -1293,4 +1495,210 @@ pub async fn discover_room_folders(
     .map_err(|e| ApiError::internal(format!("join error: {e}")))?;
 
     Ok(Json(DiscoverRoomFoldersResponse { detected }))
+}
+
+#[cfg(test)]
+mod tests_v5078 {
+    use super::AutoImportObs;
+    use crate::importer::ImportLiveObserver;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    #[test]
+    fn v5078_k28_and_k07b_observer_separates_non_failure_warnings() {
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let job_cancel = Arc::new(AtomicBool::new(false));
+        let obs = AutoImportObs::new(shutdown, job_cancel);
+        obs.on_warning("summary.txt: no hands".into());
+        obs.on_no_hands_recognised("summary.txt: no hands");
+        obs.on_archive_entry_failed("Ошибка в записи архива bad.txt: damaged");
+        let all = obs.take_warnings();
+        assert_eq!(all.len(), 2);
+        let no_hands = obs.take_no_hands_msg();
+        let entry_failed = obs.take_entry_failed_msgs();
+        let failures: Vec<_> = all
+            .iter()
+            .filter(|w| no_hands.as_ref() != Some(*w) && !entry_failed.contains(*w))
+            .collect();
+        assert!(failures.is_empty(), "neither summary-only nor partial-entry warning should block seen state");
+    }
+
+    #[test]
+    fn p1_06_job_cancel_does_not_poison_shutdown_flag() {
+        let dir = std::env::temp_dir().join(format!("pd_p1_06_ai_{}", std::process::id()));
+        let watch_dir = dir.join("watch");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&watch_dir).unwrap();
+
+        let cfg = crate::state::ServerConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            initial_db: None,
+            ui_dist_dir: None,
+            ..Default::default()
+        };
+        let state =
+            crate::state::AppState::new_with_config_path(cfg, dir.join("config.sqlite")).unwrap();
+        let db_path = dir.join("ai.pddb");
+        let _ = state.open_or_create_db(&db_path, true, true).unwrap();
+
+        // Save watch folder in global config + write corrupt archive old enough to pass 2s debounce
+        {
+            let mut g = state.global_config.lock().unwrap();
+            let cfg_json = serde_json::json!({
+                "enabled": true,
+                "poll_interval_secs": 15,
+                "folders": [{
+                    "id": "r1",
+                    "label": "W",
+                    "path": watch_dir.display().to_string(),
+                    "enabled": true,
+                    "store_raw_text": false,
+                    "target_db_path": null
+                }]
+            })
+            .to_string();
+            g.set_setting(pd_storage::SETTING_AUTO_IMPORT_CONFIG, &cfg_json)
+                .unwrap();
+        }
+        let bad_zip = watch_dir.join("broken.zip");
+        std::fs::write(&bad_zip, b"not-a-valid-zip-payload").unwrap();
+        if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&bad_zip) {
+            let _ = f.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(10));
+        }
+
+        let summary1 = super::run_auto_import_cycle(&state, true);
+        assert!(summary1.ran, "first cycle should run cleanly");
+        assert!(
+            !state.auto_import.shutdown.load(Ordering::Relaxed),
+            "per-job error/cancel must NEVER poison server shutdown flag"
+        );
+
+        let summary2 = super::run_auto_import_cycle(&state, true);
+        assert_ne!(
+            summary2.skipped_reason.as_deref(),
+            Some("server shutting down"),
+            "subsequent cycle must not abort with server shutting down"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wait_idle_by_waits_for_active_worker_and_times_out_when_busy() {
+        use std::time::{Duration, Instant};
+        let rt = super::AutoImportRuntime::default();
+        assert!(rt.wait_idle_by(Instant::now() + Duration::from_millis(10)));
+
+        let guard = super::ActiveAutoImportGuard::enter(&rt);
+        assert!(
+            !rt.wait_idle_by(Instant::now() + Duration::from_millis(30)),
+            "wait_idle_by must return false while worker guard is held past deadline"
+        );
+        drop(guard);
+        assert!(
+            rt.wait_idle_by(Instant::now() + Duration::from_millis(50)),
+            "wait_idle_by must return true once active worker drops"
+        );
+    }
+
+    #[test]
+    fn auto_import_aborts_cleanly_when_shutdown_triggers_under_read_lock() {
+        let dir = std::env::temp_dir().join(format!("pd_p1_01_ai_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let cfg = crate::state::ServerConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            initial_db: None,
+            ui_dist_dir: None,
+            ..Default::default()
+        };
+        let state =
+            crate::state::AppState::new_with_config_path(cfg, dir.join("config.sqlite")).unwrap();
+        let db_path = dir.join("p1_01.pddb");
+        let (_, db_arc) = state.open_or_create_db(&db_path, true, true).unwrap();
+
+        let ps_hand = "\
+PokerStars Hand #999000111: Hold'em No Limit ($0.50/$1.00 USD) - 2026/05/01 12:00:00 ET\n\
+Table 'UnitTest' 2-max Seat #1 is the button\n\
+Seat 1: Alpha ($100.00 in chips)\n\
+Seat 2: Bravo ($100.00 in chips)\n\
+Alpha: posts small blind $0.50\n\
+Bravo: posts big blind $1.00\n\
+*** HOLE CARDS ***\n\
+Dealt to Alpha [As Kd]\n\
+Alpha: folds\n\
+Uncalled bet ($0.50) returned to Bravo\n\
+Bravo collected $1.00 from pot\n\
+*** SUMMARY ***\n\
+Total pot $1.00 | Rake $0.00\n\
+Seat 1: Alpha (button) (small blind) folded before Flop\n\
+Seat 2: Bravo (big blind) collected ($1.00)\n";
+        let (canonical, quarantined) =
+            crate::importer::process_hand_chunk(vec![ps_hand.to_string()], true, 1);
+        assert_eq!(canonical.len(), 1);
+        assert!(quarantined.is_empty());
+
+        let (upload_id, built) = {
+            let mut db = db_arc.write().unwrap();
+            let uid = db
+                .begin_streaming_upload(
+                    "p1_01.txt",
+                    pd_storage::IngestOptions { store_raw_text: true },
+                )
+                .unwrap();
+            let prep = db.prepare_upload_chunk(uid, canonical, quarantined).unwrap();
+            drop(db);
+            let built = prep.build_segment().unwrap();
+            (uid, built)
+        };
+
+        let shutdown_flag = Arc::new(AtomicBool::new(false));
+        let job_cancel = Arc::new(AtomicBool::new(false));
+        let entered = Arc::new(AtomicBool::new(false));
+
+        let read_guard = db_arc.read().unwrap();
+        let db_w = Arc::clone(&db_arc);
+        let st_w = Arc::clone(&state);
+        let p_w = db_path.clone();
+        let sd_w = Arc::clone(&shutdown_flag);
+        let jc_w = Arc::clone(&job_cancel);
+        let ent_w = Arc::clone(&entered);
+        let worker = std::thread::spawn(move || {
+            ent_w.store(true, Ordering::Release);
+            super::commit_built_chunk_unless_shutting_down(
+                &db_w,
+                built,
+                &sd_w,
+                &jc_w,
+                &st_w,
+                &p_w,
+            )
+        });
+        while !entered.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        shutdown_flag.store(true, Ordering::Release);
+        drop(read_guard);
+
+        let res = worker.join().unwrap();
+        assert!(res.is_err(), "commit blocked behind read lock must abort once shutdown fires");
+        assert!(job_cancel.load(Ordering::Acquire));
+
+        {
+            let mut db = db_arc.write().unwrap();
+            let _ = db.cancel_streaming_upload(upload_id, false);
+            assert_eq!(db.fast_live_hand_count(), 0);
+            assert!(db.segments().is_empty());
+        }
+        let seg_count = std::fs::read_dir(db_path.join("segments"))
+            .map(|rd| rd.count())
+            .unwrap_or(0);
+        assert_eq!(seg_count, 0, "discard() must clean uncommitted segment directory");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

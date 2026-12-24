@@ -6,6 +6,8 @@ use crate::dto::{
 use crate::error::{ApiError, ApiResult};
 use crate::state::{AppState, CancelOnDrop};
 use axum::extract::{Path as AxumPath, Query, State};
+use axum::http::{header, StatusCode};
+use axum::response::{IntoResponse, Response};
 use axum::Json;
 pub use pd_h2n::resolve_stat_id_in_registry;
 use pd_model::{ev_flags, ActionKind, Card, Street};
@@ -15,14 +17,16 @@ pub use pd_stats::{
     CustomStatStoredSpec, ExpressionBuilderSpec, PlainBuilderSpec,
 };
 use pd_stats::{
-    combo_169_label, compute_cell_distribution_with_hands_cancellable, is_identity_value_expr,
-    query_stat_hands_with_minus_set_cancellable, BxCounts, CellDistributionRequest,
+    combo_169_label, compute_cell_distribution_with_hands_and_cache, is_identity_value_expr,
+    query_stat_hands_with_minus_set_and_cache, query_stat_hands_with_minus_set_cancellable,
+    BxCounts, CellDistributionRequest,
     DrilldownEntry, DrilldownFilter, ExpressionStatDef, FcrCounts, HandSet, HistogramSpec,
     InlineDrilldownSpec, Matrix13x13, PostflopCategoryBreakdown, PostflopDiagram19, Pred,
     SizingBasis, StatDef, StatEngine, StatRegistry, StatScope, StatValueMode,
     CANONICAL_NUMERIC_FIELDS, H2N_STRENGTH_META, H2N_STRENGTH_SLOTS,
 };
-use pd_storage::Database;
+use pd_storage::{Database, PlayerSummaryRecord};
+use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -53,7 +57,7 @@ pub async fn stats_catalog(
 ) -> ApiResult<Json<StatsCatalogResponse>> {
     let resp = tokio::task::spawn_blocking(move || -> StatsCatalogResponse {
         let reg = state.build_registry_with_custom_stats();
-        // Expose ONLY the 17 minimal core built-in stats + user's saved custom stats
+        // Expose ONLY the 53 core built-in stats + user's saved custom stats
         // (internal legacy/AntiFraud aliases remain resolvable in `default_registry` for saved popups/AntiFraud).
         let custom_ids: std::collections::HashSet<String> = state
             .global_config
@@ -171,8 +175,8 @@ pub struct DrilldownHandDto {
     pub action: Option<String>,
     pub sizing_bp: Option<i64>,
     pub net_bb: f64,
-    pub ev_net_bb: f64,
-    pub ev_from_node_bb: f64,
+    pub ev_net_bb: Option<f64>,
+    pub ev_from_node_bb: Option<f64>,
     pub is_action: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub timeline: Vec<HandStripStreetDto>,
@@ -434,7 +438,11 @@ fn action_kind_slug(a: ActionKind) -> &'static str {
     }
 }
 
-fn enrich_drilldown_entry(db: &Database, e: DrilldownEntry) -> DrilldownHandDto {
+fn enrich_drilldown_entry(
+    db: &Database,
+    e: DrilldownEntry,
+    ev_pending: bool,
+) -> ApiResult<DrilldownHandDto> {
     let player_name = db
         .player_name_owned(e.player_id)
         .map(|(_, n)| n)
@@ -449,7 +457,7 @@ fn enrich_drilldown_entry(db: &Database, e: DrilldownEntry) -> DrilldownHandDto 
     }
 
     // Read board cards + compact H2N3 one-line action timeline via O(1) segment lookup & bounded-LRU
-    // event reader (`with_hand_events` — ZERO permanent OnceLock RAM pinning at 500M scale!)
+    // event reader (`try_with_hand_events` — ZERO permanent OnceLock RAM pinning at 500M scale!)
     let mut board_cards = Vec::new();
     let mut timeline = Vec::new();
     if let Some(seg) = db.segment_by_id(e.segment_id) {
@@ -462,13 +470,13 @@ fn enrich_drilldown_entry(db: &Database, e: DrilldownEntry) -> DrilldownHandDto 
                 }
             }
             let bc_ref = &board_cards;
-            timeline = seg.with_hand_events(h, |events| {
+            timeline = seg.try_with_hand_events(h, |events| {
                 build_hand_strip_timeline(h, events, e.seat_idx, bc_ref)
-            });
+            })?;
         }
     }
 
-    DrilldownHandDto {
+    Ok(DrilldownHandDto {
         hand_uid: e.hand_uid,
         player_id: e.player_id,
         player_name,
@@ -483,11 +491,11 @@ fn enrich_drilldown_entry(db: &Database, e: DrilldownEntry) -> DrilldownHandDto 
         action: e.action.map(|a| action_kind_slug(a).to_string()),
         sizing_bp: e.sizing_bp,
         net_bb: e.net_bb,
-        ev_net_bb: e.ev_net_bb,
-        ev_from_node_bb: e.ev_from_node_bb,
+        ev_net_bb: (!ev_pending).then_some(e.ev_net_bb),
+        ev_from_node_bb: (!ev_pending).then_some(e.ev_from_node_bb),
         is_action: e.is_action,
         timeline,
-    }
+    })
 }
 
 // ============================================================================
@@ -653,7 +661,7 @@ pub struct SizingBucketDto {
     pub action_pct: Option<f64>,
     pub share_of_street: Option<f64>,
     pub share_of_opps: Option<f64>,
-    pub ev_from_node_bb_sum: f64,
+    pub ev_from_node_bb_sum: Option<f64>,
     pub ev_from_node_bb_mean: Option<f64>,
     pub net_bb_sum: f64,
     pub mean_size_bp: Option<f64>,
@@ -692,7 +700,7 @@ pub struct MatrixCellDto {
     pub bet_raise: u64,
     pub allin: u64,
     pub action_pct: Option<f64>,
-    pub ev_bb_sum: f64,
+    pub ev_bb_sum: Option<f64>,
     pub ev_bb_mean: Option<f64>,
     pub action_ev_bb_mean: Option<f64>,
     pub miss_ev_bb_mean: Option<f64>,
@@ -718,7 +726,7 @@ pub struct CategoryBucketDto {
     pub bet_raise: u64,
     pub allin: u64,
     pub action_pct: Option<f64>,
-    pub ev_bb_sum: f64,
+    pub ev_bb_sum: Option<f64>,
     pub ev_bb_mean: Option<f64>,
     pub action_ev_bb_mean: Option<f64>,
     pub miss_ev_bb_mean: Option<f64>,
@@ -743,6 +751,8 @@ pub struct DrilldownHandsPageDto {
     pub limit: usize,
     pub offset: usize,
     pub items: Vec<DrilldownHandDto>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ev_pending: bool,
 }
 
 #[derive(Clone, Serialize)]
@@ -754,7 +764,7 @@ pub struct PostflopDiagramClassDto {
     pub is_weak: bool,
     pub count: u64,
     pub share_pct: Option<f64>,
-    pub ev_from_node_bb_sum: f64,
+    pub ev_from_node_bb_sum: Option<f64>,
     pub ev_from_node_bb_mean: Option<f64>,
     pub net_bb_sum: f64,
     pub net_bb_mean: Option<f64>,
@@ -810,6 +820,8 @@ pub struct InspectStatResponse {
     pub expression_formula: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub expression_components: Vec<ExpressionComponentDto>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ev_pending: bool,
 }
 
 pub fn looks_like_h2n_stat_id(raw_id: &str) -> bool {
@@ -832,7 +844,7 @@ fn infer_stat_metric_and_decimals(registry: &StatRegistry, stat_id: &str) -> (&'
     }
 }
 
-fn build_empty_matrix_dto() -> Matrix13x13Dto {
+fn build_empty_matrix_dto(ev_pending: bool) -> Matrix13x13Dto {
     let empty = Matrix13x13::empty();
     Matrix13x13Dto {
         known_hands: 0,
@@ -851,7 +863,7 @@ fn build_empty_matrix_dto() -> Matrix13x13Dto {
                 bet_raise: 0,
                 allin: 0,
                 action_pct: None,
-                ev_bb_sum: 0.0,
+                ev_bb_sum: (!ev_pending).then_some(0.0),
                 ev_bb_mean: None,
                 action_ev_bb_mean: None,
                 miss_ev_bb_mean: None,
@@ -861,7 +873,7 @@ fn build_empty_matrix_dto() -> Matrix13x13Dto {
     }
 }
 
-fn build_empty_categories_dto() -> PostflopCategoriesDto {
+fn build_empty_categories_dto(ev_pending: bool) -> PostflopCategoriesDto {
     let empty = PostflopCategoryBreakdown::empty();
     let cat_order = [5usize, 4, 3, 2, 1, 0];
     let categories = cat_order
@@ -879,7 +891,7 @@ fn build_empty_categories_dto() -> PostflopCategoriesDto {
                 bet_raise: 0,
                 allin: 0,
                 action_pct: None,
-                ev_bb_sum: 0.0,
+                ev_bb_sum: (!ev_pending).then_some(0.0),
                 ev_bb_mean: None,
                 action_ev_bb_mean: None,
                 miss_ev_bb_mean: None,
@@ -924,7 +936,7 @@ fn build_empty_extended_dto() -> ExtendedStatDto {
     }
 }
 
-fn build_postflop_diagram_dto(diag: &PostflopDiagram19) -> PostflopDiagramDto {
+fn build_postflop_diagram_dto(diag: &PostflopDiagram19, ev_pending: bool) -> PostflopDiagramDto {
     let total = diag.classified_count;
     let classes = diag
         .classes
@@ -941,8 +953,8 @@ fn build_postflop_diagram_dto(diag: &PostflopDiagram19) -> PostflopDiagramDto {
             } else {
                 None
             },
-            ev_from_node_bb_sum: c.ev_from_node_bb_sum,
-            ev_from_node_bb_mean: if c.count > 0 {
+            ev_from_node_bb_sum: (!ev_pending).then_some(c.ev_from_node_bb_sum),
+            ev_from_node_bb_mean: if !ev_pending && c.count > 0 {
                 Some(c.ev_from_node_bb_sum / (c.count as f64))
             } else {
                 None
@@ -978,6 +990,55 @@ fn build_h2n_distribution_request(
         max_sample_hands: 64,
         histogram_actions_only: true,
     }
+}
+
+fn collect_expression_eval_ids(
+    registry: &pd_stats::StatRegistry,
+    root_id: &str,
+    expr_def: &ExpressionStatDef,
+    limit: usize,
+) -> Vec<String> {
+    let direct_refs = expr_def.referenced_stat_ids().unwrap_or_default();
+    let mut eval_ids: Vec<String> = vec![root_id.to_string()];
+    let mut seen: std::collections::HashSet<String> =
+        std::collections::HashSet::from([root_id.to_ascii_lowercase()]);
+    for r in &direct_refs {
+        if let Some(rid) = resolve_stat_id_in_registry(registry, r) {
+            if seen.insert(rid.to_ascii_lowercase()) && eval_ids.len() < limit {
+                eval_ids.push(rid);
+            }
+        }
+    }
+    eval_ids
+}
+
+fn build_expression_components(
+    registry: &pd_stats::StatRegistry,
+    eval_ids: &[String],
+    res_map: &std::collections::HashMap<String, pd_stats::StatResult>,
+) -> Vec<ExpressionComponentDto> {
+    let mut components = Vec::new();
+    for cid in eval_ids.iter().skip(1) {
+        if let Some(cr) = res_map.get(cid) {
+            let (cm, cd) = infer_stat_metric_and_decimals(registry, cid);
+            let cdto = StatSummaryDto::from_result(cr, cm, cd);
+            let label = match registry.get(cid) {
+                Some(StatDef::Plain(p)) if !p.description.is_empty() => p.description.clone(),
+                Some(StatDef::Expression(e)) if !e.description.is_empty() => e.description.clone(),
+                _ => cid.clone(),
+            };
+            components.push(ExpressionComponentDto {
+                stat_id: cid.clone(),
+                label,
+                display: cdto.display,
+                value: cdto.value,
+                actions: cdto.actions,
+                opps: cdto.opps,
+                no_data: cdto.no_data,
+            });
+        }
+    }
+    components
 }
 
 pub async fn inspect_stat(
@@ -1145,6 +1206,9 @@ pub async fn inspect_stat(
         }
 
         let (metric, decimals) = infer_stat_metric_and_decimals(registry, &resolved_stat_id);
+        // Reuse only decoded events from the popup. Each inspector query
+        // still applies its own filters, sizing and hand-set selection.
+        let event_cache = cached_popup.as_ref().map(|_| &state_cl.popup_events);
 
         // Check if this is an expression stat without any plain stat dependency (e.g. constant H2N3 stub)
         let has_plain_deps = match registry.get(&resolved_stat_id) {
@@ -1167,15 +1231,16 @@ pub async fn inspect_stat(
             let stat_res = results
                 .get(&resolved_stat_id)
                 .ok_or_else(|| ApiError::internal("expression stat produced no result"))?;
+            let ev_pending = db.has_ev_overlay_backfill_pending() || stat_res.ev_pending;
             return Ok(InspectStatResponse {
                 stat_scope: "hand",
                 stat_skipped: false,
                 stat: StatSummaryDto::from_result(stat_res, metric, decimals),
                 extended: build_empty_extended_dto(),
                 histograms: Vec::new(),
-                matrix: build_empty_matrix_dto(),
-                categories: build_empty_categories_dto(),
-                postflop_diagram: build_postflop_diagram_dto(&PostflopDiagram19::empty()),
+                matrix: build_empty_matrix_dto(ev_pending),
+                categories: build_empty_categories_dto(ev_pending),
+                postflop_diagram: build_postflop_diagram_dto(&PostflopDiagram19::empty(), ev_pending),
                 hands: DrilldownHandsPageDto {
                     stat_id: resolved_stat_id,
                     set: hand_set_str(hand_set),
@@ -1186,9 +1251,11 @@ pub async fn inspect_stat(
                     limit,
                     offset,
                     items: Vec::new(),
+                    ev_pending,
                 },
                 expression_formula: None,
                 expression_components: Vec::new(),
+                ev_pending,
             });
         }
 
@@ -1223,7 +1290,7 @@ pub async fn inspect_stat(
             .map(|mid| (mid, minus_hand_set.unwrap_or(hand_set)));
 
         if req.hands_only {
-            let dd = query_stat_hands_with_minus_set_cancellable(
+            let dd = query_stat_hands_with_minus_set_and_cache(
                 &db,
                 registry,
                 &subject,
@@ -1235,12 +1302,14 @@ pub async fn inspect_stat(
                 limit,
                 offset,
                 &is_aborted,
+                event_cache,
             )?;
+            let ev_backfill_pending = db.has_ev_overlay_backfill_pending() || dd.ev_pending;
             let items: Vec<DrilldownHandDto> = dd
                 .hands
                 .into_iter()
-                .map(|e| enrich_drilldown_entry(&db, e))
-                .collect();
+                .map(|e| enrich_drilldown_entry(&db, e, ev_backfill_pending))
+                .collect::<ApiResult<Vec<_>>>()?;
             let hands_only_scope = match registry.get(&resolved_stat_id) {
                 Some(StatDef::Plain(p)) => stat_scope_slug(p.scope),
                 Some(StatDef::Expression(_)) => "expression",
@@ -1255,8 +1324,8 @@ pub async fn inspect_stat(
                 display: "--".to_string(),
                 no_data: true,
                 net_bb_total: 0.0,
-                ev_net_bb_total: 0.0,
-                ev_from_node_bb_total: 0.0,
+                ev_net_bb_total: (!ev_backfill_pending).then_some(0.0),
+                ev_from_node_bb_total: (!ev_backfill_pending).then_some(0.0),
                 ev_from_node_bb_per_action: None,
                 net_from_node_bb_total: 0.0,
                 net_from_node_bb_per_action: None,
@@ -1265,6 +1334,7 @@ pub async fn inspect_stat(
                 won_any_pot: 0,
                 went_to_sd: 0,
                 won_at_sd: 0,
+                ev_pending: ev_backfill_pending,
             };
             let resp = InspectStatResponse {
                 stat_scope: hands_only_scope,
@@ -1272,9 +1342,9 @@ pub async fn inspect_stat(
                 stat: empty_stat,
                 extended: build_empty_extended_dto(),
                 histograms: Vec::new(),
-                matrix: build_empty_matrix_dto(),
-                categories: build_empty_categories_dto(),
-                postflop_diagram: build_postflop_diagram_dto(&PostflopDiagram19::empty()),
+                matrix: build_empty_matrix_dto(ev_backfill_pending),
+                categories: build_empty_categories_dto(ev_backfill_pending),
+                postflop_diagram: build_postflop_diagram_dto(&PostflopDiagram19::empty(), ev_backfill_pending),
                 hands: DrilldownHandsPageDto {
                     stat_id: dd.stat_id,
                     set: hand_set_str(dd.set),
@@ -1285,9 +1355,11 @@ pub async fn inspect_stat(
                     limit: dd.limit,
                     offset: dd.offset,
                     items,
+                    ev_pending: ev_backfill_pending,
                 },
                 expression_formula: None,
                 expression_components: Vec::new(),
+                ev_pending: ev_backfill_pending,
             };
             if state_cl.cache_epoch.load(Ordering::Acquire) == start_epoch {
                 if let Ok(mut icache) = state_cl.inspect_stat_cache.lock() {
@@ -1304,53 +1376,26 @@ pub async fn inspect_stat(
                 .resolve_plain_dependencies(&resolved_stat_id)
                 .unwrap_or_default();
             if plain_deps.len() > 1 || !is_identity_value_expr(&resolved_stat_id, registry) {
-                let direct_refs = expr_def.referenced_stat_ids().unwrap_or_default();
-                let mut eval_ids: Vec<String> = vec![resolved_stat_id.clone()];
-                let mut seen: std::collections::HashSet<String> =
-                    std::collections::HashSet::from([resolved_stat_id.to_ascii_lowercase()]);
-                for r in &direct_refs {
-                    if let Some(rid) = resolve_stat_id_in_registry(registry, r) {
-                        if seen.insert(rid.to_ascii_lowercase()) && eval_ids.len() < 48 {
-                            eval_ids.push(rid);
-                        }
-                    }
-                }
+                let eval_ids = collect_expression_eval_ids(registry, &resolved_stat_id, expr_def, 48);
                 let refs: Vec<&str> = eval_ids.iter().map(String::as_str).collect();
-                let res_map = StatEngine::compute_cancellable(&db, registry, &subject, &qf, &refs, &is_aborted)?;
+                let res_map = StatEngine::compute_cancellable_with_cache(
+                    &db, registry, &subject, &qf, &refs, &is_aborted, event_cache,
+                )?;
                 let main_res = res_map.get(&resolved_stat_id).cloned().unwrap_or_else(|| {
                     pd_stats::StatResult::from_expression(resolved_stat_id.clone(), None)
                 });
                 let stat_dto = StatSummaryDto::from_result(&main_res, metric, decimals);
-                let mut components = Vec::new();
-                for cid in eval_ids.iter().skip(1) {
-                    if let Some(cr) = res_map.get(cid) {
-                        let (cm, cd) = infer_stat_metric_and_decimals(registry, cid);
-                        let cdto = StatSummaryDto::from_result(cr, cm, cd);
-                        let label = match registry.get(cid) {
-                            Some(StatDef::Plain(p)) if !p.description.is_empty() => p.description.clone(),
-                            Some(StatDef::Expression(e)) if !e.description.is_empty() => e.description.clone(),
-                            _ => cid.clone(),
-                        };
-                        components.push(ExpressionComponentDto {
-                            stat_id: cid.clone(),
-                            label,
-                            display: cdto.display,
-                            value: cdto.value,
-                            actions: cdto.actions,
-                            opps: cdto.opps,
-                            no_data: cdto.no_data,
-                        });
-                    }
-                }
+                let ev_pending = db.has_ev_overlay_backfill_pending() || main_res.ev_pending;
+                let components = build_expression_components(registry, &eval_ids, &res_map);
                 let resp = InspectStatResponse {
                     stat_scope: "expression",
                     stat_skipped: false,
                     stat: stat_dto,
                     extended: build_empty_extended_dto(),
                     histograms: Vec::new(),
-                    matrix: build_empty_matrix_dto(),
-                    categories: build_empty_categories_dto(),
-                    postflop_diagram: build_postflop_diagram_dto(&PostflopDiagram19::empty()),
+                    matrix: build_empty_matrix_dto(ev_pending),
+                    categories: build_empty_categories_dto(ev_pending),
+                    postflop_diagram: build_postflop_diagram_dto(&PostflopDiagram19::empty(), ev_pending),
                     hands: DrilldownHandsPageDto {
                         stat_id: resolved_stat_id,
                         set: hand_set_str(hand_set),
@@ -1361,6 +1406,7 @@ pub async fn inspect_stat(
                         limit,
                         offset,
                         items: Vec::new(),
+                        ev_pending,
                     },
                     expression_formula: Some(if expr_def.formula.len() > 4000 {
                         let mut cut = 4000;
@@ -1376,6 +1422,7 @@ pub async fn inspect_stat(
                         expr_def.formula.clone()
                     }),
                     expression_components: components,
+                    ev_pending,
                 };
                 if state_cl.cache_epoch.load(Ordering::Acquire) == start_epoch {
                     if let Ok(mut icache) = state_cl.inspect_stat_cache.lock() {
@@ -1407,7 +1454,7 @@ pub async fn inspect_stat(
             None
         };
 
-        let (dist, inline_dd_opt) = compute_cell_distribution_with_hands_cancellable(
+        let (dist, inline_dd_opt) = compute_cell_distribution_with_hands_and_cache(
             &db,
             registry,
             &subject,
@@ -1416,6 +1463,7 @@ pub async fn inspect_stat(
             &build_h2n_distribution_request(&sizing_cfg),
             inline_spec.as_ref(),
             &is_aborted,
+            event_cache,
         )?;
 
         // Automatically align drilldown sizing direction with the exact histogram mode computed by `dist`.
@@ -1430,7 +1478,7 @@ pub async fn inspect_stat(
 
         let dd = match inline_dd_opt {
             Some(dd) => dd,
-            None => query_stat_hands_with_minus_set_cancellable(
+            None => query_stat_hands_with_minus_set_and_cache(
                 &db,
                 registry,
                 &subject,
@@ -1442,9 +1490,11 @@ pub async fn inspect_stat(
                 limit,
                 offset,
                 &is_aborted,
+                event_cache,
             )?,
         };
 
+        let ev_pending = dist.ev_pending || db.has_ev_overlay_backfill_pending() || dd.ev_pending;
         let stat_dto = StatSummaryDto::from_result(&dist.stat, metric, decimals);
         let actions_n = dist.stat.actions;
         let ext = &dist.extended;
@@ -1473,7 +1523,7 @@ pub async fn inspect_stat(
             } else {
                 None
             },
-            weak_ev_bb_mean: if ext.weak_count > 0 {
+            weak_ev_bb_mean: if !ev_pending && ext.weak_count > 0 {
                 Some(ext.weak_ev_bb_sum / (ext.weak_count as f64))
             } else {
                 None
@@ -1509,12 +1559,12 @@ pub async fn inspect_stat(
                         action_pct: b.action_pct,
                         share_of_street: b.share_of_street,
                         share_of_opps: b.share_of_opps,
-                        ev_from_node_bb_mean: if b.count > 0 {
+                        ev_from_node_bb_mean: if !ev_pending && b.count > 0 {
                             Some(b.ev_from_node_bb_sum / (b.count as f64))
                         } else {
                             None
                         },
-                        ev_from_node_bb_sum: b.ev_from_node_bb_sum,
+                        ev_from_node_bb_sum: (!ev_pending).then_some(b.ev_from_node_bb_sum),
                         net_bb_sum: b.net_bb_sum,
                         mean_size_bp: b.mean_size_bp,
                         min_size_bp: b.min_size_bp,
@@ -1558,22 +1608,22 @@ pub async fn inspect_stat(
                     } else {
                         None
                     },
-                    ev_bb_mean: if c.opps > 0 {
+                    ev_bb_mean: if !ev_pending && c.opps > 0 {
                         Some(c.ev_bb_sum / (c.opps as f64))
                     } else {
                         None
                     },
-                    action_ev_bb_mean: if c.actions > 0 {
+                    action_ev_bb_mean: if !ev_pending && c.actions > 0 {
                         Some(c.action_ev_bb_sum / (c.actions as f64))
                     } else {
                         None
                     },
-                    miss_ev_bb_mean: if misses > 0 {
+                    miss_ev_bb_mean: if !ev_pending && misses > 0 {
                         Some((c.ev_bb_sum - c.action_ev_bb_sum) / (misses as f64))
                     } else {
                         None
                     },
-                    ev_bb_sum: c.ev_bb_sum,
+                    ev_bb_sum: (!ev_pending).then_some(c.ev_bb_sum),
                     net_bb_sum: c.net_bb_sum,
                 }
             })
@@ -1600,22 +1650,22 @@ pub async fn inspect_stat(
                 } else {
                     None
                 },
-                ev_bb_mean: if cb.count > 0 {
+                ev_bb_mean: if !ev_pending && cb.count > 0 {
                     Some(cb.ev_bb_sum / (cb.count as f64))
                 } else {
                     None
                 },
-                action_ev_bb_mean: if cb.actions > 0 {
+                action_ev_bb_mean: if !ev_pending && cb.actions > 0 {
                     Some(cb.action_ev_bb_sum / (cb.actions as f64))
                 } else {
                     None
                 },
-                miss_ev_bb_mean: if misses > 0 {
+                miss_ev_bb_mean: if !ev_pending && misses > 0 {
                     Some((cb.ev_bb_sum - cb.action_ev_bb_sum) / (misses as f64))
                 } else {
                     None
                 },
-                ev_bb_sum: cb.ev_bb_sum,
+                ev_bb_sum: (!ev_pending).then_some(cb.ev_bb_sum),
                 net_bb_sum: cb.net_bb_sum,
             });
         }
@@ -1623,10 +1673,10 @@ pub async fn inspect_stat(
         let items: Vec<DrilldownHandDto> = dd
             .hands
             .into_iter()
-            .map(|e| enrich_drilldown_entry(&db, e))
-            .collect();
+            .map(|e| enrich_drilldown_entry(&db, e, ev_pending))
+            .collect::<ApiResult<Vec<_>>>()?;
 
-        let postflop_diagram_dto = build_postflop_diagram_dto(&dist.postflop_diagram);
+        let postflop_diagram_dto = build_postflop_diagram_dto(&dist.postflop_diagram, ev_pending);
 
         // When drilldown used early-stop pagination with no secondary filters, display exact total from `dist.stat`
         let has_secondary_dd_filter = dd_filter.has_bucket_filter()
@@ -1635,7 +1685,16 @@ pub async fn inspect_stat(
             || dd_filter.has_hand_class_slot_filter()
             || dd_filter.only_with_hole_cards
             || minus_pair.is_some();
-        let (exact_total, total_is_lower_bound) = if !has_secondary_dd_filter {
+        let every_decision_list = registry
+            .resolve_plain_dependencies(&resolved_stat_id)
+            .map(|deps| {
+                deps.iter()
+                    .any(|d| registry.get_plain(d).is_some_and(|p| p.every_decision))
+            })
+            .unwrap_or(false);
+        let (exact_total, total_is_lower_bound) = if every_decision_list {
+            (dd.total_count, dd.total_is_lower_bound)
+        } else if !has_secondary_dd_filter {
             let exact = match hand_set {
                 HandSet::Action => dist.stat.actions,
                 HandSet::Miss => dist.stat.opps.saturating_sub(dist.stat.actions),
@@ -1674,9 +1733,11 @@ pub async fn inspect_stat(
                 limit: dd.limit,
                 offset: dd.offset,
                 items,
+                ev_pending,
             },
             expression_formula: None,
             expression_components: Vec::new(),
+            ev_pending,
         };
         if state_cl.cache_epoch.load(Ordering::Acquire) == start_epoch {
             if let Ok(mut icache) = state_cl.inspect_stat_cache.lock() {
@@ -1720,10 +1781,16 @@ fn default_plain_mode() -> String {
 pub struct PreviewStatResponse {
     pub eval_ms: f64,
     pub stat: StatSummaryDto,
+    #[serde(default)]
+    pub is_expression: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub expression_components: Vec<ExpressionComponentDto>,
     pub action_hands: Vec<DrilldownHandDto>,
     pub miss_hands: Vec<DrilldownHandDto>,
     pub action_total: u64,
     pub miss_total: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ev_pending: bool,
 }
 
 pub async fn preview_stat(
@@ -1762,7 +1829,7 @@ pub async fn preview_stat(
             req.mode.trim().to_ascii_lowercase().as_str(),
             "expression" | "expr"
         );
-        let (stat_id, metric) = if is_expr_mode {
+        let (stat_id, metric, expr_eval_opt) = if is_expr_mode {
             let espec = req
                 .expression
                 .as_ref()
@@ -1775,8 +1842,10 @@ pub async fn preview_stat(
                 .unwrap_or("CUSTOM_EXPR_PREVIEW")
                 .to_string();
             let expr_def = ExpressionStatDef::parse(&id, &espec.formula)?;
+            state_cl.resolve_h2n_refs_for_formula(&mut reg, &espec.formula);
+            let eval_ids = collect_expression_eval_ids(&reg, &id, &expr_def, 48);
             reg.register_expression(expr_def);
-            (id, "raw_number")
+            (id, "raw_number", Some(eval_ids))
         } else {
             let pspec = req
                 .plain
@@ -1785,78 +1854,83 @@ pub async fn preview_stat(
             let def = build_plain_stat_from_spec(pspec)?;
             let id = def.id.clone();
             reg.register_plain(def);
-            (id, "frequency_pct")
+            (id, "frequency_pct", None)
         };
 
+        let eval_ids = expr_eval_opt
+            .clone()
+            .unwrap_or_else(|| vec![stat_id.clone()]);
+        let refs: Vec<&str> = eval_ids.iter().map(String::as_str).collect();
         let results =
-            StatEngine::compute_cancellable(&db, &reg, &subject, &qf, &[stat_id.as_str()], &is_aborted)?;
+            StatEngine::compute_cancellable(&db, &reg, &subject, &qf, &refs, &is_aborted)?;
         let res = results
             .get(&stat_id)
             .ok_or_else(|| ApiError::internal("stat preview produced no result"))?;
         let stat_dto = StatSummaryDto::from_result(res, metric, 2);
+        let expression_components = if let Some(ref expr_ids) = expr_eval_opt {
+            build_expression_components(&reg, expr_ids, &results)
+        } else {
+            Vec::new()
+        };
 
-        let (action_hands, miss_hands, action_total, miss_total) = match query_stat_hands_with_minus_set_cancellable(
-            &db,
-            &reg,
-            &subject,
-            &qf,
-            &stat_id,
-            HandSet::Action,
-            None,
-            &DrilldownFilter::none(),
-            sample_limit,
-            0,
-            &is_aborted,
-        ) {
-            Ok(act_dd) => {
-                let miss_dd = query_stat_hands_with_minus_set_cancellable(
-                    &db,
-                    &reg,
-                    &subject,
-                    &qf,
-                    &stat_id,
-                    HandSet::Miss,
-                    None,
-                    &DrilldownFilter::none(),
-                    sample_limit,
-                    0,
-                    &is_aborted,
-                )?;
-                let act_items = act_dd
-                    .hands
-                    .into_iter()
-                    .map(|e| enrich_drilldown_entry(&db, e))
-                    .collect();
-                let miss_items = miss_dd
-                    .hands
-                    .into_iter()
-                    .map(|e| enrich_drilldown_entry(&db, e))
-                    .collect();
-                let (act_tot, miss_tot) = if is_expr_mode {
-                    (act_dd.total_count, miss_dd.total_count)
-                } else {
-                    (res.actions, res.opps.saturating_sub(res.actions))
-                };
-                (act_items, miss_items, act_tot, miss_tot)
-            }
-            Err(e @ pd_stats::StatsError::Cancelled) => return Err(e.into()),
-            Err(_) => {
-                let (act_tot, miss_tot) = if is_expr_mode {
-                    (0, 0)
-                } else {
-                    (res.actions, res.opps.saturating_sub(res.actions))
-                };
-                (Vec::new(), Vec::new(), act_tot, miss_tot)
+        let ev_pending = db.has_ev_overlay_backfill_pending() || res.ev_pending;
+        let (action_hands, miss_hands, action_total, miss_total) = if is_expr_mode {
+            (Vec::new(), Vec::new(), 0, 0)
+        } else {
+            match query_stat_hands_with_minus_set_cancellable(
+                &db,
+                &reg,
+                &subject,
+                &qf,
+                &stat_id,
+                HandSet::Action,
+                None,
+                &DrilldownFilter::none(),
+                sample_limit,
+                0,
+                &is_aborted,
+            ) {
+                Ok(act_dd) => {
+                    let miss_dd = query_stat_hands_with_minus_set_cancellable(
+                        &db,
+                        &reg,
+                        &subject,
+                        &qf,
+                        &stat_id,
+                        HandSet::Miss,
+                        None,
+                        &DrilldownFilter::none(),
+                        sample_limit,
+                        0,
+                        &is_aborted,
+                    )?;
+                    let act_items = act_dd
+                        .hands
+                        .into_iter()
+                        .map(|e| enrich_drilldown_entry(&db, e, ev_pending))
+                        .collect::<ApiResult<Vec<_>>>()?;
+                    let miss_items = miss_dd
+                        .hands
+                        .into_iter()
+                        .map(|e| enrich_drilldown_entry(&db, e, ev_pending))
+                        .collect::<ApiResult<Vec<_>>>()?;
+                    (act_items, miss_items, res.actions, res.opps.saturating_sub(res.actions))
+                }
+                Err(e @ pd_stats::StatsError::Cancelled) => return Err(e.into()),
+                Err(_) => (Vec::new(), Vec::new(), res.actions, res.opps.saturating_sub(res.actions)),
             }
         };
 
         Ok(PreviewStatResponse {
             eval_ms: t0.elapsed().as_secs_f64() * 1000.0,
             stat: stat_dto,
+            is_expression: is_expr_mode,
+            expression_components,
             action_hands,
             miss_hands,
             action_total,
             miss_total,
+            ev_pending,
         })
     })
     .await
@@ -2169,10 +2243,11 @@ pub async fn get_stat_definition(
 
 // ============================================================================
 // POST /api/stats/by-player — Evaluate any built-in/custom/H2N3 popup stats
-// across ALL eligible players in one bounded-RAM parallel pass (~3–5s on 10M).
+// across ALL eligible players in one bounded-RAM parallel pass (or bounded
+// multi-batch player-group passes when working accumulators exceed 512 MiB).
 // ============================================================================
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 pub struct StatsByPlayerRequest {
     #[serde(default)]
     pub popup_id: Option<i64>,
@@ -2183,6 +2258,10 @@ pub struct StatsByPlayerRequest {
     pub player_ids: Option<Vec<u64>>,
     #[serde(default)]
     pub filter: Option<FilterSpec>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub offset: Option<usize>,
 }
 
 #[derive(Serialize)]
@@ -2191,7 +2270,7 @@ pub struct PlayerStatCellDto {
     pub pct: Option<f64>,
     pub actions: u64,
     pub opps: u64,
-    pub ev_from_node_bb_total: f64,
+    pub ev_from_node_bb_total: Option<f64>,
     pub net_bb_total: f64,
 }
 
@@ -2208,7 +2287,127 @@ pub struct PlayerStatsRowDto {
 pub struct StatsByPlayerResponse {
     pub eval_ms: f64,
     pub total_players: usize,
+    pub truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+    pub offset: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_offset: Option<usize>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub ev_backfill_pending: bool,
     pub players: Vec<PlayerStatsRowDto>,
+}
+
+/// Custom Axum response wrapper serializing large `players` vectors in parallel
+/// via `pd_stats::stats_pool()` while keeping small responses (< 512 rows) direct.
+pub struct StatsByPlayerJson(pub StatsByPlayerResponse);
+
+impl StatsByPlayerJson {
+    pub fn to_json_bytes(&self) -> std::result::Result<Vec<u8>, serde_json::Error> {
+        const PARALLEL_THRESHOLD: usize = 512;
+        const CHUNK_ROWS: usize = 256;
+
+        let resp = &self.0;
+        if resp.players.len() < PARALLEL_THRESHOLD {
+            return serde_json::to_vec(resp);
+        }
+
+        #[derive(Serialize)]
+        struct StatsByPlayerHeader<'a> {
+            eval_ms: f64,
+            total_players: usize,
+            truncated: bool,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            limit: Option<usize>,
+            offset: usize,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            next_offset: Option<usize>,
+            #[serde(skip_serializing_if = "std::ops::Not::not")]
+            ev_backfill_pending: bool,
+            players: &'a [PlayerStatsRowDto],
+        }
+
+        let header_stub = serde_json::to_vec(&StatsByPlayerHeader {
+            eval_ms: resp.eval_ms,
+            total_players: resp.total_players,
+            truncated: resp.truncated,
+            limit: resp.limit,
+            offset: resp.offset,
+            next_offset: resp.next_offset,
+            ev_backfill_pending: resp.ev_backfill_pending,
+            players: &[],
+        })?;
+        debug_assert!(header_stub.ends_with(b"[]}"));
+        let prefix_len = header_stub.len().saturating_sub(2);
+
+        use rayon::prelude::*;
+        let chunks: Vec<std::result::Result<Vec<u8>, serde_json::Error>> =
+            pd_stats::stats_pool().install(|| {
+                resp.players
+                    .par_chunks(CHUNK_ROWS)
+                    .map(|slice| {
+                        let mut out = Vec::with_capacity(slice.len() * 256);
+                        for (i, row) in slice.iter().enumerate() {
+                            if i > 0 {
+                                out.push(b',');
+                            }
+                            serde_json::to_writer(&mut out, row)?;
+                        }
+                        Ok(out)
+                    })
+                    .collect()
+            });
+
+        let mut total_body_len = 0usize;
+        let mut rendered = Vec::with_capacity(chunks.len());
+        for c in chunks {
+            let bytes = c?;
+            total_body_len = total_body_len.saturating_add(bytes.len());
+            rendered.push(bytes);
+        }
+        let comma_count = rendered.len().saturating_sub(1);
+        let mut out = Vec::with_capacity(prefix_len + total_body_len + comma_count + 2);
+        out.extend_from_slice(&header_stub[..prefix_len]);
+        for (i, chunk_bytes) in rendered.iter().enumerate() {
+            if i > 0 {
+                out.push(b',');
+            }
+            out.extend_from_slice(chunk_bytes);
+        }
+        out.extend_from_slice(b"]}");
+        Ok(out)
+    }
+}
+
+impl IntoResponse for StatsByPlayerJson {
+    fn into_response(self) -> Response {
+        match self.to_json_bytes() {
+            Ok(bytes) => (
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, "application/json")],
+                bytes,
+            )
+                .into_response(),
+            Err(_) => Json(self.0).into_response(),
+        }
+    }
+}
+
+/// Use the same in-flight deltas as point reads. If a batch fails, preserve
+/// the original best-effort behavior for every other player in the selection.
+fn selected_summaries(db: &Database, ids: &[u64]) -> ApiResult<HashMap<u64, PlayerSummaryRecord>> {
+    Ok(db.get_player_summaries_batch(ids)?)
+}
+
+fn player_label(
+    db: &Database,
+    pid: u64,
+    loaded: Option<(pd_model::Room, String)>,
+) -> (String, String) {
+    loaded
+        .or_else(|| db.player_name_owned(pid))
+        .map(|(room, name)| (room.as_str().to_string(), name))
+        .unwrap_or_else(|| ("unknown".to_string(), format!("Player #{pid}")))
 }
 
 fn try_stats_by_player_summary_fast_path(
@@ -2217,62 +2416,35 @@ fn try_stats_by_player_summary_fast_path(
     query_filter: &pd_stats::QueryFilter,
     min_hands: u64,
     only_pids: Option<&std::collections::HashSet<u64>>,
-) -> Option<Vec<PlayerStatsRowDto>> {
+    limit: usize,
+    offset: usize,
+) -> ApiResult<Option<(usize, Vec<PlayerStatsRowDto>)>> {
     if db.is_summary_dirty()
         || !query_filter.is_unfiltered_for_summary()
-        || db.count_player_summaries().unwrap_or(0) == 0
+        || db.count_player_summaries()? == 0
     {
-        return None;
+        return Ok(None);
     }
+    let ev_backfill_pending = db.has_ev_overlay_backfill_pending();
     let all_supported = resolved_ids.iter().all(|(_, rid)| {
         rid.eq_ignore_ascii_case("HANDS")
             || rid.eq_ignore_ascii_case("BB_PER_100")
             || rid.eq_ignore_ascii_case("EV_BB_PER_100")
     });
     if !all_supported {
-        return None;
+        return Ok(None);
     }
+    db.warm_player_rooms_lookup()?;
 
-    let summary_rows: Vec<(u64, pd_storage::PlayerSummaryRecord)> = if let Some(pids) = only_pids {
-        let mut out = Vec::with_capacity(pids.len());
-        for &pid in pids {
-            if let Ok(Some(s)) = db.get_player_summary(pid) {
-                if s.hands > 0 && s.hands >= min_hands {
-                    out.push((pid, s));
-                }
-            }
-        }
-        out
-    } else {
-        let page = db
-            .query_player_summaries(&pd_storage::PlayerSummaryQuery {
-                room_id: None,
-                name_contains: None,
-                min_hands: Some(min_hands.max(1)),
-                sort_by: "hands",
-                limit: 5_000_000,
-                offset: 0,
-            })
-            .ok()?;
-        page.rows
-            .into_iter()
-            .filter(|r| r.summary.hands > 0 && r.summary.hands >= min_hands)
-            .map(|r| (r.player_id, r.summary))
-            .collect()
-    };
-
-    let mut rows = Vec::with_capacity(summary_rows.len());
-    for (pid, s) in summary_rows {
-        let (room, name) = db
-            .player_name_owned(pid)
-            .map(|(r, n)| (r.as_str().to_string(), n))
-            .unwrap_or_else(|| ("unknown".to_string(), format!("Player #{pid}")));
+    let build_row = |pid: u64, s: PlayerSummaryRecord, room: pd_model::Room, name: String| {
         let mut stats_out = std::collections::BTreeMap::new();
         for (raw_key, rid) in resolved_ids {
             let val = if rid.eq_ignore_ascii_case("HANDS") {
                 Some(s.hands as f64)
             } else if rid.eq_ignore_ascii_case("BB_PER_100") {
                 Some((s.net_bb_sum / (s.hands as f64)) * 100.0)
+            } else if ev_backfill_pending {
+                None
             } else {
                 Some((s.ev_bb_sum / (s.hands as f64)) * 100.0)
             };
@@ -2283,27 +2455,84 @@ fn try_stats_by_player_summary_fast_path(
                     pct: None,
                     actions: s.hands,
                     opps: s.hands,
-                    ev_from_node_bb_total: s.ev_bb_sum,
+                    ev_from_node_bb_total: (!ev_backfill_pending).then_some(s.ev_bb_sum),
                     net_bb_total: s.net_bb_sum,
                 },
             );
         }
-        rows.push(PlayerStatsRowDto {
+        PlayerStatsRowDto {
             player_id: pid,
-            room,
+            room: room.as_str().to_string(),
             name,
             hands: s.hands,
             stats: stats_out,
-        });
+        }
+    };
+
+    db.check_no_orphan_player_summaries()?;
+
+    if let Some(pids) = only_pids {
+        let ids: Vec<_> = pids.iter().copied().collect();
+        let mut rows = Vec::new();
+        for batch in ids.chunks(2_000) {
+            let mut summaries = db.get_player_summaries_batch(batch)?;
+            summaries.retain(|_, s| s.hands > 0 && s.hands >= min_hands);
+            let selected: Vec<_> = summaries.keys().copied().collect();
+            let mut names = db.player_names_batch(&selected);
+            for (pid, s) in summaries {
+                let Some((room, name)) = names.remove(&pid).or_else(|| db.player_name_owned(pid))
+                else {
+                    return Err(ApiError::internal(format!(
+                        "corrupt player_summary: player_id {pid} missing from meta.sqlite::players"
+                    )));
+                };
+                if room == pd_model::Room::Unknown {
+                    return Err(ApiError::internal(format!(
+                        "corrupt player record: player_id {pid} has invalid room"
+                    )));
+                }
+                rows.push(build_row(pid, s, room, name));
+            }
+        }
+        rows.sort_unstable_by(|a, b| b.hands.cmp(&a.hands).then_with(|| a.player_id.cmp(&b.player_id)));
+        let total = rows.len();
+        let start = offset.min(total);
+        let end = start.saturating_add(limit).min(total);
+        return Ok(Some((total, rows.drain(start..end).collect())));
     }
-    rows.sort_unstable_by(|a, b| b.hands.cmp(&a.hands).then_with(|| a.player_id.cmp(&b.player_id)));
-    Some(rows)
+
+    // The join already supplies the name and room, in hands DESC, player_id ASC
+    // order. Do not throw them away and perform another SQLite read per player.
+    let page = db.query_player_summaries(&pd_storage::PlayerSummaryQuery {
+        room_id: None,
+        name_contains: None,
+        min_hands: Some(min_hands.max(1)),
+        sort_by: "hands",
+        limit,
+        offset,
+    })?;
+    let total = page.total as usize;
+    let mut rows = Vec::with_capacity(page.rows.len());
+    for r in page.rows {
+        if r.summary.hands == 0 || r.summary.hands < min_hands {
+            continue;
+        }
+        let room = pd_model::Room::from_u8(r.room_id);
+        if room == pd_model::Room::Unknown {
+            return Err(ApiError::internal(format!(
+                "corrupt player record: player_id {} has invalid room",
+                r.player_id
+            )));
+        }
+        rows.push(build_row(r.player_id, r.summary, room, r.name));
+    }
+    Ok(Some((total, rows)))
 }
 
 pub async fn stats_by_player(
     State(state): State<Arc<AppState>>,
     Json(req): Json<StatsByPlayerRequest>,
-) -> ApiResult<Json<StatsByPlayerResponse>> {
+) -> ApiResult<StatsByPlayerJson> {
     if req.stat_ids.is_empty() {
         return Err(ApiError::bad_request("stat_ids cannot be empty"));
     }
@@ -2367,34 +2596,54 @@ pub async fn stats_by_player(
         let db = db_arc
             .read()
             .map_err(|_| ApiError::internal("db lock poisoned"))?;
+        let ev_backfill_pending = db.has_ev_overlay_backfill_pending();
         if is_aborted() {
             return Err(ApiError::cancelled("stats-by-player scan cancelled by client"));
         }
         let query_filter = build_query_filter(req.filter.as_ref())?;
         let min_hands = req.min_hands.unwrap_or(0);
+        let eff_limit = req.limit.unwrap_or(5_000_000).clamp(1, 5_000_000);
+        let eff_offset = req.offset.unwrap_or(0);
         let only_pids: Option<std::collections::HashSet<u64>> = req
             .player_ids
             .as_ref()
             .filter(|v| !v.is_empty())
             .map(|v| v.iter().copied().collect());
 
-        if let Some(rows) = try_stats_by_player_summary_fast_path(
+        if let Some((total_players, rows)) = try_stats_by_player_summary_fast_path(
             &db,
             &resolved_ids,
             &query_filter,
             min_hands,
             only_pids.as_ref(),
-        ) {
-            let total_players = rows.len();
+            eff_limit,
+            eff_offset,
+        )? {
+            let truncated = eff_offset.saturating_add(rows.len()) < total_players;
+            let next_offset = if truncated {
+                Some(eff_offset.saturating_add(rows.len()))
+            } else {
+                None
+            };
             return Ok(StatsByPlayerResponse {
                 eval_ms: t0.elapsed().as_secs_f64() * 1000.0,
                 total_players,
+                truncated,
+                limit: Some(eff_limit),
+                offset: eff_offset,
+                next_offset,
+                ev_backfill_pending,
                 players: rows,
             });
         }
 
-        let id_refs: Vec<&str> = resolved_ids.iter().map(|(_, rid)| rid.as_str()).collect();
-        let by_player = StatEngine::compute_per_player_cancellable(
+        let summary_dirty = db.is_summary_dirty() || db.count_player_summaries()? == 0;
+        let dirty_unfiltered_hands = summary_dirty && query_filter.is_unfiltered_for_summary();
+        let mut id_refs: Vec<&str> = resolved_ids.iter().map(|(_, rid)| rid.as_str()).collect();
+        if dirty_unfiltered_hands && !id_refs.iter().any(|s| s.eq_ignore_ascii_case("HANDS")) {
+            id_refs.push("HANDS");
+        }
+        let mut by_player = StatEngine::compute_per_player_cancellable(
             &db,
             &reg,
             &query_filter,
@@ -2404,49 +2653,25 @@ pub async fn stats_by_player(
             &is_aborted,
         )?;
 
-        // Fetch total hands per player for ONLY the returned player_ids when small (avoids 5M full-table read!)
-        let hands_map: std::collections::HashMap<u64, u64> = if by_player.len() <= 2_000 {
-            let mut m = std::collections::HashMap::with_capacity(by_player.len());
-            for &pid in by_player.keys() {
-                if let Ok(Some(s)) = db.get_player_summary(pid) {
-                    m.insert(pid, s.hands);
-                }
+        let mut rows = Vec::with_capacity(by_player.len());
+        let mut push_row = |pid, hands, label, smap: HashMap<String, pd_stats::StatResult>| {
+            if hands < min_hands {
+                return;
             }
-            m
-        } else {
-            let sum_page = db.query_player_summaries(&pd_storage::PlayerSummaryQuery {
-                room_id: None,
-                name_contains: None,
-                min_hands: if min_hands > 0 { Some(min_hands) } else { None },
-                sort_by: "hands",
-                limit: 5_000_000,
-                offset: 0,
-            })?;
-            sum_page
-                .rows
-                .into_iter()
-                .map(|r| (r.player_id, r.summary.hands))
-                .collect()
-        };
-
-        let mut rows: Vec<PlayerStatsRowDto> = Vec::with_capacity(by_player.len());
-        for (pid, smap) in by_player {
-            let (room, name) = db
-                .player_name_owned(pid)
-                .map(|(r, n)| (r.as_str().to_string(), n))
-                .unwrap_or_else(|| ("unknown".to_string(), format!("Player #{pid}")));
-            let hands = hands_map.get(&pid).copied().unwrap_or(0);
+            let (room, name) = player_label(&db, pid, label);
             let mut stats_out = std::collections::BTreeMap::new();
             for (raw_key, rid) in &resolved_ids {
                 if let Some(r) = smap.get(rid) {
+                    let hide_ev_val = ev_backfill_pending && reg.stat_depends_on_ev(rid);
                     stats_out.insert(
                         raw_key.clone(),
                         PlayerStatCellDto {
-                            value: r.value,
-                            pct: r.pct,
+                            value: if hide_ev_val { None } else { r.value },
+                            pct: if hide_ev_val { None } else { r.pct },
                             actions: r.actions,
                             opps: r.opps,
-                            ev_from_node_bb_total: r.ev_from_node_bb_total,
+                            ev_from_node_bb_total: (!ev_backfill_pending)
+                                .then_some(r.ev_from_node_bb_total),
                             net_bb_total: r.net_bb_total,
                         },
                     );
@@ -2459,18 +2684,146 @@ pub async fn stats_by_player(
                 hands,
                 stats: stats_out,
             });
+        };
+
+        if dirty_unfiltered_hands {
+            let ids: Vec<_> = by_player.keys().copied().collect();
+            let mut names = db.player_names_batch(&ids);
+            for (pid, smap) in by_player {
+                let hands = smap.get("HANDS").map_or(0, |r| r.opps);
+                push_row(pid, hands, names.remove(&pid), smap);
+            }
+        } else if summary_dirty {
+            if by_player.len() <= 2_000 {
+                let ids: Vec<_> = by_player.keys().copied().collect();
+                let mut names = db.player_names_batch(&ids);
+                for (pid, smap) in by_player {
+                    let hands = db.try_player_hand_count(pid)?;
+                    push_row(pid, hands, names.remove(&pid), smap);
+                }
+            } else {
+                let quick = crate::handlers_players::aggregate_all_player_quick_stats_cancellable(
+                    &db,
+                    &client_cancelled,
+                )?;
+                let ids: Vec<_> = by_player.keys().copied().collect();
+                let mut names = db.player_names_batch(&ids);
+                for (pid, smap) in by_player {
+                    let hands = quick.get(&pid).map_or(0, |s| s.hands);
+                    push_row(pid, hands, names.remove(&pid), smap);
+                }
+            }
+        } else if by_player.len() <= 2_000 {
+            let ids: Vec<_> = by_player.keys().copied().collect();
+            let summaries = selected_summaries(&db, &ids)?;
+            let mut names = db.player_names_batch(&ids);
+            for (pid, smap) in by_player {
+                let hands = summaries.get(&pid).map_or(0, |s| s.hands);
+                push_row(pid, hands, names.remove(&pid), smap);
+            }
+        } else {
+            const PAGE: usize = 500_000;
+            let mut sum_off = 0usize;
+            loop {
+                let sum_page = db.query_player_summaries(&pd_storage::PlayerSummaryQuery {
+                    room_id: None,
+                    name_contains: None,
+                    min_hands: if min_hands > 0 { Some(min_hands) } else { None },
+                    sort_by: "hands",
+                    limit: PAGE,
+                    offset: sum_off,
+                })?;
+                let got = sum_page.rows.len();
+                for r in sum_page.rows {
+                    if let Some(smap) = by_player.remove(&r.player_id) {
+                        let label = (pd_model::Room::from_u8(r.room_id), r.name);
+                        push_row(r.player_id, r.summary.hands, Some(label), smap);
+                    }
+                }
+                sum_off += got;
+                if got < PAGE || by_player.is_empty() {
+                    break;
+                }
+            }
+            // A legacy or incomplete summary can omit players found by the scan.
+            for (pid, smap) in by_player {
+                push_row(pid, 0, None, smap);
+            }
         }
         rows.sort_unstable_by(|a, b| b.hands.cmp(&a.hands).then_with(|| a.player_id.cmp(&b.player_id)));
         let total_players = rows.len();
+        let start = eff_offset.min(total_players);
+        let end = start.saturating_add(eff_limit).min(total_players);
+        let paged: Vec<PlayerStatsRowDto> = rows.drain(start..end).collect();
+        let truncated = eff_offset.saturating_add(paged.len()) < total_players;
+        let next_offset = if truncated {
+            Some(eff_offset.saturating_add(paged.len()))
+        } else {
+            None
+        };
 
         Ok(StatsByPlayerResponse {
             eval_ms: t0.elapsed().as_secs_f64() * 1000.0,
             total_players,
-            players: rows,
+            truncated,
+            limit: Some(eff_limit),
+            offset: eff_offset,
+            next_offset,
+            ev_backfill_pending,
+            players: paged,
         })
     })
     .await
     .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
 
-    Ok(Json(resp))
+    Ok(StatsByPlayerJson(resp))
+}
+
+#[cfg(test)]
+mod stats_by_player_json_tests {
+    use super::*;
+
+    #[test]
+    fn parallel_stats_by_player_json_matches_serde_json_byte_for_byte() {
+        for (limit, next_offset, ev_backfill_pending) in [
+            (Some(640), Some(640), false),
+            (None, None, true),
+        ] {
+            let mut players = Vec::with_capacity(640);
+            for i in 0..640u64 {
+                let mut stats = std::collections::BTreeMap::new();
+                stats.insert(
+                    "VPIP".to_string(),
+                    PlayerStatCellDto {
+                        value: Some(24.5 + (i as f64) * 0.01),
+                        pct: Some(24.5 + (i as f64) * 0.01),
+                        actions: 10 + i,
+                        opps: 40 + i,
+                        ev_from_node_bb_total: if ev_backfill_pending { None } else { Some(12.25) },
+                        net_bb_total: -3.5 + (i as f64) * 0.1,
+                    },
+                );
+                players.push(PlayerStatsRowDto {
+                    player_id: i + 1,
+                    room: "PokerStars".to_string(),
+                    name: format!("Player_{i}_\"quoted\"\\n"),
+                    hands: 1000 + i,
+                    stats,
+                });
+            }
+            let resp = StatsByPlayerResponse {
+                eval_ms: 12.345,
+                total_players: 2000,
+                truncated: next_offset.is_some(),
+                limit,
+                offset: 0,
+                next_offset,
+                ev_backfill_pending,
+                players,
+            };
+            let expected = serde_json::to_vec(&resp).unwrap();
+            let got = StatsByPlayerJson(resp).to_json_bytes().unwrap();
+            assert_eq!(got, expected);
+        }
+    }
 }

@@ -1,30 +1,44 @@
 use crate::error::{Result, StatsError};
 use pd_model::{
-    hand_flags, pf_flags, GameFormat, GameType, HandRec, PlayerHandRec, Position, Room,
-    SegmentHeader, Units,
+    hand_flags, pf_flags, BattleRoyaleStage, GameFormat, GameType, HandRec, PlayerHandRec,
+    Position, Room, SegmentHeader, Units,
 };
+
+#[inline]
+pub fn canonical_table_position_parts(
+    raw_position: u8,
+    n_players: u8,
+    hand_flags: u32,
+    preflop_flags: u64,
+) -> u8 {
+    if n_players <= 2 {
+        return raw_position;
+    }
+    let has_dead_sb = (hand_flags & hand_flags::HAS_DEAD_SB) != 0
+        || (preflop_flags & pf_flags::DEAD_SB_HAND) != 0;
+    let m = if has_dead_sb {
+        n_players.saturating_sub(2)
+    } else {
+        n_players.saturating_sub(3)
+    };
+    match (m, Position::from_u8(raw_position)) {
+        (4, Position::Utg) => Position::Utg2 as u8,
+        (5, Position::Utg) => Position::Utg1 as u8,
+        (5, Position::Utg1) => Position::Utg2 as u8,
+        _ => raw_position,
+    }
+}
 
 /// Normalize `PlayerHandRec::position` backwards from BTN for 7/8-max tables (`m = 4` -> `UTG+2`,
 /// `m = 5` -> `UTG+1, UTG+2`) while preserving `BTN` on HU tables for visual table rendering.
 #[inline]
 pub fn canonical_table_position(hand: &HandRec, player: &PlayerHandRec) -> u8 {
-    let pos = player.position;
-    if hand.n_players <= 2 {
-        return pos;
-    }
-    let has_dead_sb = (hand.flags & hand_flags::HAS_DEAD_SB) != 0
-        || (player.preflop_flags & pf_flags::DEAD_SB_HAND) != 0;
-    let m = if has_dead_sb {
-        hand.n_players.saturating_sub(2)
-    } else {
-        hand.n_players.saturating_sub(3)
-    };
-    match (m, Position::from_u8(pos)) {
-        (4, Position::Utg) => Position::Utg2 as u8,
-        (5, Position::Utg) => Position::Utg1 as u8,
-        (5, Position::Utg1) => Position::Utg2 as u8,
-        _ => pos,
-    }
+    canonical_table_position_parts(
+        player.position,
+        hand.n_players,
+        hand.flags,
+        player.preflop_flags,
+    )
 }
 
 /// Normalize `PlayerHandRec::position` to canonical `hh888` seat naming:
@@ -135,10 +149,23 @@ impl Subject {
     /// Accepts `members_json` as either `[1, 2, 3]` or `[{"player_id": 1, "min_timestamp_utc": ..., "max_timestamp_utc": ...}]`
     /// or `[{"room_id": 1, "name": "Hero", "min_timestamp_utc": ..., "max_timestamp_utc": ...}]`.
     pub fn from_alias_record(db: &Database, rec: &AliasRecord) -> Result<Self> {
-        let val: serde_json::Value = serde_json::from_str(&rec.members_json)?;
-        let arr = val.as_array().ok_or_else(|| {
-            StatsError::InvalidQuery(format!("alias '{}' members_json must be an array", rec.name))
-        })?;
+        let arr = pd_storage::parse_alias_members_array(&rec.name, &rec.members_json)
+            .map_err(|e| StatsError::InvalidQuery(e.to_string()))?;
+        let mut pairs: Vec<(u8, String)> = Vec::new();
+        for item in &arr {
+            let Some(obj) = item.as_object() else {
+                continue;
+            };
+            let name_opt = pd_storage::resolve_alias_member_name(obj);
+            if let (Some(room), Some(name)) = (pd_storage::resolve_alias_member_room(obj), name_opt) {
+                pairs.push((room as u8, name.to_string()));
+            }
+        }
+        let pid_map = if pairs.is_empty() {
+            std::collections::HashMap::new()
+        } else {
+            db.resolve_players_batch(&pairs)?
+        };
         let mut members = Vec::with_capacity(arr.len());
         for item in arr {
             if let Some(pid) = item.as_u64() {
@@ -152,17 +179,14 @@ impl Subject {
                     .get("max_timestamp_utc")
                     .or_else(|| obj.get("to_ts"))
                     .and_then(|v| v.as_i64());
-                // Prefer portable `(room_id, name)` lookup against the ACTIVE database so global
+                // Prefer portable `(room, name)` lookup against the ACTIVE database so global
                 // aliases work reliably across any `.pddb` (where numeric `player_id` differs!).
-                // Fall back to numeric `player_id` ONLY for legacy entries lacking `(room_id, name)`.
-                let resolved_by_name = if let (Some(rid), Some(name)) = (
-                    obj.get("room_id").and_then(|v| v.as_u64()),
-                    obj.get("name")
-                        .or_else(|| obj.get("player_name"))
-                        .and_then(|v| v.as_str())
-                        .filter(|s| !s.trim().is_empty()),
+                // Fall back to numeric `player_id` ONLY for legacy entries lacking `(room, name)`.
+                let resolved_by_name = if let (Some(room), Some(name)) = (
+                    pd_storage::resolve_alias_member_room(obj),
+                    pd_storage::resolve_alias_member_name(obj),
                 ) {
-                    Some(db.resolve_player_id(Room::from_u8(rid as u8), name)?)
+                    Some(pid_map.get(&(room as u8, name.to_ascii_lowercase())).copied())
                 } else {
                     None
                 };
@@ -402,6 +426,9 @@ pub struct QueryFilter {
     pub hand_flags_all: u32,
     #[serde(default)]
     pub hand_flags_none: u32,
+    /// Battle Royale stage filter (`rush` / `flipout` / `mystery_ft`).
+    #[serde(default)]
+    pub battle_royale_stages: Vec<BattleRoyaleStage>,
 }
 
 impl QueryFilter {
@@ -426,6 +453,13 @@ impl QueryFilter {
     pub fn with_game_format(mut self, fmt: GameFormat) -> Self {
         if !self.game_formats.contains(&fmt) {
             self.game_formats.push(fmt);
+        }
+        self
+    }
+
+    pub fn with_battle_royale_stage(mut self, stage: BattleRoyaleStage) -> Self {
+        if !self.battle_royale_stages.contains(&stage) {
+            self.battle_royale_stages.push(stage);
         }
         self
     }
@@ -525,6 +559,7 @@ impl QueryFilter {
             && self.board_texture_none == 0
             && self.hand_flags_all == 0
             && self.hand_flags_none == 0
+            && self.battle_royale_stages.is_empty()
     }
 
     /// Precompiled fast masks for tight inner-loop filtering.
@@ -571,6 +606,11 @@ impl QueryFilter {
             }
         }
 
+        let mut br_stage_mask = 0u8;
+        for &st in &self.battle_royale_stages {
+            br_stage_mask |= st.bit();
+        }
+
         let mut pos_mask = 0u16;
         for &p in &self.positions {
             let bit = p as u8;
@@ -593,6 +633,7 @@ impl QueryFilter {
             room_mask,
             game_mask,
             format_mask,
+            br_stage_mask,
             pos_mask,
             min_bb_units: self.min_bb_units,
             max_bb_units: self.max_bb_units,
@@ -648,6 +689,7 @@ pub struct CompiledFilter {
     pub room_mask: u32,
     pub game_mask: u32,
     pub format_mask: u32,
+    pub br_stage_mask: u8,
     pub pos_mask: u16,
     pub min_bb_units: Option<Units>,
     pub max_bb_units: Option<Units>,
@@ -693,6 +735,12 @@ impl CompiledFilter {
         if self.format_mask != 0 && (hdr.format_mask & self.format_mask) == 0 {
             return false;
         }
+        if self.br_stage_mask != 0
+            && hdr.format_mask != 0
+            && (hdr.format_mask & (1u32 << (GameFormat::BattleRoyale as u32))) == 0
+        {
+            return false;
+        }
         if (self.has_buyin_filter || self.has_level_filter)
             && hdr.format_mask != 0
             && (hdr.format_mask & ALL_TOURNEY_FORMAT_MASK) == 0
@@ -733,6 +781,13 @@ impl CompiledFilter {
     #[inline]
     pub fn has_decision_stack_filter(&self) -> bool {
         !self.decision_stack_filters.is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn needs_starting_eff_stack(&self) -> bool {
+        self.decision_stack_filters
+            .iter()
+            .any(|sf| sf.basis == StackBasis::StartingEffStack)
     }
 
     #[inline]
@@ -854,8 +909,21 @@ impl CompiledFilter {
         if self.hand_flags_none != 0 && (hand.flags & self.hand_flags_none) != 0 {
             return false;
         }
+        if self.br_stage_mask != 0 {
+            let Some(st) = hand.battle_royale_stage() else {
+                return false;
+            };
+            if (self.br_stage_mask & st.bit()) == 0 {
+                return false;
+            }
+        }
         true
     }
+
+    /// Hand flags that can change post-ingest via `ev_overlay.log` / `card_overlay.log`.
+    pub const EV_OVERLAY_MUTABLE_HAND_FLAGS: u32 = hand_flags::HAS_ALLIN_EQUITY
+        | hand_flags::ALLIN_EV_CONFLICTING_POT
+        | hand_flags::HAS_EXPOSED_CARDS;
 
     #[inline]
     pub fn matches_hand(&self, hand: &HandRec, player: &PlayerHandRec) -> bool {
@@ -867,6 +935,37 @@ impl CompiledFilter {
     /// (so card-overlay scans can still skip non-matching hands before overlay lookup & event reads).
     #[inline]
     pub fn matches_hand_non_card(&self, hand: &HandRec, player: &PlayerHandRec) -> bool {
+        self.matches_hand_non_card_inner(hand, player, true)
+    }
+
+    /// Pre-overlay check excluding both `only_with_hole_cards` AND `EV_OVERLAY_MUTABLE_HAND_FLAGS`,
+    /// which must be verified post-overlay via [`CompiledFilter::matches_overlay_hand_flags`].
+    #[inline]
+    pub fn matches_hand_pre_overlay(&self, hand: &HandRec, player: &PlayerHandRec) -> bool {
+        self.matches_hand_non_card_inner(hand, player, false)
+    }
+
+    /// Post-overlay check for hand flags that can be added or cleared by `ev_overlay.log`.
+    #[inline]
+    pub fn matches_overlay_hand_flags(&self, flags: u32) -> bool {
+        let req_all = self.hand_flags_all & Self::EV_OVERLAY_MUTABLE_HAND_FLAGS;
+        if req_all != 0 && (flags & req_all) != req_all {
+            return false;
+        }
+        let req_none = self.hand_flags_none & Self::EV_OVERLAY_MUTABLE_HAND_FLAGS;
+        if req_none != 0 && (flags & req_none) != 0 {
+            return false;
+        }
+        true
+    }
+
+    #[inline]
+    fn matches_hand_non_card_inner(
+        &self,
+        hand: &HandRec,
+        player: &PlayerHandRec,
+        check_mutable_flags: bool,
+    ) -> bool {
         if self.impossible {
             return false;
         }
@@ -945,11 +1044,26 @@ impl CompiledFilter {
         {
             return false;
         }
-        if self.hand_flags_all != 0 && (hand.flags & self.hand_flags_all) != self.hand_flags_all {
+        let hf_mask = if check_mutable_flags {
+            u32::MAX
+        } else {
+            !Self::EV_OVERLAY_MUTABLE_HAND_FLAGS
+        };
+        let req_all = self.hand_flags_all & hf_mask;
+        if req_all != 0 && (hand.flags & req_all) != req_all {
             return false;
         }
-        if self.hand_flags_none != 0 && (hand.flags & self.hand_flags_none) != 0 {
+        let req_none = self.hand_flags_none & hf_mask;
+        if req_none != 0 && (hand.flags & req_none) != 0 {
             return false;
+        }
+        if self.br_stage_mask != 0 {
+            let Some(st) = hand.battle_royale_stage() else {
+                return false;
+            };
+            if (self.br_stage_mask & st.bit()) == 0 {
+                return false;
+            }
         }
         if !self.hand_stack_filters.is_empty() && hand.bb_units > 0 {
             let start_bb = player.starting_stack as f64 / hand.bb_units as f64;

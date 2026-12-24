@@ -1,6 +1,7 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   Database,
+  Download,
   Filter,
   FlaskConical,
   LayoutGrid,
@@ -11,14 +12,16 @@ import {
   UserCheck,
   X,
 } from 'lucide-react';
-import { api } from './api/client';
+import { api, ApiError } from './api/client';
 import type {
   AliasDto,
   AllInMode,
+  BattleRoyaleStage,
   BulochkaStatusDto,
   CohortDto,
   CompactJobStatus,
   DatabaseInfo,
+  ExportModalPreset,
   FilterSpec,
   GameFormat,
   GameType,
@@ -34,8 +37,10 @@ import type {
   UpdateStatusDto,
 } from './api/types';
 import { registerEscapeHandler } from './utils/escapeStack';
-import { initAppZoom } from './utils/appZoom';
+import { initAppZoom, subscribeAppZoom } from './utils/appZoom';
+import { notifyBookmarksChanged, subscribeBookmarksChanged } from './utils/bookmarkSync';
 import { DateRangeControl } from './components/DateRangeControl';
+import { ExportHandsModal } from './components/hand/ExportHandsModal';
 import { HandViewerModal } from './components/hand/HandViewerModal';
 import { StarredHandsModal } from './components/hand/StarredHandsModal';
 import { ToastStack, type ToastMessage } from './components/Modal';
@@ -54,6 +59,8 @@ import { PopupsView } from './views/PopupsView';
 import { ResearchView } from './views/ResearchView';
 import {
   BUYIN_QUICK_PRESETS,
+  FORMAT_OPTIONS,
+  ROOM_OPTIONS,
   fileBasename,
   fmtInt,
   formatLabel,
@@ -61,6 +68,7 @@ import {
   isCashFormatKey,
   parseBuyinUsdRange,
   roomLabel,
+  ruPlural,
 } from './utils/format';
 import {
   type DateRangeSpec,
@@ -83,6 +91,15 @@ const LAST_SUBJECT_BY_DB_KEY = 'h2n5:last-subject-by-db';
 
 function normalizeDbKeyPath(p: string): string {
   return p.trim().replace(/^\\\\\?\\/, '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+}
+
+function parseSeatCountBound(raw: string): number | null {
+  const t = raw.trim();
+  if (!t) return null;
+  const n = Number(t);
+  if (!Number.isFinite(n)) return null;
+  const i = Math.round(n);
+  return i >= 2 && i <= 10 ? i : null;
 }
 
 function parseSavedSubjectEntry(hit: unknown): ActiveSubjectInfo | null {
@@ -136,42 +153,12 @@ function writeSavedSubjectForDb(dbPath: string, info: ActiveSubjectInfo): void {
   }
 }
 
-const ROOM_OPTIONS: Array<{ id: Room; label: string }> = [
-  { id: '888poker', label: '888poker' },
-  { id: 'coinpoker', label: 'CoinPoker' },
-  { id: 'pokerstars', label: 'PokerStars' },
-  { id: 'ggpoker', label: 'GGPoker' },
-  { id: 'wpn', label: 'WPN' },
-  { id: 'winamax', label: 'Winamax' },
-  { id: 'ipoker', label: 'iPoker' },
-  { id: 'wpt', label: 'WPT Global' },
-  { id: 'chico', label: 'Chico' },
-  { id: 'clubgg', label: 'ClubGG' },
-  { id: 'suprema', label: 'Suprema' },
-  { id: 'clawpoker', label: 'ClawPoker' },
-  { id: 'partypoker', label: 'PartyPoker' },
-];
-
 const GAME_OPTIONS: Array<{ id: GameType; label: string }> = [
   { id: 'nlh', label: "NL Hold'em" },
   { id: 'plo4', label: 'PLO4' },
   { id: 'plo5', label: 'PLO5' },
   { id: 'plo6', label: 'PLO6' },
   { id: 'short_deck', label: 'Short Deck' },
-];
-
-const FORMAT_OPTIONS: Array<{ id: GameFormat; label: string }> = [
-  { id: 'cash', label: 'Кэш' },
-  { id: 'mtt', label: 'MTT' },
-  { id: 'pko', label: 'PKO' },
-  { id: 'mystery_bounty', label: 'Mystery' },
-  { id: 'blast_spin', label: 'BLAST/Spin' },
-  { id: 'sng', label: 'SNG' },
-  { id: 'snap_zoom', label: 'Snap/Zoom' },
-  { id: 'allin_or_fold', label: 'AoF' },
-  { id: 'satellite', label: 'Сателлит' },
-  { id: 'flipout', label: 'Flipout' },
-  { id: 'battle_royale', label: 'Battle Royale' },
 ];
 
 export const App: React.FC = () => {
@@ -182,6 +169,7 @@ export const App: React.FC = () => {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [graphOpen, setGraphOpen] = useState(false);
   const [starredModalOpen, setStarredModalOpen] = useState(false);
+  const [exportModalPreset, setExportModalPreset] = useState<ExportModalPreset | null>(null);
   const [starredMap, setStarredMap] = useState<Map<number, HandBookmarkDto>>(() => new Map());
   const [starredFolders, setStarredFolders] = useState<HandBookmarkFolderDto[]>([]);
   const [starredRev, setStarredRev] = useState(0);
@@ -189,6 +177,7 @@ export const App: React.FC = () => {
   const [sizingRev, setSizingRev] = useState(0);
   const [presetsRev, setPresetsRev] = useState(0);
   const [pendingPopupSelectId, setPendingPopupSelectId] = useState<number | null>(null);
+  const handleConsumedSelectPopupId = useCallback(() => setPendingPopupSelectId(null), []);
   const [bulochkaStatus, setBulochkaStatus] = useState<BulochkaStatusDto | null>(null);
   const [pendingResearchTab, setPendingResearchTab] = useState<'vychitka' | null>(null);
   const [pendingVychitkaSpot, setPendingVychitkaSpot] = useState<{ handUids: number[]; label: string } | null>(null);
@@ -268,6 +257,9 @@ export const App: React.FC = () => {
   // Databases & catalog
   const [databases, setDatabases] = useState<DatabaseInfo[]>([]);
   const [activeDbPath, setActiveDbPath] = useState<string | null>(null);
+  const [dbSwitching, setDbSwitching] = useState(false);
+  const dbSwitchingRef = useRef(false);
+  dbSwitchingRef.current = dbSwitching;
   const [dbLoaded, setDbLoaded] = useState(false);
   const [dbLoadError, setDbLoadError] = useState<string | null>(null);
   const [serverOffline, setServerOffline] = useState(false);
@@ -277,6 +269,10 @@ export const App: React.FC = () => {
     total: number;
     error: string | null;
   } | null>(null);
+  const openingDbPathRef = useRef<string | null>(null);
+  openingDbPathRef.current = openingDb?.path ?? null;
+  const activeDbUuidRef = useRef<string | null>(null);
+  const [openingElapsedSec, setOpeningElapsedSec] = useState(0);
   const [autoImportEnabled, setAutoImportEnabled] = useState<boolean>(false);
   const [catalog, setCatalog] = useState<StatCatalogItem[]>([]);
   const [numericFields, setNumericFields] = useState<string[]>([]);
@@ -293,7 +289,9 @@ export const App: React.FC = () => {
   }));
   const [subjectReady, setSubjectReady] = useState(false);
   const [aliases, setAliases] = useState<AliasDto[]>([]);
+  const [aliasFolders, setAliasFolders] = useState<string[]>([]);
   const [cohorts, setCohorts] = useState<CohortDto[]>([]);
+  const [cohortFolders, setCohortFolders] = useState<string[]>([]);
   const [subjectsRev, setSubjectsRev] = useState(0);
   const [subjectPickerOpen, setSubjectPickerOpen] = useState(false);
 
@@ -334,6 +332,11 @@ export const App: React.FC = () => {
   const [buyinMinUsd, setBuyinMinUsd] = useState<string>('');
   const [buyinMaxUsd, setBuyinMaxUsd] = useState<string>('');
   const [onlyUnknownBuyin, setOnlyUnknownBuyin] = useState<boolean>(false);
+  const [tableMaxMin, setTableMaxMin] = useState<string>('');
+  const [tableMaxMax, setTableMaxMax] = useState<string>('');
+  const [playersMin, setPlayersMin] = useState<string>('');
+  const [playersMax, setPlayersMax] = useState<string>('');
+  const [brStages, setBrStages] = useState<BattleRoyaleStage[]>([]);
   const [filtersOpen, setFiltersOpen] = useState(false);
 
   const setDateRange = useCallback((next: DateRangeSpec) => {
@@ -361,6 +364,21 @@ export const App: React.FC = () => {
     });
   }, []);
 
+  const topbarRef = useRef<HTMLElement | null>(null);
+  const [topbarMode, setTopbarMode] = useState<'wide' | 'compact' | 'wrap' | 'mobile'>(() => {
+    if (typeof window === 'undefined') return 'wide';
+    const w = window.innerWidth;
+    if (w <= 640) return 'mobile';
+    if (w < 1160) return 'wrap';
+    if (w < 1660) return 'compact';
+    return 'wide';
+  });
+  const topbarModeRef = useRef(topbarMode);
+  topbarModeRef.current = topbarMode;
+  const minWideWidthRef = useRef(1660);
+  const minCompactWidthRef = useRef(1160);
+  const minWrapWidthRef = useRef(640);
+
   const filterPopoverRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -379,6 +397,45 @@ export const App: React.FC = () => {
       window.removeEventListener('mousedown', onDown);
     };
   }, [filtersOpen]);
+
+  useLayoutEffect(() => {
+    if (!filtersOpen) return;
+    const fit = () => {
+      const el = filterPopoverRef.current?.querySelector<HTMLElement>('.pd-filter-popover');
+      if (!el) return;
+      el.style.transform = '';
+      el.style.maxHeight = '';
+      el.style.maxWidth = '';
+      const rawRect = el.getBoundingClientRect();
+      const zoom = el.offsetWidth > 0 ? rawRect.width / el.offsetWidth : 1;
+      if (Math.abs(zoom - 1) > 0.01) el.style.setProperty('--pd-popover-zoom', String(zoom));
+      else el.style.removeProperty('--pd-popover-zoom');
+      const vw = window.innerWidth;
+      const vh = window.innerHeight;
+      el.style.maxWidth = `${Math.max(220, Math.floor((vw - 16) / zoom))}px`;
+      const rect = el.getBoundingClientRect();
+      let dx = 0;
+      if (rect.left < 8) dx = 8 - rect.left;
+      else if (rect.right > vw - 8) dx = vw - 8 - rect.right;
+      if (dx !== 0) el.style.transform = `translateX(${dx / zoom}px)`;
+      const availH = Math.max(160, Math.floor((vh - rect.top - 10) / zoom));
+      el.style.maxHeight = `${availH}px`;
+    };
+    fit();
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(() => requestAnimationFrame(fit)) : null;
+    if (topbarRef.current) ro?.observe(topbarRef.current);
+    const onResize = () => requestAnimationFrame(fit);
+    window.addEventListener('resize', onResize);
+    const unsubZoom = subscribeAppZoom(() => {
+      requestAnimationFrame(fit);
+      window.setTimeout(fit, 60);
+    });
+    return () => {
+      ro?.disconnect();
+      window.removeEventListener('resize', onResize);
+      unsubZoom();
+    };
+  }, [filtersOpen, topbarMode]);
 
   // Global Hand Viewer Modal (with full clickable Hand List previews + live on-demand pagination!)
   const [viewerHand, setViewerHand] = useState<{
@@ -442,7 +499,7 @@ export const App: React.FC = () => {
 
   const isImportRunning = activeImportJob?.status === 'running';
   const isCompactRunning = activeCompactJob?.status === 'running';
-  const isDbBusy = isImportRunning || isCompactRunning;
+  const isDbBusy = isImportRunning || isCompactRunning || dbSwitching || Boolean(openingDb?.path);
 
   const refreshCatalog = useCallback(async () => {
     try {
@@ -454,16 +511,44 @@ export const App: React.FC = () => {
     }
   }, []);
 
-  const refreshDatabases = useCallback(async () => {
-    const maxAttempts = 4;
+  const bgSummaryRefreshTimerRef = useRef<number | null>(null);
+  const bgSummaryRefreshCountRef = useRef(0);
+  const bgSummaryFailCountRef = useRef(0);
+  const refreshSeqRef = useRef(0);
+  const bgSummaryMountedRef = useRef(true);
+
+  const runRefreshDatabases = useCallback(async (silentBgPoll: boolean) => {
+    if (bgSummaryRefreshTimerRef.current != null) {
+      window.clearTimeout(bgSummaryRefreshTimerRef.current);
+      bgSummaryRefreshTimerRef.current = null;
+    }
+    const seq = ++refreshSeqRef.current;
+    if (!silentBgPoll) {
+      bgSummaryRefreshCountRef.current = 0;
+      bgSummaryFailCountRef.current = 0;
+    }
+    const maxAttempts = silentBgPoll ? 1 : 4;
     let lastErr: unknown = null;
     for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
       try {
         const res = await api.listDatabases();
+        if (!bgSummaryMountedRef.current || seq !== refreshSeqRef.current) return;
+        bgSummaryFailCountRef.current = 0;
         setDatabases(res.databases);
         setActiveDbPath(res.active_path);
         setDbLoadError(null);
         setDbLoaded(true);
+        if (res.summaries_refreshing && bgSummaryRefreshCountRef.current < 60) {
+          bgSummaryRefreshCountRef.current += 1;
+          bgSummaryRefreshTimerRef.current = window.setTimeout(() => {
+            bgSummaryRefreshTimerRef.current = null;
+            if (bgSummaryMountedRef.current) {
+              void runRefreshDatabases(true);
+            }
+          }, 2500);
+        } else {
+          bgSummaryRefreshCountRef.current = 0;
+        }
         return;
       } catch (err: unknown) {
         lastErr = err;
@@ -471,6 +556,21 @@ export const App: React.FC = () => {
           await new Promise((resolve) => window.setTimeout(resolve, 350 * (attempt + 1)));
         }
       }
+    }
+    if (!bgSummaryMountedRef.current || seq !== refreshSeqRef.current) return;
+    if (silentBgPoll) {
+      bgSummaryFailCountRef.current += 1;
+      if (bgSummaryFailCountRef.current <= 3 && bgSummaryRefreshCountRef.current < 60) {
+        bgSummaryRefreshCountRef.current += 1;
+        const delayMs = 2500 * bgSummaryFailCountRef.current;
+        bgSummaryRefreshTimerRef.current = window.setTimeout(() => {
+          bgSummaryRefreshTimerRef.current = null;
+          if (bgSummaryMountedRef.current) {
+            void runRefreshDatabases(true);
+          }
+        }, delayMs);
+      }
+      return;
     }
     setDbLoadError(
       lastErr instanceof Error
@@ -483,28 +583,81 @@ export const App: React.FC = () => {
     setDbLoaded(true);
   }, []);
 
+  const refreshDatabases = useCallback(async () => {
+    await runRefreshDatabases(false);
+  }, [runRefreshDatabases]);
+
   const activateDatabaseFlow = useCallback(
     async (path: string) => {
-      if (!path || path === activeDbPathRef.current) return;
+      const normReq = normalizeDbKeyPath(path);
+      if (
+        !normReq ||
+        (activeDbPathRef.current && normalizeDbKeyPath(activeDbPathRef.current) === normReq) ||
+        (openingDbPathRef.current && normalizeDbKeyPath(openingDbPathRef.current) === normReq)
+      ) {
+        return;
+      }
       const seq = ++activateDbSeqRef.current;
+      let preserveOpeningPoll = false;
+      dbSwitchingRef.current = true;
+      setDbSwitching(true);
+      setOpeningDb({ path, done: 0, total: 0, error: null });
       try {
         setSubjectReady(false);
         setRoomFilter('');
+        setBuyinMinUsd('');
+        setBuyinMaxUsd('');
+        setOnlyUnknownBuyin(false);
+        setStackMinBb('');
+        setStackMaxBb('');
+        setTableMaxMin('');
+        setTableMaxMax('');
+        setPlayersMin('');
+        setPlayersMax('');
+        setBrStages([]);
         const info = await api.activateDatabase(path);
         if (activateDbSeqRef.current !== seq) return;
+        activeDbUuidRef.current = info?.db_uuid ?? activeDbUuidRef.current;
         await refreshDatabases();
         if (activateDbSeqRef.current !== seq) return;
         const dbName = info?.name || fileBasename(path).replace(/\.pddb$/i, '');
         notify('good', trRef.current(`Активна база «${dbName}»`, `Active database: "${dbName}"`));
       } catch (err: unknown) {
         if (activateDbSeqRef.current !== seq) return;
-        setSubjectReady(true);
+        if (err instanceof ApiError && err.status === 409) {
+          try {
+            const h = await api.health();
+            if (activateDbSeqRef.current !== seq) return;
+            if (h.opening_db_path && !h.opening_db_error) {
+              preserveOpeningPoll = true;
+              setOpeningDb({
+                path: h.opening_db_path,
+                done: h.opening_segments_done ?? 0,
+                total: h.opening_segments_total ?? 0,
+                error: null,
+              });
+            }
+          } catch {
+            // ignore secondary health check failure
+          }
+        }
+        if (!preserveOpeningPoll) {
+          setSubjectReady(true);
+        }
         notify(
           'bad',
           err instanceof Error
             ? err.message
             : trRef.current('Ошибка переключения базы', 'Failed to switch database')
         );
+      } finally {
+        if (activateDbSeqRef.current === seq) {
+          dbSwitchingRef.current = false;
+          setDbSwitching(false);
+          if (!preserveOpeningPoll) {
+            setOpeningDb(null);
+          }
+        }
       }
     },
     [notify, refreshDatabases]
@@ -518,11 +671,15 @@ export const App: React.FC = () => {
     try {
       const aRes = await api.listAliases();
       const cRes = curDb
-        ? await api.listCohorts().catch(() => ({ cohorts: [] as CohortDto[] }))
-        : { cohorts: [] as CohortDto[] };
+        ? await api.listCohorts().catch(() => ({ cohorts: [] as CohortDto[], folders: [] as string[] }))
+        : { cohorts: [] as CohortDto[], folders: [] as string[] };
       if (refreshSubjectsSeqRef.current !== seq) return;
+      const nextAliasFolders = aRes.folders ?? [];
+      const nextCohortFolders = cRes.folders ?? [];
       setAliases(aRes.aliases);
+      setAliasFolders(nextAliasFolders);
       setCohorts(cRes.cohorts);
+      setCohortFolders(nextCohortFolders);
 
       // Keep active subject valid & fresh if an alias/cohort was edited, renamed, or deleted
       const cur = subjectInfoRef.current;
@@ -592,8 +749,10 @@ export const App: React.FC = () => {
       if (refreshSubjectsSeqRef.current !== seq) return;
       const nextSig = JSON.stringify({
         db: curDb ?? '',
-        aliases: aRes.aliases.map((a) => [a.alias_id, a.name, a.total_hands ?? null]),
-        cohorts: cRes.cohorts.map((c) => [c.cohort_id, c.name, c.member_count]),
+        aliases: aRes.aliases.map((a) => [a.alias_id, a.name, a.folder ?? '', a.total_hands ?? null]),
+        aliasFolders: nextAliasFolders,
+        cohorts: cRes.cohorts.map((c) => [c.cohort_id, c.name, c.folder ?? '', c.member_count]),
+        cohortFolders: nextCohortFolders,
       });
       if (subjectChanged || nextSig !== lastSubjectsSigRef.current) {
         lastSubjectsSigRef.current = nextSig;
@@ -814,6 +973,7 @@ export const App: React.FC = () => {
   }, [activeCompactJob, notify]);
 
   useEffect(() => {
+    bgSummaryMountedRef.current = true;
     void refreshDatabases();
     void refreshCatalog();
     void refreshBulochkaStatus(false);
@@ -825,12 +985,20 @@ export const App: React.FC = () => {
           document.title = `Bulochka-h5 · v${h.version}`;
         }
         setAgentGuidePath(h.agent_guide_path ?? null);
-        if (h.opening_db_path || h.opening_db_error) {
+        if (h.opening_db_error) {
           setOpeningDb({
-            path: h.opening_db_path ?? null,
+            path: null,
+            done: 0,
+            total: 0,
+            error: h.opening_db_error,
+          });
+          notify('bad', h.opening_db_error);
+        } else if (h.opening_db_path) {
+          setOpeningDb({
+            path: h.opening_db_path,
             done: h.opening_segments_done ?? 0,
             total: h.opening_segments_total ?? 0,
-            error: h.opening_db_error ?? null,
+            error: null,
           });
         }
       })
@@ -882,6 +1050,11 @@ export const App: React.FC = () => {
       })
       .catch(() => {});
     return () => {
+      bgSummaryMountedRef.current = false;
+      if (bgSummaryRefreshTimerRef.current != null) {
+        window.clearTimeout(bgSummaryRefreshTimerRef.current);
+        bgSummaryRefreshTimerRef.current = null;
+      }
       stopImportPolling();
       stopCompactPolling();
     };
@@ -897,44 +1070,69 @@ export const App: React.FC = () => {
 
   useEffect(() => initAppZoom(), []);
 
-  // Live progress poll while the backend is opening a large DB in the background
-  const openingDbPathActive = Boolean(openingDb?.path);
+  // Live progress poll while the backend is opening a large DB in the background or switching active DB
+  const openingDbPathActive = Boolean(openingDb?.path && !openingDb?.error);
+  useEffect(() => {
+    if (!openingDbPathActive) {
+      setOpeningElapsedSec(0);
+      return;
+    }
+    const startedAt = Date.now();
+    setOpeningElapsedSec(0);
+    const tick = window.setInterval(() => {
+      setOpeningElapsedSec(Math.floor((Date.now() - startedAt) / 1000));
+    }, 1000);
+    return () => window.clearInterval(tick);
+  }, [openingDbPathActive, openingDb?.path]);
+
   useEffect(() => {
     if (!openingDbPathActive) return;
     let cancelled = false;
+    let consecutiveErrors = 0;
     const pollHealth = async () => {
       try {
         const h = await api.health();
         if (cancelled) return;
+        consecutiveErrors = 0;
         setServerOffline(false);
-        if (h.opening_db_path) {
+        if (h.opening_db_error) {
+          setOpeningDb({
+            path: null,
+            done: 0,
+            total: 0,
+            error: h.opening_db_error,
+          });
+          notify('bad', h.opening_db_error);
+          await refreshDatabases();
+        } else if (h.opening_db_path) {
           setOpeningDb({
             path: h.opening_db_path,
             done: h.opening_segments_done ?? 0,
             total: h.opening_segments_total ?? 0,
-            error: h.opening_db_error ?? null,
+            error: null,
           });
-        } else {
-          if (h.opening_db_error) {
-            setOpeningDb({
-              path: null,
-              done: 0,
-              total: 0,
-              error: h.opening_db_error,
-            });
-            notify('bad', h.opening_db_error);
-          } else {
-            setOpeningDb(null);
-          }
+        } else if (!dbSwitchingRef.current) {
+          setOpeningDb(null);
           await refreshDatabases();
         }
-      } catch {
-        // retry on next 400ms tick
+      } catch (err: unknown) {
+        if (cancelled) return;
+        if (err instanceof ApiError && err.status === 401) {
+          cancelled = true;
+          window.clearInterval(id);
+          return;
+        }
+        consecutiveErrors += 1;
+        if (consecutiveErrors >= 5) {
+          setServerOffline(true);
+        }
       }
     };
+    const initId = window.setTimeout(() => void pollHealth(), 80);
     const id = window.setInterval(() => void pollHealth(), 400);
     return () => {
       cancelled = true;
+      window.clearTimeout(initId);
       window.clearInterval(id);
     };
   }, [openingDbPathActive, notify, refreshDatabases]);
@@ -953,7 +1151,12 @@ export const App: React.FC = () => {
           setServerOffline(false);
           void refreshDatabases();
         }
-      } catch {
+      } catch (err: unknown) {
+        if (err instanceof ApiError && err.status === 401) {
+          cancelled = true;
+          window.clearInterval(id);
+          return;
+        }
         if (!cancelled) {
           setServerOffline(true);
         }
@@ -977,14 +1180,16 @@ export const App: React.FC = () => {
     (async () => {
       try {
         const [aRes, cRes, topRes, settingsRes] = await Promise.all([
-          api.listAliases().catch(() => ({ aliases: [] as AliasDto[] })),
-          api.listCohorts().catch(() => ({ cohorts: [] as CohortDto[] })),
+          api.listAliases().catch(() => ({ aliases: [] as AliasDto[], folders: [] as string[] })),
+          api.listCohorts().catch(() => ({ cohorts: [] as CohortDto[], folders: [] as string[] })),
           api.listPlayers({ limit: 1, sort: 'hands' }).catch(() => ({ players: [], total: 0 })),
           api.getSettings().catch(() => null),
         ]);
         if (cancelled) return;
         setAliases(aRes.aliases);
+        setAliasFolders(aRes.folders ?? []);
         setCohorts(cRes.cohorts);
+        setCohortFolders(cRes.folders ?? []);
         if (settingsRes?.last_subject_by_db && typeof settingsRes.last_subject_by_db === 'object') {
           serverLastSubjectsRef.current = {
             ...serverLastSubjectsRef.current,
@@ -1081,9 +1286,10 @@ export const App: React.FC = () => {
   }, [activeDbPath, dbLoaded, openingDbPathActive, persistSubjectForDb]);
 
   const activeDb = useMemo(
-    () => databases.find((d) => d.is_active) ?? databases[0] ?? null,
+    () => databases.find((d) => d.is_active) ?? null,
     [databases]
   );
+  activeDbUuidRef.current = activeDb?.db_uuid ?? activeDbUuidRef.current;
 
   const prevDbSnapshotSigRef = useRef<string | null>(null);
   useEffect(() => {
@@ -1304,6 +1510,21 @@ export const App: React.FC = () => {
     [formatFilter, dbGameFormats]
   );
 
+  const isBattleRoyaleScope = useMemo(
+    () =>
+      formatFilter === 'battle_royale' ||
+      (formatFilter === '' &&
+        dbGameFormats.length === 1 &&
+        dbGameFormats[0].game_format === 'battle_royale'),
+    [formatFilter, dbGameFormats]
+  );
+
+  useEffect(() => {
+    if (!isBattleRoyaleScope && brStages.length > 0) {
+      setBrStages([]);
+    }
+  }, [isBattleRoyaleScope, brStages.length]);
+
   const activeFilter: FilterSpec | null = useMemo(() => {
     const f: FilterSpec = {
       game_types: [gameFilter],
@@ -1350,6 +1571,21 @@ export const App: React.FC = () => {
         },
       ];
     }
+    const loTm = parseSeatCountBound(tableMaxMin);
+    const hiTm = parseSeatCountBound(tableMaxMax);
+    if (loTm != null || hiTm != null) {
+      f.min_table_max = loTm != null && hiTm != null ? Math.min(loTm, hiTm) : (loTm ?? undefined);
+      f.max_table_max = loTm != null && hiTm != null ? Math.max(loTm, hiTm) : (hiTm ?? undefined);
+    }
+    const loPl = parseSeatCountBound(playersMin);
+    const hiPl = parseSeatCountBound(playersMax);
+    if (loPl != null || hiPl != null) {
+      f.min_players = loPl != null && hiPl != null ? Math.min(loPl, hiPl) : (loPl ?? undefined);
+      f.max_players = loPl != null && hiPl != null ? Math.max(loPl, hiPl) : (hiPl ?? undefined);
+    }
+    if (isBattleRoyaleScope && brStages.length > 0 && brStages.length < 3) {
+      f.battle_royale_stages = brStages;
+    }
     return f;
   }, [
     roomFilter,
@@ -1360,11 +1596,17 @@ export const App: React.FC = () => {
     dateRangeStampMs,
     allinMode,
     isCashOnlyScope,
+    isBattleRoyaleScope,
     buyinMinUsd,
     buyinMaxUsd,
     onlyUnknownBuyin,
     stackMinBb,
     stackMaxBb,
+    tableMaxMin,
+    tableMaxMax,
+    playersMin,
+    playersMax,
+    brStages,
   ]);
 
   const activeFilterChips = useMemo(() => {
@@ -1447,6 +1689,64 @@ export const App: React.FC = () => {
         },
       });
     }
+    const loTm = parseSeatCountBound(tableMaxMin);
+    const hiTm = parseSeatCountBound(tableMaxMax);
+    if (loTm != null || hiTm != null) {
+      const minVal = loTm != null && hiTm != null ? Math.min(loTm, hiTm) : loTm;
+      const maxVal = loTm != null && hiTm != null ? Math.max(loTm, hiTm) : hiTm;
+      chips.push({
+        key: 'table_max',
+        label:
+          minVal != null && maxVal != null
+            ? minVal === maxVal
+              ? tr(`Стол ${minVal}-max`, `Table ${minVal}-max`)
+              : tr(`Стол ${minVal}–${maxVal}-max`, `Table ${minVal}–${maxVal}-max`)
+            : minVal != null
+              ? tr(`Стол ≥ ${minVal}-max`, `Table ≥ ${minVal}-max`)
+              : tr(`Стол ≤ ${maxVal}-max`, `Table ≤ ${maxVal}-max`),
+        clear: () => {
+          setTableMaxMin('');
+          setTableMaxMax('');
+        },
+      });
+    }
+    const loPl = parseSeatCountBound(playersMin);
+    const hiPl = parseSeatCountBound(playersMax);
+    if (loPl != null || hiPl != null) {
+      const minVal = loPl != null && hiPl != null ? Math.min(loPl, hiPl) : loPl;
+      const maxVal = loPl != null && hiPl != null ? Math.max(loPl, hiPl) : hiPl;
+      chips.push({
+        key: 'players',
+        label:
+          minVal != null && maxVal != null
+            ? minVal === maxVal
+              ? tr(`Игроков: ${minVal}`, `Players: ${minVal}`)
+              : tr(`Игроков: ${minVal}–${maxVal}`, `Players: ${minVal}–${maxVal}`)
+            : minVal != null
+              ? tr(`Игроков ≥ ${minVal}`, `Players ≥ ${minVal}`)
+              : tr(`Игроков ≤ ${maxVal}`, `Players ≤ ${maxVal}`),
+        clear: () => {
+          setPlayersMin('');
+          setPlayersMax('');
+        },
+      });
+    }
+    if (isBattleRoyaleScope && brStages.length > 0 && brStages.length < 3) {
+      const hasRush = brStages.includes('rush');
+      const hasFt = brStages.includes('mystery_ft');
+      const hasFlip = brStages.includes('flipout');
+      const stageLbl =
+        hasRush && hasFt && !hasFlip
+          ? tr('BR: Без Flipout', 'BR: No Flipout')
+          : brStages
+              .map((s) => (s === 'rush' ? 'Rush' : s === 'mystery_ft' ? 'Mystery FT' : 'Flipout'))
+              .join(' + ');
+      chips.push({
+        key: 'br_stage',
+        label: hasRush && hasFt && !hasFlip ? stageLbl : `BR: ${stageLbl}`,
+        clear: () => setBrStages([]),
+      });
+    }
     return chips;
   }, [
     roomFilter,
@@ -1455,16 +1755,99 @@ export const App: React.FC = () => {
     dateRange,
     allinMode,
     isCashOnlyScope,
+    isBattleRoyaleScope,
     buyinMinUsd,
     buyinMaxUsd,
     onlyUnknownBuyin,
     stackMinBb,
     stackMaxBb,
+    tableMaxMin,
+    tableMaxMax,
+    playersMin,
+    playersMax,
+    brStages,
     lang,
     tr,
     setDateRange,
     setAllinMode,
   ]);
+
+  useLayoutEffect(() => {
+    const header = topbarRef.current;
+    if (!header) return;
+    const evaluateTopbar = () => {
+      const el = topbarRef.current;
+      if (!el) return;
+      const w = el.clientWidth;
+      if (w <= 0) return;
+
+      const cur = topbarModeRef.current;
+      const leftEl = el.querySelector<HTMLElement>('.pd-topbar-left');
+      const navEl = el.querySelector<HTMLElement>('.pd-nav');
+      const rightEl = el.querySelector<HTMLElement>('.pd-topbar-right');
+      const lr = leftEl?.getBoundingClientRect();
+      const nr = navEl?.getBoundingClientRect();
+      const rr = rightEl?.getBoundingClientRect();
+
+      const hasHorizontalOverflow = el.scrollWidth > w + 1;
+      const singleRowCollision =
+        (cur === 'wide' || cur === 'compact') &&
+        Boolean(lr && nr && rr && (lr.right + 4 > nr.left || nr.right + 4 > rr.left));
+      const wrapRowCollision =
+        cur === 'wrap' &&
+        Boolean(lr && rr && lr.height > 0 && rr.height > 0 && Math.abs(lr.top - rr.top) < 8 && lr.right + 4 > rr.left);
+      const needsDowngrade =
+        (leftEl ? leftEl.scrollWidth > leftEl.clientWidth + 1 : false) ||
+        (rightEl ? rightEl.scrollWidth > rightEl.clientWidth + 1 : false) ||
+        hasHorizontalOverflow ||
+        singleRowCollision ||
+        wrapRowCollision;
+
+      if (cur === 'wide' && needsDowngrade) {
+        minWideWidthRef.current = Math.max(minWideWidthRef.current, Math.ceil(w + 24));
+        setTopbarMode('compact');
+        return;
+      }
+      if (cur === 'compact' && needsDowngrade) {
+        minCompactWidthRef.current = Math.max(minCompactWidthRef.current, Math.ceil(w + 24));
+        setTopbarMode('wrap');
+        return;
+      }
+      if (cur === 'wrap' && needsDowngrade) {
+        minWrapWidthRef.current = Math.max(minWrapWidthRef.current, Math.ceil(w + 24));
+        setTopbarMode('mobile');
+        return;
+      }
+
+      const desired: 'wide' | 'compact' | 'wrap' | 'mobile' =
+        w <= minWrapWidthRef.current
+          ? 'mobile'
+          : w < minCompactWidthRef.current
+            ? 'wrap'
+            : w < minWideWidthRef.current
+              ? 'compact'
+              : 'wide';
+
+      if (desired !== cur) {
+        setTopbarMode(desired);
+      }
+    };
+
+    evaluateTopbar();
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(evaluateTopbar) : null;
+    ro?.observe(header);
+    const onResize = () => requestAnimationFrame(evaluateTopbar);
+    window.addEventListener('resize', onResize);
+    const unsubZoom = subscribeAppZoom(() => {
+      requestAnimationFrame(evaluateTopbar);
+      window.setTimeout(evaluateTopbar, 60);
+    });
+    return () => {
+      ro?.disconnect();
+      window.removeEventListener('resize', onResize);
+      unsubZoom();
+    };
+  }, [nav, dbLoaded, databases.length, formatScopeOptions.length, dbGameTypes.length, starredMap.size, activeFilterChips.length, openingDb?.path, isCompactRunning, isImportRunning]);
 
   const resetAllFilters = () => {
     setRoomFilter('');
@@ -1479,6 +1862,11 @@ export const App: React.FC = () => {
     setOnlyUnknownBuyin(false);
     setStackMinBb('');
     setStackMaxBb('');
+    setTableMaxMin('');
+    setTableMaxMax('');
+    setPlayersMin('');
+    setPlayersMax('');
+    setBrStages([]);
   };
 
   const targetPlayerId =
@@ -1500,8 +1888,8 @@ export const App: React.FC = () => {
         uid: handUid,
         list: handList.length ? handList : [handUid],
         previews,
-        targetPlayerId: overrideTargetPlayerId ?? null,
-        aliasId: overrideAliasId ?? null,
+        targetPlayerId: overrideTargetPlayerId,
+        aliasId: overrideAliasId,
         pager: pager ?? null,
       });
     },
@@ -1575,9 +1963,19 @@ export const App: React.FC = () => {
               prev.pager.totalIsLowerBound === false ? false : Boolean(finalPage.totalIsLowerBound);
             const nextUid =
               navigateToFirstNew && uniqueNewUids.length > 0 ? uniqueNewUids[0] : prev.uid;
+            const nextPreview =
+              navigateToFirstNew && uniqueNewUids.length > 0
+                ? mergedPreviews.find((p) => p.hand_uid === nextUid)
+                : undefined;
             return {
               ...prev,
               uid: nextUid,
+              ...(nextPreview && nextPreview.target_player_id !== undefined
+                ? { targetPlayerId: nextPreview.target_player_id ?? null }
+                : {}),
+              ...(nextPreview && nextPreview.alias_id !== undefined
+                ? { aliasId: nextPreview.alias_id ?? null }
+                : {}),
               list: uniqueNewUids.length > 0 ? [...prev.list, ...uniqueNewUids] : prev.list,
               previews: mergedPreviews.length > 0 ? mergedPreviews : prev.previews,
               pager: {
@@ -1664,16 +2062,22 @@ export const App: React.FC = () => {
           await refreshDatabases();
           await refreshSubjects();
           if (delta > 0) {
+            const wordRu = ruPlural(delta, 'новая рука', 'новые руки', 'новых рук');
+            const wordEn = delta === 1 ? 'new hand' : 'new hands';
             notify(
               'good',
               tr(
-                `Автоимпорт: +${fmtInt(delta)} новых рук`,
-                `Auto-import: +${fmtInt(delta)} new hands`
+                `Автоимпорт: +${fmtInt(delta)} ${wordRu}`,
+                `Auto-import: +${fmtInt(delta)} ${wordEn}`
               )
             );
           }
         }
-      } catch {
+      } catch (err: unknown) {
+        if (err instanceof ApiError && err.status === 401) {
+          cancelled = true;
+          window.clearInterval(id);
+        }
         // ignore transient poll error
       }
     };
@@ -1712,17 +2116,79 @@ export const App: React.FC = () => {
     starredSeqRef.current += 1;
     setStarredMap(new Map());
     setStarredFolders([]);
+    setViewerHand(null);
     void refreshStarredIds();
   }, [refreshStarredIds, dbIdentity]);
+
+  useEffect(
+    () =>
+      subscribeBookmarksChanged(() => {
+        setStarredRev((r) => r + 1);
+        void refreshStarredIds();
+      }),
+    [refreshStarredIds]
+  );
 
   const starredMapRef = useRef(starredMap);
   starredMapRef.current = starredMap;
   const starredFoldersRef = useRef(starredFolders);
   starredFoldersRef.current = starredFolders;
 
-  const handleToggleStar = useCallback(
-    async (handUid: number, targetPid?: number | null) => {
+  const handleUnstarHand = useCallback(
+    async (handUid: number) => {
       if (!activeDbPath) return;
+      const existing = starredMapRef.current.get(handUid);
+      setStarredMap((prev) => {
+        if (!prev.has(handUid)) return prev;
+        const next = new Map(prev);
+        next.delete(handUid);
+        return next;
+      });
+      try {
+        const res = await api.deleteStarredHand(handUid, activeDbUuidRef.current);
+        setStarredRev((r) => r + 1);
+        notifyBookmarksChanged(activeDbPath);
+        void refreshStarredIds();
+        notify(
+          'info',
+          trRef.current(
+            `Раздача #${handUid} снята с избранного (осталось ${fmtInt(res.total_starred)})`,
+            `Removed hand #${handUid} from starred (${fmtInt(res.total_starred)} left)`
+          )
+        );
+      } catch (err: unknown) {
+        if (existing) {
+          setStarredMap((prev) => {
+            const next = new Map(prev);
+            next.set(handUid, existing);
+            return next;
+          });
+        }
+        notify(
+          'bad',
+          err instanceof Error
+            ? err.message
+            : trRef.current('Не удалось снять отметку с раздачи', 'Failed to remove star')
+        );
+      }
+    },
+    [activeDbPath, notify, refreshStarredIds]
+  );
+
+  const handleToggleStar = useCallback(
+    async (handUid: number, targetPid?: number | null, overrideDbUuid?: string | null) => {
+      if (!activeDbPath) return;
+      if (overrideDbUuid && activeDbUuidRef.current && overrideDbUuid !== activeDbUuidRef.current) {
+        notify(
+          'bad',
+          trRef.current(
+            'Активная база данных была переключена — закройте и откройте раздачу заново',
+            'Active database changed — reopen hand before bookmarking'
+          )
+        );
+        return;
+      }
+      const expectedDbUuid = overrideDbUuid ?? activeDbUuidRef.current;
       const existing = starredMapRef.current.get(handUid);
       const wasStarred = Boolean(existing);
       if (wasStarred) {
@@ -1732,8 +2198,9 @@ export const App: React.FC = () => {
           return next;
         });
         try {
-          const res = await api.deleteStarredHand(handUid);
+          const res = await api.deleteStarredHand(handUid, expectedDbUuid);
           setStarredRev((r) => r + 1);
+          notifyBookmarksChanged(activeDbPath);
           void refreshStarredIds();
           notify(
             'info',
@@ -1778,6 +2245,7 @@ export const App: React.FC = () => {
       try {
         const res = await api.upsertStarredHand(handUid, {
           target_player_id: targetPid ?? null,
+          expected_db_uuid: expectedDbUuid,
         });
         setStarredMap((prev) => {
           const next = new Map(prev);
@@ -1785,6 +2253,7 @@ export const App: React.FC = () => {
           return next;
         });
         setStarredRev((r) => r + 1);
+        notifyBookmarksChanged(activeDbPath);
         void refreshStarredIds();
         notify(
           'good',
@@ -1811,13 +2280,17 @@ export const App: React.FC = () => {
   );
 
   const handleUpdateStarNote = useCallback(
-    async (handUid: number, note: string) => {
+    async (handUid: number, note: string, overrideDbUuid?: string | null) => {
       if (!activeDbPath) return;
+      if (overrideDbUuid && activeDbUuidRef.current && overrideDbUuid !== activeDbUuidRef.current) {
+        return;
+      }
       const existing = starredMapRef.current.get(handUid);
       try {
         const res = await api.upsertStarredHand(handUid, {
           target_player_id: existing?.target_player_id ?? null,
           note,
+          expected_db_uuid: overrideDbUuid ?? activeDbUuidRef.current,
         });
         setStarredMap((prev) => {
           const next = new Map(prev);
@@ -1825,6 +2298,7 @@ export const App: React.FC = () => {
           return next;
         });
         setStarredRev((r) => r + 1);
+        notifyBookmarksChanged(activeDbPath);
         notify(
           'good',
           trRef.current(
@@ -1845,13 +2319,22 @@ export const App: React.FC = () => {
   );
 
   const handleAssignStarFolder = useCallback(
-    async (handUid: number, folderId: number | null) => {
+    async (
+      handUid: number,
+      folderId: number | null,
+      targetPid?: number | null,
+      overrideDbUuid?: string | null
+    ) => {
       if (!activeDbPath) return;
+      if (overrideDbUuid && activeDbUuidRef.current && overrideDbUuid !== activeDbUuidRef.current) {
+        return;
+      }
       const existing = starredMapRef.current.get(handUid);
       try {
         const res = await api.upsertStarredHand(handUid, {
-          target_player_id: existing?.target_player_id ?? null,
+          target_player_id: existing?.target_player_id ?? targetPid ?? null,
           folder_id: folderId,
+          expected_db_uuid: overrideDbUuid ?? activeDbUuidRef.current,
         });
         setStarredMap((prev) => {
           const next = new Map(prev);
@@ -1859,6 +2342,7 @@ export const App: React.FC = () => {
           return next;
         });
         setStarredRev((r) => r + 1);
+        notifyBookmarksChanged(activeDbPath);
         void refreshStarredIds();
         const folderLabel =
           folderId == null
@@ -1886,18 +2370,27 @@ export const App: React.FC = () => {
   );
 
   const handleCreateStarFolder = useCallback(
-    async (name: string, assignHandUid?: number | null): Promise<HandBookmarkFolderDto | null> => {
+    async (
+      name: string,
+      assignHandUid?: number | null,
+      overrideDbUuid?: string | null
+    ): Promise<HandBookmarkFolderDto | null> => {
       if (!activeDbPath) return null;
+      if (overrideDbUuid && activeDbUuidRef.current && overrideDbUuid !== activeDbUuidRef.current) {
+        return null;
+      }
+      const expectedDbUuid = overrideDbUuid ?? activeDbUuidRef.current;
       const trimmed = name.trim();
       if (!trimmed) return null;
       try {
-        const createdRes = await api.createStarredFolder(trimmed);
+        const createdRes = await api.createStarredFolder(trimmed, undefined, expectedDbUuid);
         setStarredFolders(createdRes.folders);
         if (assignHandUid != null) {
           const existing = starredMapRef.current.get(assignHandUid);
           const up = await api.upsertStarredHand(assignHandUid, {
             target_player_id: existing?.target_player_id ?? null,
             folder_id: createdRes.folder.folder_id,
+            expected_db_uuid: expectedDbUuid,
           });
           setStarredMap((prev) => {
             const next = new Map(prev);
@@ -1906,6 +2399,7 @@ export const App: React.FC = () => {
           });
         }
         setStarredRev((r) => r + 1);
+        notifyBookmarksChanged(activeDbPath);
         void refreshStarredIds();
         notify(
           'good',
@@ -1939,6 +2433,7 @@ export const App: React.FC = () => {
       const res = await api.clearStarredHands();
       setStarredMap(new Map());
       setStarredRev((r) => r + 1);
+      notifyBookmarksChanged(activeDbPath);
       void refreshStarredIds();
       notify(
         'info',
@@ -1960,15 +2455,26 @@ export const App: React.FC = () => {
   const handleDetachSubject = useCallback(
     async (info: ActiveSubjectInfo) => {
       try {
-        let popupId: number | null = null;
+        let cachedId: number | null = null;
         try {
           const raw = Number(window.localStorage.getItem('h2n5:last-popup-id') ?? '');
-          if (Number.isFinite(raw) && raw > 0) popupId = Math.floor(raw);
+          if (Number.isFinite(raw) && raw > 0) cachedId = Math.floor(raw);
         } catch {
           // ignore storage read error
         }
+        const res = await api.listPopups();
+        let popupId: number | null =
+          cachedId != null && res.popups.some((p) => p.popup_id === cachedId)
+            ? cachedId
+            : null;
+        if (cachedId != null && popupId == null) {
+          try {
+            window.localStorage.removeItem('h2n5:last-popup-id');
+          } catch {
+            // ignore storage remove error
+          }
+        }
         if (popupId == null) {
-          const res = await api.listPopups();
           popupId = res.popups[0]?.popup_id ?? null;
         }
         if (popupId == null) {
@@ -2004,8 +2510,8 @@ export const App: React.FC = () => {
 
   return (
     <div className="pd-shell">
-      {/* Single Minimalist 52px Top Bar (ZERO second clutter bar!) */}
-      <header className="pd-topbar">
+      {/* Single Minimalist Top Bar (zoom-aware layout, ZERO overlaps!) */}
+      <header ref={topbarRef} className="pd-topbar" data-topbar-mode={topbarMode}>
         <div className="pd-topbar-left">
           <div className="pd-brand" title={appVersion ? `Bulochka-h5 · v${appVersion}` : 'Bulochka-h5'}>
             <span className="pd-brand-mark" aria-hidden="true">
@@ -2031,7 +2537,9 @@ export const App: React.FC = () => {
                     { value: '__opening__', label: openingProgressText },
                     ...databases.map((db) => ({
                       value: db.path,
-                      label: `${db.name} (${fmtInt(db.total_hands)})`,
+                      label: db.summary_loading
+                        ? `${db.name} (…)`
+                        : `${db.name} (${fmtInt(db.total_hands)})`,
                     })),
                   ]
                 : !dbLoaded
@@ -2040,10 +2548,17 @@ export const App: React.FC = () => {
                     ? [{ value: '', label: tr('Ошибка связи с БД', 'DB load error') }]
                     : databases.length === 0
                       ? [{ value: '', label: tr('Нет базы', 'No database') }]
-                      : databases.map((db) => ({
-                          value: db.path,
-                          label: `${db.name} (${fmtInt(db.total_hands)})`,
-                        }));
+                      : [
+                          ...(!activeDbPath
+                            ? [{ value: '', label: tr('Выберите базу…', 'Select database…') }]
+                            : []),
+                          ...databases.map((db) => ({
+                            value: db.path,
+                            label: db.summary_loading
+                              ? `${db.name} (…)`
+                              : `${db.name} (${fmtInt(db.total_hands)})`,
+                          })),
+                        ];
               return (
                 <PdSelect
                   fullWidth
@@ -2300,6 +2815,22 @@ export const App: React.FC = () => {
             <span className="pd-topbar-btn-label">{tr('График', 'Graph')}</span>
           </button>
 
+          <button
+            type="button"
+            className="pd-btn sm"
+            data-testid="topbar-export-btn"
+            disabled={!activeDbPath}
+            onClick={() => setExportModalPreset({ mode: 'db' })}
+            aria-label={tr('Экспорт раздач', 'Export hands')}
+            title={tr(
+              'Экспорт отфильтрованных раздач (.txt / .zip) для выбранного игрока или алиаса',
+              'Export filtered hand histories (.txt / .zip) for selected player or alias'
+            )}
+          >
+            <Download size={13} />
+            <span className="pd-topbar-btn-label">{tr('Экспорт', 'Export')}</span>
+          </button>
+
           <div className="pd-popover-anchor" ref={filterPopoverRef}>
             <button
               type="button"
@@ -2516,6 +3047,167 @@ export const App: React.FC = () => {
                   </div>
                 ) : null}
 
+                <div className="form-row" data-testid="global-table-max-filter">
+                  <label>{tr('Размер стола (max мест)', 'Table size (max seats)')}</label>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                    <input
+                      type="number"
+                      min={2}
+                      max={10}
+                      step="1"
+                      className="pd-input sm"
+                      data-testid="global-table-max-min"
+                      aria-label={tr('Мин. размер стола', 'Min table size')}
+                      placeholder={tr('от (2)', 'min (2)')}
+                      value={tableMaxMin}
+                      onChange={(e) => setTableMaxMin(e.target.value)}
+                      style={{ flex: 1, minWidth: 0 }}
+                    />
+                    <span style={{ color: 'var(--text-muted)' }}>–</span>
+                    <input
+                      type="number"
+                      min={2}
+                      max={10}
+                      step="1"
+                      className="pd-input sm"
+                      data-testid="global-table-max-max"
+                      aria-label={tr('Макс. размер стола', 'Max table size')}
+                      placeholder={tr('до (10)', 'max (10)')}
+                      value={tableMaxMax}
+                      onChange={(e) => setTableMaxMax(e.target.value)}
+                      style={{ flex: 1, minWidth: 0 }}
+                    />
+                  </div>
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, marginTop: 6 }}>
+                    {[2, 3, 4, 5, 6, 8, 9].map((sz) => {
+                      const sVal = String(sz);
+                      const isActive = tableMaxMin === sVal && tableMaxMax === sVal;
+                      return (
+                        <button
+                          key={sz}
+                          type="button"
+                          className={`pd-btn xs ${isActive ? 'active' : ''}`}
+                          data-testid={`global-table-max-chip-${sz}`}
+                          aria-pressed={isActive}
+                          onClick={() => {
+                            if (isActive) {
+                              setTableMaxMin('');
+                              setTableMaxMax('');
+                            } else {
+                              setTableMaxMin(sVal);
+                              setTableMaxMax(sVal);
+                            }
+                          }}
+                        >
+                          {sz}-max
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div className="form-row" data-testid="global-players-filter">
+                  <label>{tr('Игроков в раздаче', 'Players dealt')}</label>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                    <input
+                      type="number"
+                      min={2}
+                      max={10}
+                      step="1"
+                      className="pd-input sm"
+                      data-testid="global-players-min"
+                      aria-label={tr('Мин. игроков в раздаче', 'Min players dealt')}
+                      placeholder={tr('от (2)', 'min (2)')}
+                      value={playersMin}
+                      onChange={(e) => setPlayersMin(e.target.value)}
+                      style={{ flex: 1, minWidth: 0 }}
+                    />
+                    <span style={{ color: 'var(--text-muted)' }}>–</span>
+                    <input
+                      type="number"
+                      min={2}
+                      max={10}
+                      step="1"
+                      className="pd-input sm"
+                      data-testid="global-players-max"
+                      aria-label={tr('Макс. игроков в раздаче', 'Max players dealt')}
+                      placeholder={tr('до (10)', 'max (10)')}
+                      value={playersMax}
+                      onChange={(e) => setPlayersMax(e.target.value)}
+                      style={{ flex: 1, minWidth: 0 }}
+                    />
+                  </div>
+                </div>
+
+                {isBattleRoyaleScope ? (
+                  <div className="form-row" data-testid="global-br-stage-filter">
+                    <label>{tr('Стадия Battle Royale', 'Battle Royale stage')}</label>
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
+                      {(
+                        [
+                          {
+                            key: 'all',
+                            ru: 'Все',
+                            en: 'All',
+                            titleRu: 'Все стадии',
+                            titleEn: 'All stages',
+                            stages: [] as BattleRoyaleStage[],
+                          },
+                          {
+                            key: 'no-flipout',
+                            ru: 'Без Flipout',
+                            en: 'No Flipout',
+                            titleRu: 'Rush + Mystery FT без авто-олл-ин Flipout',
+                            titleEn: 'Rush + Mystery FT excluding auto-allin Flipout',
+                            stages: ['rush', 'mystery_ft'] as BattleRoyaleStage[],
+                          },
+                          {
+                            key: 'rush',
+                            ru: 'Rush',
+                            en: 'Rush',
+                            titleRu: '5-max · без баунти',
+                            titleEn: '5-max · no bounty',
+                            stages: ['rush'] as BattleRoyaleStage[],
+                          },
+                          {
+                            key: 'mystery_ft',
+                            ru: 'Mystery FT',
+                            en: 'Mystery FT',
+                            titleRu: '9-max финал · баунти',
+                            titleEn: '9-max final table · bounty',
+                            stages: ['mystery_ft'] as BattleRoyaleStage[],
+                          },
+                          {
+                            key: 'flipout',
+                            ru: 'Flipout',
+                            en: 'Flipout',
+                            titleRu: '2–4-max · авто-олл-ин без баунти',
+                            titleEn: '2–4-max · auto all-in without bounty',
+                            stages: ['flipout'] as BattleRoyaleStage[],
+                          },
+                        ] as const
+                      ).map((opt) => {
+                        const isActive =
+                          opt.stages.length === brStages.length &&
+                          opt.stages.every((s) => brStages.includes(s));
+                        return (
+                          <button
+                            key={opt.key}
+                            type="button"
+                            className={`pd-btn xs ${isActive ? 'active' : ''}`}
+                            data-testid={`global-br-stage-chip-${opt.key}`}
+                            aria-pressed={isActive}
+                            title={tr(opt.titleRu, opt.titleEn)}
+                            onClick={() => setBrStages([...opt.stages])}
+                          >
+                            {tr(opt.ru, opt.en)}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                ) : null}
+
                 <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
                   <button
                     type="button"
@@ -2572,10 +3264,11 @@ export const App: React.FC = () => {
         </div>
       </header>
 
-      {/* Live thin progress bar when opening a large database in the background */}
+      {/* Live thin progress bar when opening a large database in the background or switching active DB */}
       {openingDb?.path ? (
         <div
           className="pd-active-filters"
+          data-testid="db-opening-bar"
           role="status"
           style={{
             justifyContent: 'space-between',
@@ -2589,10 +3282,10 @@ export const App: React.FC = () => {
               {tr(
                 `Открываем ${fileBasename(openingDb.path).replace(/\.pddb$/i, '')}${
                   openingDb.total > 0 ? ` (${openingDb.done} / ${openingDb.total} сегм.)` : ''
-                }…`,
+                }${openingElapsedSec > 0 ? ` · ${openingElapsedSec} с` : ''}…`,
                 `Opening ${fileBasename(openingDb.path).replace(/\.pddb$/i, '')}${
                   openingDb.total > 0 ? ` (${openingDb.done} / ${openingDb.total} segs)` : ''
-                }…`
+                }${openingElapsedSec > 0 ? ` · ${openingElapsedSec}s` : ''}…`
               )}
             </span>
             <div className="imp-progress-bar" style={{ maxWidth: 220, height: 5 }}>
@@ -2606,13 +3299,15 @@ export const App: React.FC = () => {
               />
             </div>
           </div>
-          <button
-            type="button"
-            className="pd-btn xs"
-            onClick={() => setNav('database')}
-          >
-            {tr('Выбрать другую базу', 'Choose another DB')}
-          </button>
+          {!dbSwitching ? (
+            <button
+              type="button"
+              className="pd-btn xs"
+              onClick={() => setNav('database')}
+            >
+              {tr('Выбрать другую базу', 'Choose another DB')}
+            </button>
+          ) : null}
         </div>
       ) : openingDb?.error ? (
         <div
@@ -2726,7 +3421,7 @@ export const App: React.FC = () => {
               popupsRev={popupsRev}
               sizingRev={sizingRev}
               pendingSelectPopupId={pendingPopupSelectId}
-              onConsumedSelectPopupId={() => setPendingPopupSelectId(null)}
+              onConsumedSelectPopupId={handleConsumedSelectPopupId}
               subject={subjectInfo.spec}
               filter={activeFilter}
               catalog={catalog}
@@ -2736,6 +3431,7 @@ export const App: React.FC = () => {
               bulochkaStatus={bulochkaStatus}
               subjectLabel={subjectInfo.spec.kind === 'all' ? tr('Вся база', 'All Hands') : subjectInfo.label}
               onSendHandsToVychitka={(uids, spotLbl) => openVychitkaTab(uids, spotLbl)}
+              onOpenExport={setExportModalPreset}
               onOpenStudySet={openVychitkaStudySet}
               onCatalogChanged={() => {
                 void refreshCatalog();
@@ -2744,6 +3440,10 @@ export const App: React.FC = () => {
               onOpenSettings={() => setSettingsOpen(true)}
               onOpenDatabase={() => setNav('database')}
               onOpenHand={openHand}
+              starredMap={starredMap}
+              starredFolders={starredFolders}
+              onToggleStar={handleToggleStar}
+              onAssignStarFolder={handleAssignStarFolder}
               onNotify={notify}
             />
           </ErrorBoundary>
@@ -2790,12 +3490,17 @@ export const App: React.FC = () => {
                 setPendingVychitkaMode(null);
               }}
               onSendHandsToVychitka={(uids, spotLbl) => openVychitkaTab(uids, spotLbl)}
+              onOpenExport={setExportModalPreset}
               onOpenStudySet={openVychitkaStudySet}
               onBulochkaChanged={() => void refreshBulochkaStatus(true)}
               onOpenSettings={() => setSettingsOpen(true)}
               onOpenGraph={() => setGraphOpen(true)}
               onOpenStarterSpinPopup={handleOpenStarterSpinPopup}
               onOpenHand={openHand}
+              starredMap={starredMap}
+              starredFolders={starredFolders}
+              onToggleStar={handleToggleStar}
+              onAssignStarFolder={handleAssignStarFolder}
               onPresetsChanged={() => setPresetsRev((r) => r + 1)}
               onSubjectsChanged={refreshSubjects}
               onNotify={notify}
@@ -2837,7 +3542,11 @@ export const App: React.FC = () => {
               onOpenSettings={() => setSettingsOpen(true)}
               onDatabasesChanged={refreshDatabases}
               onSubjectsChanged={refreshSubjects}
+              subjectsRev={subjectsRev}
+              catalog={catalog}
               aliases={aliases}
+              aliasFolders={aliasFolders}
+              cohortFolders={cohortFolders}
               onDetachSubject={handleDetachSubject}
               onNotify={notify}
             />
@@ -2888,13 +3597,20 @@ export const App: React.FC = () => {
         open={subjectPickerOpen}
         onClose={() => setSubjectPickerOpen(false)}
         dbKey={dbIdentity}
+        hasActiveDb={Boolean(activeDbPath)}
         activeSubject={subjectInfo}
         h2nConfigPath={h2nConfigPath}
         onChangeH2nConfigPath={setH2nConfigPath}
         aliases={aliases}
+        aliasFolders={aliasFolders}
         cohorts={cohorts}
+        cohortFolders={cohortFolders}
         onSelect={setSubjectInfo}
         onDetachSubject={handleDetachSubject}
+        onGoToDatabases={() => {
+          setSubjectPickerOpen(false);
+          setNav('database');
+        }}
         onSubjectsChanged={refreshSubjects}
         onNotify={notify}
       />
@@ -2907,18 +3623,20 @@ export const App: React.FC = () => {
         dbIdentity={dbIdentity}
         starredRev={starredRev}
         currentSubject={subjectInfo}
+        aliases={aliases}
         bulochkaConnected={Boolean(bulochkaStatus?.connected)}
-        onOpenHand={(handUid, handList, previews, overrideTargetPlayerId) => {
+        onOpenHand={(handUid, handList, previews, overrideTargetPlayerId, pager, overrideAliasId) => {
           setStarredModalOpen(false);
-          openHand(handUid, handList, previews, overrideTargetPlayerId);
+          openHand(handUid, handList, previews, overrideTargetPlayerId, pager, overrideAliasId);
         }}
         onUpdateStarNote={handleUpdateStarNote}
         onAssignStarFolder={handleAssignStarFolder}
         onFoldersChanged={() => {
           setStarredRev((r) => r + 1);
+          notifyBookmarksChanged(activeDbPath);
           void refreshStarredIds();
         }}
-        onUnstar={(uid) => handleToggleStar(uid)}
+        onUnstar={handleUnstarHand}
         onClearAll={handleClearAllStars}
         onSendToVychitka={(uids, spotLbl) => {
           setStarredModalOpen(false);
@@ -2927,15 +3645,41 @@ export const App: React.FC = () => {
         onNotify={notify}
       />
 
+      {/* Lean Filtered Hand Export Modal */}
+      <ExportHandsModal
+        open={exportModalPreset != null}
+        onClose={() => setExportModalPreset(null)}
+        preset={exportModalPreset}
+        subject={exportModalPreset?.mode === 'spot' && exportModalPreset.subject ? exportModalPreset.subject : subjectInfo.spec}
+        subjectLabel={
+          exportModalPreset?.mode === 'spot' && exportModalPreset.subjectLabel
+            ? exportModalPreset.subjectLabel
+            : subjectInfo.spec.kind === 'all'
+              ? tr('Вся база', 'All Hands')
+              : subjectInfo.label
+        }
+        initialDateRange={dateRange}
+        initialRoomFilter={roomFilter}
+        initialGameFilter={gameFilter}
+        initialFormatFilter={formatFilter}
+        initialBuyinMinUsd={buyinMinUsd}
+        initialBuyinMaxUsd={buyinMaxUsd}
+        initialOnlyUnknownBuyin={onlyUnknownBuyin}
+        initialExtraFilter={activeFilter}
+        mttFamilyFormats={mttFamilyFormats.map((gf) => gf.game_format as GameFormat)}
+        onNotify={notify}
+      />
+
       {/* Global Dual Hand Viewer Modal (Список раздач + Текст + Стол) */}
       <HandViewerModal
         handUid={viewerHand?.uid ?? null}
         activeDbPath={activeDbPath}
-        targetPlayerId={viewerHand?.targetPlayerId ?? targetPlayerId}
+        expectedDbUuid={activeDb?.db_uuid ?? null}
+        targetPlayerId={viewerHand?.targetPlayerId !== undefined ? viewerHand.targetPlayerId : targetPlayerId}
         aliasId={
           viewerHand?.aliasId !== undefined
             ? viewerHand.aliasId
-            : viewerHand?.targetPlayerId != null
+            : viewerHand?.targetPlayerId !== undefined
               ? null
               : subjectInfo.spec.kind === 'alias'
                 ? subjectInfo.spec.alias_id
@@ -2962,9 +3706,18 @@ export const App: React.FC = () => {
         onCreateStarFolder={handleCreateStarFolder}
         onOpenStarredModal={() => setStarredModalOpen(true)}
         onNavigateHand={(uid) =>
-          setViewerHand((prev) =>
-            prev ? { ...prev, uid } : { uid, list: [uid] }
-          )
+          setViewerHand((prev) => {
+            if (!prev) return { uid, list: [uid] };
+            const hit = prev.previews?.find((p) => p.hand_uid === uid);
+            return {
+              ...prev,
+              uid,
+              ...(hit && hit.target_player_id !== undefined
+                ? { targetPlayerId: hit.target_player_id }
+                : {}),
+              ...(hit && hit.alias_id !== undefined ? { aliasId: hit.alias_id } : {}),
+            };
+          })
         }
         onClose={() => {
           viewerSessionRef.current += 1;

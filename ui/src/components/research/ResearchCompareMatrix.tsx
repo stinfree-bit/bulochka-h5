@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeftRight,
   BookmarkPlus,
@@ -9,10 +9,12 @@ import {
   Search,
   SlidersHorizontal,
   Star,
+  Trash2,
   TrendingUp,
   X,
 } from 'lucide-react';
-import { api } from '../../api/client';
+import { api, formatSaveResearchError } from '../../api/client';
+import { collectAllGroupNames, matchesMultiTokenSearch, normalizeGroupPath } from '../../utils/listGrouping';
 import { deltaHeatStyle } from './ReportCanvas';
 import type {
   AliasDto,
@@ -29,6 +31,7 @@ import type {
   ResearchComparePayloadDto,
   ResearchCompareStatReq,
   ResearchPresetDto,
+  ResearchRunDetail,
   StatCatalogItem,
   StudySetMode,
   SubjectSpec,
@@ -39,7 +42,7 @@ import { Modal } from '../Modal';
 import { PdSelect } from '../PdSelect';
 import { useI18n } from '../../i18n';
 import { registerEscapeHandler } from '../../utils/escapeStack';
-import { fmtInt, fmtNum, fmtSigned, fmtSignedBb, roomLabel } from '../../utils/format';
+import { fmtDateCompact, fmtInt, fmtNum, fmtSigned, fmtSignedBb, roomLabel } from '../../utils/format';
 
 interface SelectedCustomStat {
   stat_id: string;
@@ -87,11 +90,12 @@ const STAT_PRESETS: Record<Exclude<StatPresetId, 'custom'>, { label: string; sta
     ],
   },
   rfi: {
-    label: 'RFI (10)',
+    label: 'RFI (11)',
     stats: [
       { stat_id: 'RFI', label: 'RFI Total' },
-      { stat_id: 'RFI_UTG', label: 'RFI UTG' },
-      { stat_id: 'RFI_UTG+1', label: 'RFI UTG+1' },
+      { stat_id: 'RFI_EP_10M', label: 'RFI EP (10m)' },
+      { stat_id: 'RFI_EP1', label: 'RFI EP1' },
+      { stat_id: 'RFI_EP2', label: 'RFI EP2' },
       { stat_id: 'RFI_MP', label: 'RFI MP' },
       { stat_id: 'RFI_LJ', label: 'RFI LJ' },
       { stat_id: 'RFI_HJ', label: 'RFI HJ' },
@@ -157,6 +161,9 @@ interface ResearchCompareMatrixProps {
   sizingRev?: number;
   catalog?: StatCatalogItem[];
   filter: FilterSpec | null;
+  runFolders?: string[];
+  loadedRun?: ResearchRunDetail | null;
+  onConsumedLoadedRun?: () => void;
   bulochkaStatus?: BulochkaStatusDto | null;
   onSendHandsToVychitka?: (handUids: number[], spotLabel: string) => void;
   onOpenStudySet?: (setId: string, mode: StudySetMode) => void;
@@ -177,6 +184,9 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
   sizingRev = 0,
   catalog: externalCatalog,
   filter,
+  runFolders = [],
+  loadedRun = null,
+  onConsumedLoadedRun,
   bulochkaStatus = null,
   onSendHandsToVychitka,
   onOpenStudySet,
@@ -198,13 +208,20 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
   const [playersLoadingMore, setPlayersLoadingMore] = useState(false);
   const [aliasEditorOpen, setAliasEditorOpen] = useState(false);
   const [aliases, setAliases] = useState<AliasDto[]>([]);
+  const [aliasFolders, setAliasFolders] = useState<string[]>([]);
   const [cohorts, setCohorts] = useState<CohortDto[]>([]);
+  const aliasExistingFolders = useMemo(
+    () => collectAllGroupNames(aliases, aliasFolders),
+    [aliases, aliasFolders]
+  );
   const [catalog, setCatalog] = useState<StatCatalogItem[]>([]);
   const [popups, setPopups] = useState<PopupSummaryDto[]>([]);
 
   // Global Compare Matrix stat templates (shared across ALL databases in config.sqlite)
   const [matrixPresets, setMatrixPresets] = useState<ResearchPresetDto[]>([]);
   const [activeMatrixPresetId, setActiveMatrixPresetId] = useState<number | null>(null);
+  const [confirmDeletePreset, setConfirmDeletePreset] = useState<ResearchPresetDto | null>(null);
+  const [deletingPreset, setDeletingPreset] = useState(false);
   const [saveTplOpen, setSaveTplOpen] = useState(false);
   const [saveTplName, setSaveTplName] = useState('');
   const [savingTpl, setSavingTpl] = useState(false);
@@ -219,8 +236,27 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
 
   const [addOpen, setAddOpen] = useState(false);
   const [addTab, setAddTab] = useState<'groups' | 'players'>('groups');
+  const [addGroupSearch, setAddGroupSearch] = useState('');
+  const [addGroupFilter, setAddGroupFilter] = useState<'all' | 'cohorts' | 'aliases'>('all');
   const [playerSearch, setPlayerSearch] = useState('');
   const addPopoverRef = useRef<HTMLDivElement | null>(null);
+  const [addPopoverLeft, setAddPopoverLeft] = useState<number>(0);
+
+  useLayoutEffect(() => {
+    if (!addOpen) return;
+    const recalc = () => {
+      const anchor = addPopoverRef.current;
+      if (!anchor) return;
+      const r = anchor.getBoundingClientRect();
+      const vw = window.innerWidth;
+      const popW = Math.min(390, vw - 24);
+      const clampedLeft = Math.max(12, Math.min(r.left, vw - popW - 12));
+      setAddPopoverLeft(Math.round(clampedLeft - r.left));
+    };
+    recalc();
+    window.addEventListener('resize', recalc);
+    return () => window.removeEventListener('resize', recalc);
+  }, [addOpen, subjects.length]);
 
   // Scalable 3-column Stat Picker Modal state (handles 7k–100k+ stats across all popups)
   const [statPickerOpen, setStatPickerOpen] = useState(false);
@@ -241,6 +277,16 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
   const [evalMs, setEvalMs] = useState<number | null>(null);
   const [matrix, setMatrix] = useState<ResearchComparePayloadDto | null>(null);
   const [lastRunKey, setLastRunKey] = useState<string | null>(null);
+  const [savedMeta, setSavedMeta] = useState<{
+    runId?: number | null;
+    title?: string;
+    createdAt?: number;
+    dbSig?: string | null;
+    isStale?: boolean;
+  } | null>(null);
+  const [saveRunModalOpen, setSaveRunModalOpen] = useState(false);
+  const [saveRunTitle, setSaveRunTitle] = useState('');
+  const [saveRunFolder, setSaveRunFolder] = useState('');
   const [inspectedCell, setInspectedCell] = useState<{
     cellKey: string;
     statId: string;
@@ -258,6 +304,120 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
   const evaluatedSpecsRef = useRef<Record<string, SubjectSpec>>({});
   const evaluatedStatPopupsRef = useRef<Record<string, number | null>>({});
   const evaluatedFilterRef = useRef<FilterSpec | null>(null);
+  const hasEvaluatedFilterRef = useRef<boolean>(false);
+  const resultDbSigRef = useRef<string | null>(null);
+  const resultDbUuidRef = useRef<string | null>(null);
+  const userStartedRunRef = useRef<boolean>(false);
+
+  const hydrateFromRun = useCallback((detail: ResearchRunDetail) => {
+    const rawPayload = detail.payload as unknown as ResearchComparePayloadDto | null;
+    if (
+      !rawPayload ||
+      !Array.isArray(rawPayload.subjects) ||
+      !Array.isArray(rawPayload.rows)
+    ) {
+      return false;
+    }
+    userStartedRunRef.current = true;
+    const params = (detail.params ?? {}) as Record<string, unknown>;
+    const restoredSubjects: MatrixSubject[] = [];
+    const paramSubjs = Array.isArray(params.subjects) ? params.subjects : [];
+    for (const s of paramSubjs) {
+      if (!s || typeof s !== 'object') continue;
+      const obj = s as { id?: unknown; label?: unknown; spec?: SubjectSpec };
+      if (typeof obj.id !== 'string' || !obj.spec || typeof obj.spec !== 'object') continue;
+      const kindTag: MatrixSubject['kindTag'] =
+        obj.spec.kind === 'all'
+          ? 'Пул'
+          : obj.spec.kind === 'cohort'
+            ? 'Когорта'
+            : obj.spec.kind === 'alias'
+              ? 'Алиас'
+              : 'Игрок';
+      restoredSubjects.push({
+        id: obj.id,
+        label: typeof obj.label === 'string' && obj.label.trim() ? obj.label : obj.id,
+        kindTag,
+        spec: obj.spec,
+      });
+    }
+    if (restoredSubjects.length > 0) {
+      setSubjects(restoredSubjects);
+    }
+
+    const specMap: Record<string, SubjectSpec> = {};
+    for (const s of restoredSubjects) {
+      specMap[s.id] = s.spec;
+    }
+    evaluatedSpecsRef.current = specMap;
+
+    const paramStats = Array.isArray(params.stats) ? params.stats : [];
+    const statPopupMap: Record<string, number | null> = {};
+    if (paramStats.length > 0) {
+      const nextStats: SelectedCustomStat[] = [];
+      for (const st of paramStats) {
+        if (!st || typeof st !== 'object') continue;
+        const obj = st as { stat_id?: unknown; label?: unknown; popup_id?: unknown };
+        if (typeof obj.stat_id !== 'string' || !obj.stat_id) continue;
+        const pid = typeof obj.popup_id === 'number' ? obj.popup_id : null;
+        statPopupMap[obj.stat_id] = pid;
+        nextStats.push({
+          stat_id: obj.stat_id,
+          label: typeof obj.label === 'string' && obj.label.trim() ? obj.label : obj.stat_id,
+          popup_id: pid,
+        });
+      }
+      if (nextStats.length > 0) {
+        setCustomStats(nextStats);
+        setPreset('custom');
+        setActiveMatrixPresetId(null);
+      }
+    } else {
+      for (const row of rawPayload.rows) {
+        statPopupMap[row.stat_id] = null;
+      }
+    }
+    evaluatedStatPopupsRef.current = statPopupMap;
+    evaluatedFilterRef.current =
+      params.filter && typeof params.filter === 'object'
+        ? (params.filter as FilterSpec)
+        : null;
+    hasEvaluatedFilterRef.current = true;
+
+    if (typeof params.reference_subject_id === 'string' && params.reference_subject_id) {
+      setRefSubjectId(params.reference_subject_id);
+    } else if (rawPayload.reference_subject_id) {
+      setRefSubjectId(rawPayload.reference_subject_id);
+    }
+    if (typeof params.transposed === 'boolean') {
+      setTransposed(params.transposed);
+    }
+    const dbSig =
+      detail.db_snapshot_sig ??
+      (typeof params.db_snapshot_sig === 'string' ? params.db_snapshot_sig : null);
+    const dbUuid =
+      detail.db_uuid ??
+      (typeof params.db_uuid === 'string' ? params.db_uuid : null);
+    resultDbSigRef.current = dbSig;
+    resultDbUuidRef.current = dbUuid;
+    setMatrix(rawPayload);
+    setEvalMs(typeof params.eval_ms === 'number' ? params.eval_ms : null);
+    setLastRunKey(null);
+    setSavedMeta({
+      runId: detail.run_id,
+      title: detail.title,
+      createdAt: detail.created_at,
+      dbSig,
+      isStale: detail.is_stale,
+    });
+    return true;
+  }, []);
+
+  useEffect(() => {
+    if (!loadedRun || loadedRun.kind !== 'subjects_compare') return;
+    hydrateFromRun(loadedRun);
+    onConsumedLoadedRun?.();
+  }, [loadedRun, hydrateFromRun, onConsumedLoadedRun]);
 
   // Abort any in-flight matrix run or save on unmount
   useEffect(() => {
@@ -332,9 +492,16 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
     popupStatsAbortRef.current = null;
     evaluatedSpecsRef.current = {};
     evaluatedFilterRef.current = null;
+    hasEvaluatedFilterRef.current = false;
+    evaluatedStatPopupsRef.current = {};
+    resultDbSigRef.current = null;
+    resultDbUuidRef.current = null;
+    userStartedRunRef.current = false;
     setMatrix(null);
     setEvalMs(null);
     setLastRunKey(null);
+    setSavedMeta(null);
+    setSaveRunModalOpen(false);
     setLoading(false);
     setSaving(false);
     setInspectedCell(null);
@@ -343,7 +510,7 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
       dbActive
         ? api.listPlayers({ limit: 80, sort: 'hands' }).catch(() => ({ players: [], total: 0 }))
         : Promise.resolve({ players: [], total: 0 }),
-      api.listAliases().catch(() => ({ aliases: [] })),
+      api.listAliases().catch(() => ({ aliases: [], folders: [] as string[] })),
       dbActive
         ? api.listCohorts().catch(() => ({ cohorts: [] }))
         : Promise.resolve({ cohorts: [] }),
@@ -358,6 +525,7 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
       setPlayerRoomFilter('');
       setPlayerOffset(0);
       setAliases(aRes.aliases);
+      setAliasFolders(aRes.folders ?? []);
       setCohorts(cRes.cohorts);
       setCatalog(catRes.stats);
       setPopups(popRes.popups);
@@ -387,14 +555,30 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
         if (defaults.length < 4) {
           defaults.push({
             id: `player_${p.player_id}`,
-            label: p.name,
+            label: p.room ? `${p.name} (${roomLabel(p.room)})` : p.name,
             kindTag: 'Игрок',
             spec: { kind: 'player', player_id: p.player_id },
           });
         }
       }
-      setSubjects(defaults);
-      setRefSubjectId('pool');
+      if (!userStartedRunRef.current) {
+        setSubjects(defaults);
+        setRefSubjectId('pool');
+      }
+      if (dbActive && !userStartedRunRef.current) {
+        api
+          .listResearch({ kind: 'subjects_compare', limit: 1 })
+          .then((listRes) => {
+            if (cancelled || userStartedRunRef.current || listRes.runs.length === 0) return;
+            return api.getResearchRun(listRes.runs[0].run_id, listRes.current_db_uuid).then((detail) => {
+              if (cancelled || userStartedRunRef.current) return;
+              hydrateFromRun(detail);
+            });
+          })
+          .catch(() => {
+            // ignore transient snapshot restore errors
+          });
+      }
     });
     return () => {
       cancelled = true;
@@ -408,13 +592,14 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
     if (subjectsRev === 0) return;
     let cancelled = false;
     Promise.all([
-      api.listAliases().catch(() => ({ aliases: [] })),
+      api.listAliases().catch(() => ({ aliases: [], folders: [] as string[] })),
       dbActive
         ? api.listCohorts().catch(() => ({ cohorts: [] }))
         : Promise.resolve({ cohorts: [] }),
     ]).then(([aRes, cRes]) => {
       if (cancelled) return;
       setAliases(aRes.aliases);
+      setAliasFolders(aRes.folders ?? []);
       setCohorts(cRes.cohorts);
     });
     return () => {
@@ -584,6 +769,7 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
 
   const runCompare = useCallback(async () => {
     if (subjects.length === 0 || activeStats.length === 0) return;
+    userStartedRunRef.current = true;
     runAbortRef.current?.abort();
     const ac = new AbortController();
     runAbortRef.current = ac;
@@ -591,15 +777,20 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
     const snapSubjects = subjects.map((s) => ({ id: s.id, label: s.label, spec: s.spec }));
     const snapFilter = filter;
     const snapKey = paramsKey;
+    const autoTitle = `${subjects.map((s) => s.label).slice(0, 3).join(' vs ')}${
+      subjects.length > 3 ? ` (+${subjects.length - 3})` : ''
+    }`;
     try {
       const res = await api.compareResearch(
         {
+          title: autoTitle,
           subjects: snapSubjects,
           stats: activeStats,
           reference_subject_id: effectiveRefId,
           filter: snapFilter,
-          max_sample_hands: 0,
-          save: false,
+          max_sample_hands: 25,
+          transposed,
+          save: true,
         },
         ac.signal
       );
@@ -615,9 +806,22 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
       evaluatedSpecsRef.current = specMap;
       evaluatedStatPopupsRef.current = statPopupMap;
       evaluatedFilterRef.current = snapFilter;
+      hasEvaluatedFilterRef.current = true;
+      resultDbSigRef.current = res.db_snapshot_sig ?? null;
+      resultDbUuidRef.current = res.db_uuid ?? null;
       setMatrix(res.payload);
       setEvalMs(res.eval_ms);
       setLastRunKey(snapKey);
+      setSavedMeta({
+        runId: res.saved_run_id ?? null,
+        title: autoTitle,
+        createdAt: Math.floor(Date.now() / 1000),
+        dbSig: res.db_snapshot_sig ?? null,
+        isStale: false,
+      });
+      if (res.saved_run_id != null) {
+        onSavedRun?.(res.saved_run_id);
+      }
     } catch (err: unknown) {
       if (ac.signal.aborted) return;
       onNotify(
@@ -632,7 +836,7 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
         setLoading(false);
       }
     }
-  }, [subjects, activeStats, effectiveRefId, filter, paramsKey, onNotify, tr]);
+  }, [subjects, activeStats, effectiveRefId, filter, paramsKey, transposed, onSavedRun, onNotify, tr]);
 
   const addSubject = useCallback((item: MatrixSubject) => {
     setSubjects((prev) => {
@@ -711,83 +915,86 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
     }
   };
 
-  const handleDeleteMatrixPreset = async (p: ResearchPresetDto) => {
-    const ok = window.confirm(
-      tr(`Удалить шаблон матрицы «${p.name}»?`, `Delete matrix template "${p.name}"?`)
-    );
-    if (!ok) return;
+  const handleDeleteMatrixPreset = (p: ResearchPresetDto) => {
+    setConfirmDeletePreset(p);
+  };
+
+  const executeDeleteMatrixPreset = async () => {
+    if (!confirmDeletePreset || deletingPreset) return;
+    const p = confirmDeletePreset;
+    setDeletingPreset(true);
     try {
       await api.deleteResearchPreset(p.preset_id);
       if (activeMatrixPresetId === p.preset_id) setActiveMatrixPresetId(null);
+      setConfirmDeletePreset(null);
       await loadMatrixPresets();
       onPresetsChanged?.();
       onNotify('info', tr(`Шаблон «${p.name}» удалён`, `Template "${p.name}" deleted`));
     } catch (err: unknown) {
       onNotify('bad', err instanceof Error ? err.message : tr('Ошибка удаления шаблона', 'Failed to delete template'));
+    } finally {
+      setDeletingPreset(false);
     }
   };
 
-  const handleSaveMatrix = async () => {
-    if (subjects.length === 0 || activeStats.length === 0) return;
-    saveAbortRef.current?.abort();
-    const ac = new AbortController();
-    saveAbortRef.current = ac;
+  const openSaveRunModal = () => {
+    if (!matrix) return;
+    const defaultTitle = `${subjects.map((s) => s.label).slice(0, 3).join(' vs ')}${
+      subjects.length > 3 ? ` (+${subjects.length - 3})` : ''
+    }`;
+    setSaveRunTitle(savedMeta?.title?.trim() || defaultTitle);
+    setSaveRunModalOpen(true);
+  };
+
+  const handleConfirmSaveRun = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!matrix || !saveRunTitle.trim()) return;
     setSaving(true);
-    const snapSubjects = subjects.map((s) => ({ id: s.id, label: s.label, spec: s.spec }));
-    const snapFilter = filter;
-    const snapKey = paramsKey;
     try {
-      const title = `${subjects.map((s) => s.label).slice(0, 3).join(' vs ')}${
-        subjects.length > 3 ? ` (+${subjects.length - 3})` : ''
-      }`;
-      const res = await api.compareResearch(
-        {
-          title,
+      const snapSubjects = subjects.map((s) => ({
+        id: s.id,
+        label: s.label,
+        spec: evaluatedSpecsRef.current[s.id] ?? s.spec,
+      }));
+      const saved = await api.saveResearchRun({
+        title: saveRunTitle.trim(),
+        kind: 'subjects_compare',
+        folder: saveRunFolder.trim(),
+        expected_db_uuid: resultDbUuidRef.current ?? undefined,
+        params: {
           subjects: snapSubjects,
           stats: activeStats,
-          reference_subject_id: effectiveRefId,
-          filter: snapFilter,
-          max_sample_hands: 30,
-          save: true,
+          subject_labels: matrix.subjects.map(([, l]) => l),
+          stats_count: matrix.rows.length,
+          reference_subject_id: matrix.reference_subject_id,
+          filter: hasEvaluatedFilterRef.current ? evaluatedFilterRef.current : filter,
+          transposed,
+          eval_ms: evalMs,
+          db_uuid: resultDbUuidRef.current ?? undefined,
+          db_snapshot_sig: resultDbSigRef.current,
         },
-        ac.signal
-      );
-      if (ac.signal.aborted) return;
-      const specMap: Record<string, SubjectSpec> = {};
-      for (const s of snapSubjects) {
-        specMap[s.id] = s.spec;
-      }
-      const statPopupMap: Record<string, number | null> = {};
-      for (const st of activeStats) {
-        statPopupMap[st.stat_id] = st.popup_id ?? null;
-      }
-      evaluatedSpecsRef.current = specMap;
-      evaluatedStatPopupsRef.current = statPopupMap;
-      evaluatedFilterRef.current = snapFilter;
-      setMatrix(res.payload);
-      setEvalMs(res.eval_ms);
-      setLastRunKey(snapKey);
+        payload: matrix as unknown as Record<string, unknown>,
+      });
+      setSavedMeta((prev) => ({
+        runId: saved.run_id,
+        title: saved.title,
+        createdAt: saved.created_at,
+        dbSig: saved.db_snapshot_sig ?? resultDbSigRef.current,
+        isStale: saved.is_stale ?? prev?.isStale ?? false,
+      }));
+      setSaveRunModalOpen(false);
       onNotify(
         'good',
         tr(
-          `Матрица сохранена в «Отчёты и скрипты» (#${res.saved_run_id})`,
-          `Matrix saved to Reports & Scripts (#${res.saved_run_id})`
+          `Матрица «${saved.title}» сохранена мгновенно без пересчёта`,
+          `Matrix "${saved.title}" saved instantly without recomputation`
         )
       );
-      if (res.saved_run_id != null) onSavedRun?.(res.saved_run_id);
+      onSavedRun?.(saved.run_id);
     } catch (err: unknown) {
-      if (ac.signal.aborted) return;
-      onNotify(
-        'bad',
-        err instanceof Error
-          ? err.message
-          : tr('Не удалось сохранить отчёт', 'Failed to save report')
-      );
+      onNotify('bad', formatSaveResearchError(err, tr));
     } finally {
-      if (saveAbortRef.current === ac) {
-        saveAbortRef.current = null;
-        setSaving(false);
-      }
+      setSaving(false);
     }
   };
 
@@ -925,7 +1132,7 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
         return;
       }
 
-      const useFilter = evaluatedFilterRef.current ?? filter;
+      const useFilter = hasEvaluatedFilterRef.current ? evaluatedFilterRef.current : filter;
       const popupIdForStat = evaluatedStatPopupsRef.current[statId] ?? null;
       const initialHandSet: HandSet = cell.actions > 0 ? 'action' : 'opportunity';
       const cellKey = `${subjectId}:${statId}`;
@@ -964,7 +1171,7 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
   }, [matrix]);
 
   return (
-    <div style={{ position: 'relative', flex: '1 1 0', minHeight: 0, display: 'flex', flexDirection: 'column', gap: 10 }}>
+    <div className="cmp-root" style={{ position: 'relative', flex: '1 1 0', minHeight: 0, display: 'flex', flexDirection: 'column', gap: 10 }}>
       {/* Clean 2-Row Builder Bar: Subjects + Stat Presets + Orientation + Save */}
       <div className="pd-panel cmp-builder-bar">
         {/* Row 1: Active Subjects Chips + "+ Add" Popover */}
@@ -997,7 +1204,7 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
                     <Star size={11} fill={isRef ? 'currentColor' : 'none'} />
                   </button>
                   <span className="cmp-chip-kind">{kindLocalized}</span>
-                  <span className="cmp-chip-name">{displayName}</span>
+                  <span className="cmp-chip-name" title={displayName}>{displayName}</span>
                   <button
                     type="button"
                     className="cmp-chip-del"
@@ -1015,14 +1222,25 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
                 type="button"
                 className={`pd-btn xs ${addOpen ? 'active' : 'gold'}`}
                 aria-expanded={addOpen}
-                onClick={() => setAddOpen((v) => !v)}
+                onClick={() => {
+                  setAddOpen((v) => {
+                    const next = !v;
+                    if (next) setAddGroupSearch('');
+                    return next;
+                  });
+                }}
               >
                 <Plus size={12} />
                 {tr('Добавить', 'Add')}
               </button>
 
               {addOpen ? (
-                <div className="cmp-add-popover" role="dialog" aria-label={tr('Добавить субъект', 'Add subject')}>
+                <div
+                  className="cmp-add-popover"
+                  role="dialog"
+                  aria-label={tr('Добавить субъект', 'Add subject')}
+                  style={{ left: addPopoverLeft, right: 'auto' }}
+                >
                   <div className="pd-seg" style={{ width: '100%', display: 'grid', gridTemplateColumns: '1fr 1fr' }}>
                     <button
                       type="button"
@@ -1041,110 +1259,194 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
                   </div>
 
                   {addTab === 'groups' ? (
-                    <div className="cmp-add-list">
-                      <button
-                        type="button"
-                        className="cmp-add-item"
-                        style={{ color: 'var(--accent)', fontWeight: 650 }}
-                        onClick={() => {
-                          setAddOpen(false);
-                          setAliasEditorOpen(true);
-                        }}
-                      >
-                        <Plus size={13} />
-                        <span>{tr('Создать новый алиас…', 'Create new alias…')}</span>
-                      </button>
-
-                      <button
-                        type="button"
-                        className="cmp-add-item"
-                        disabled={subjectIdsSet.has('pool')}
-                        onClick={() => {
-                          addSubject({
-                            id: 'pool',
-                            label: 'Вся база (пул)',
-                            kindTag: 'Пул',
-                            spec: { kind: 'all' },
-                          });
-                          setAddOpen(false);
-                        }}
-                      >
-                        <span className="pd-badge gold" style={{ fontSize: 10 }}>{tr('Пул', 'Pool')}</span>
-                        <b>{tr('Вся база (пул)', 'All Hands (Pool)')}</b>
-                        {subjectIdsSet.has('pool') ? <Check size={13} style={{ marginLeft: 'auto', color: 'var(--hero)' }} /> : null}
-                      </button>
-
-                      {cohorts.map((c) => {
-                        const cid = `cohort_${c.cohort_id}`;
-                        const added = subjectIdsSet.has(cid);
-                        return (
-                          <button
-                            key={cid}
-                            type="button"
-                            className="cmp-add-item"
-                            disabled={added}
-                            onClick={() => {
-                              addSubject({
-                                id: cid,
-                                label: c.name,
-                                kindTag: 'Когорта',
-                                spec: { kind: 'cohort', cohort_id: c.cohort_id },
-                              });
-                              setAddOpen(false);
-                            }}
-                          >
-                            <span className="pd-badge blue" style={{ fontSize: 10 }}>{tr('Когорта', 'Cohort')}</span>
-                            <span>{c.name}</span>
-                            <span className="faint" style={{ marginLeft: 'auto', fontSize: 11 }}>
-                              {added ? <Check size={13} style={{ color: 'var(--hero)' }} /> : `${fmtInt(c.member_count)} ${tr('игр.', 'pl.')}`}
-                            </span>
-                          </button>
-                        );
-                      })}
-
-                      {aliases.map((a) => {
-                        const aid = `alias_${a.alias_id}`;
-                        const added = subjectIdsSet.has(aid);
-                        return (
-                          <button
-                            key={aid}
-                            type="button"
-                            className="cmp-add-item"
-                            disabled={added}
-                            onClick={() => {
-                              addSubject({
-                                id: aid,
-                                label: a.name,
-                                kindTag: 'Алиас',
-                                spec: { kind: 'alias', alias_id: a.alias_id },
-                              });
-                              setAddOpen(false);
-                            }}
-                          >
-                            <span className="pd-badge gold" style={{ fontSize: 10 }}>{tr('Алиас', 'Alias')}</span>
-                            <span>{a.name}</span>
-                            <span className="faint num" style={{ marginLeft: 'auto', fontSize: 11 }}>
-                              {added ? (
-                                <Check size={13} style={{ color: 'var(--hero)' }} />
-                              ) : a.total_hands != null && a.total_hands > 0 ? (
-                                `${a.members.length} ${tr('ник.', 'nicks')} · ${fmtInt(a.total_hands)}`
-                              ) : (
-                                `${a.members.length} ${tr('ник.', 'nicks')}`
-                              )}
-                            </span>
-                          </button>
-                        );
-                      })}
-
-                      {cohorts.length === 0 && aliases.length === 0 ? (
-                        <div className="faint" style={{ fontSize: 11.5, padding: '6px 4px' }}>
-                          {tr(
-                            'Когорты по условиям и алиасы создаются во вкладке «Базы».',
-                            'Rule-based cohorts and aliases can be created in the "Databases" tab.'
-                          )}
+                    <>
+                      <div style={{ display: 'grid', gap: 6 }}>
+                        <div style={{ position: 'relative', display: 'flex', alignItems: 'center' }}>
+                          <Search size={12} style={{ position: 'absolute', left: 8, color: 'var(--faint)' }} />
+                          <input
+                            className="pd-input"
+                            style={{ width: '100%', paddingLeft: 26, paddingRight: addGroupSearch ? 24 : 8, height: 28, fontSize: 12 }}
+                            value={addGroupSearch}
+                            onChange={(e) => setAddGroupSearch(e.target.value)}
+                            placeholder={tr('Поиск когорты или алиаса…', 'Search cohorts or aliases…')}
+                            aria-label={tr('Поиск когорты или алиаса', 'Search cohorts or aliases')}
+                          />
+                          {addGroupSearch ? (
+                            <button
+                              type="button"
+                              className="pd-btn xs ghost icon-only"
+                              style={{ position: 'absolute', right: 3 }}
+                              onClick={() => setAddGroupSearch('')}
+                              aria-label={tr('Очистить поиск', 'Clear search')}
+                            >
+                              <X size={11} />
+                            </button>
+                          ) : null}
                         </div>
-                      ) : null}
-                    </div>
+                        <div className="pd-seg" style={{ width: '100%', display: 'grid', gridTemplateColumns: '1fr 1fr 1fr' }}>
+                          <button
+                            type="button"
+                            aria-pressed={addGroupFilter === 'all'}
+                            onClick={() => setAddGroupFilter('all')}
+                          >
+                            {tr('Все', 'All')}
+                          </button>
+                          <button
+                            type="button"
+                            aria-pressed={addGroupFilter === 'cohorts'}
+                            onClick={() => setAddGroupFilter('cohorts')}
+                          >
+                            {tr('Когорты', 'Cohorts')}
+                          </button>
+                          <button
+                            type="button"
+                            aria-pressed={addGroupFilter === 'aliases'}
+                            onClick={() => setAddGroupFilter('aliases')}
+                          >
+                            {tr('Алиасы', 'Aliases')}
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="cmp-add-list">
+                        <button
+                          type="button"
+                          className="cmp-add-item"
+                          style={{ color: 'var(--accent)', fontWeight: 650 }}
+                          onClick={() => {
+                            setAddOpen(false);
+                            setAliasEditorOpen(true);
+                          }}
+                        >
+                          <Plus size={13} />
+                          <span>{tr('Создать новый алиас…', 'Create new alias…')}</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          className="cmp-add-item"
+                          disabled={subjectIdsSet.has('pool')}
+                          onClick={() => {
+                            addSubject({
+                              id: 'pool',
+                              label: 'Вся база (пул)',
+                              kindTag: 'Пул',
+                              spec: { kind: 'all' },
+                            });
+                            setAddOpen(false);
+                          }}
+                        >
+                          <span className="pd-badge gold" style={{ fontSize: 10 }}>{tr('Пул', 'Pool')}</span>
+                          <b>{tr('Вся база (пул)', 'All Hands (Pool)')}</b>
+                          {subjectIdsSet.has('pool') ? <Check size={13} style={{ marginLeft: 'auto', color: 'var(--hero)' }} /> : null}
+                        </button>
+
+                        {(() => {
+                          const visCohorts =
+                            addGroupFilter === 'aliases'
+                              ? []
+                              : cohorts.filter((c) =>
+                                  matchesMultiTokenSearch(
+                                    `${c.name} ${normalizeGroupPath(c.folder)}`,
+                                    addGroupSearch
+                                  )
+                                );
+                          const visAliases =
+                            addGroupFilter === 'cohorts'
+                              ? []
+                              : aliases.filter((a) =>
+                                  matchesMultiTokenSearch(
+                                    `${a.name} ${normalizeGroupPath(a.folder)}`,
+                                    addGroupSearch
+                                  )
+                                );
+                          return (
+                            <>
+                              {visCohorts.map((c) => {
+                                const cid = `cohort_${c.cohort_id}`;
+                                const added = subjectIdsSet.has(cid);
+                                const grp = normalizeGroupPath(c.folder);
+                                return (
+                                  <button
+                                    key={cid}
+                                    type="button"
+                                    className="cmp-add-item"
+                                    disabled={added}
+                                    onClick={() => {
+                                      addSubject({
+                                        id: cid,
+                                        label: c.name,
+                                        kindTag: 'Когорта',
+                                        spec: { kind: 'cohort', cohort_id: c.cohort_id },
+                                      });
+                                      setAddOpen(false);
+                                    }}
+                                  >
+                                    <span className="pd-badge blue" style={{ fontSize: 10 }}>{tr('Когорта', 'Cohort')}</span>
+                                    <span style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{c.name}</span>
+                                    {grp ? (
+                                      <span className="pd-badge" style={{ fontSize: 9.5, flex: 'none' }}>{grp}</span>
+                                    ) : null}
+                                    <span className="faint" style={{ marginLeft: 'auto', fontSize: 11, flex: 'none' }}>
+                                      {added ? <Check size={13} style={{ color: 'var(--hero)' }} /> : `${fmtInt(c.member_count)} ${tr('игр.', 'pl.')}`}
+                                    </span>
+                                  </button>
+                                );
+                              })}
+
+                              {visAliases.map((a) => {
+                                const aid = `alias_${a.alias_id}`;
+                                const added = subjectIdsSet.has(aid);
+                                const grp = normalizeGroupPath(a.folder);
+                                return (
+                                  <button
+                                    key={aid}
+                                    type="button"
+                                    className="cmp-add-item"
+                                    disabled={added}
+                                    onClick={() => {
+                                      addSubject({
+                                        id: aid,
+                                        label: a.name,
+                                        kindTag: 'Алиас',
+                                        spec: { kind: 'alias', alias_id: a.alias_id },
+                                      });
+                                      setAddOpen(false);
+                                    }}
+                                  >
+                                    <span className="pd-badge gold" style={{ fontSize: 10 }}>{tr('Алиас', 'Alias')}</span>
+                                    <span style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{a.name}</span>
+                                    {grp ? (
+                                      <span className="pd-badge" style={{ fontSize: 9.5, flex: 'none' }}>{grp}</span>
+                                    ) : null}
+                                    <span className="faint num" style={{ marginLeft: 'auto', fontSize: 11, flex: 'none' }}>
+                                      {added ? (
+                                        <Check size={13} style={{ color: 'var(--hero)' }} />
+                                      ) : a.total_hands != null && a.total_hands > 0 ? (
+                                        `${a.members.length} ${tr('ник.', 'nicks')} · ${fmtInt(a.total_hands)}`
+                                      ) : (
+                                        `${a.members.length} ${tr('ник.', 'nicks')}`
+                                      )}
+                                    </span>
+                                  </button>
+                                );
+                              })}
+
+                              {visCohorts.length === 0 && visAliases.length === 0 ? (
+                                <div className="faint" style={{ fontSize: 11.5, padding: '6px 4px' }}>
+                                  {cohorts.length === 0 && aliases.length === 0
+                                    ? tr(
+                                        'Когорты по условиям и алиасы создаются во вкладке «Базы».',
+                                        'Rule-based cohorts and aliases can be created in the "Databases" tab.'
+                                      )
+                                    : tr('По фильтру ничего не найдено.', 'No matching cohorts or aliases.')}
+                                </div>
+                              ) : null}
+                            </>
+                          );
+                        })()}
+                      </div>
+                    </>
                   ) : (
                     <>
                       <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) 122px', gap: 6, alignItems: 'center' }}>
@@ -1190,7 +1492,7 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
                                   onClick={() => {
                                     addSubject({
                                       id: pid,
-                                      label: p.name,
+                                      label: p.room ? `${p.name} (${roomLabel(p.room)})` : p.name,
                                       kindTag: 'Игрок',
                                       spec: { kind: 'player', player_id: p.player_id },
                                     });
@@ -1252,7 +1554,7 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
                 {pid === 'core'
                   ? tr('База (10)', 'Core (10)')
                   : pid === 'rfi'
-                    ? tr('RFI (10)', 'RFI (10)')
+                    ? tr('RFI (11)', 'RFI (11)')
                     : pid === 'preflop'
                       ? tr('Префлоп (14)', 'Preflop (14)')
                       : tr('Постфлоп (15)', 'Postflop (15)')}
@@ -1371,9 +1673,10 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
             <button
               type="button"
               className="pd-btn sm"
+              data-testid="cmp-save-report-btn"
               disabled={saving || loading || !matrix}
-              onClick={() => void handleSaveMatrix()}
-              title={tr('Сохранить рассчитанный снимок в «Отчёты этой базы»', 'Save computed snapshot to Reports in this DB')}
+              onClick={openSaveRunModal}
+              title={tr('Сохранить готовый снимок в «Отчёты и скрипты» без пересчёта', 'Save computed snapshot to Reports & Scripts without recomputing')}
             >
               <Save size={13} />
               {saving ? tr('Сохранение...', 'Saving...') : tr('Сохранить отчёт', 'Save Report')}
@@ -1383,34 +1686,54 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
 
         {/* Row 3 (shown only when user has saved global matrix templates) */}
         {matrixPresets.length > 0 ? (
-          <div className="cmp-controls-row cmp-templates-row">
-            <span className="cmp-bar-label">{tr('Шаблоны:', 'Templates:')}</span>
-            <div className="cmp-chips">
-              {matrixPresets.map((p) => {
-                const count = Array.isArray(p.params?.stats) ? p.params.stats.length : 0;
-                const isAct = preset === 'custom' && activeMatrixPresetId === p.preset_id;
-                return (
-                  <div key={p.preset_id} className={`cmp-chip ${isAct ? 'ref' : ''}`}>
-                    <button
-                      type="button"
-                      className="cmp-tpl-apply"
-                      onClick={() => applyMatrixPreset(p)}
-                      title={tr(`Применить шаблон «${p.name}» (${count} статов)`, `Apply template "${p.name}" (${count} stats)`)}
-                    >
-                      <span className="cmp-chip-name">{p.name}</span>
-                      <span className="faint num" style={{ fontSize: 11 }}>({count})</span>
-                    </button>
-                    <button
-                      type="button"
-                      className="cmp-chip-del"
-                      aria-label={tr(`Удалить шаблон ${p.name}`, `Delete template ${p.name}`)}
-                      onClick={() => void handleDeleteMatrixPreset(p)}
-                    >
-                      <X size={11} />
-                    </button>
-                  </div>
-                );
-              })}
+          <div className="cmp-controls-row cmp-templates-row" data-testid="cmp-templates-row">
+            <span className="cmp-bar-label">{tr('Шаблоны', 'Templates')} ({matrixPresets.length}):</span>
+            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flex: '1 1 260px', maxWidth: 440, minWidth: 0 }}>
+              <div style={{ flex: '1 1 200px', minWidth: 0 }}>
+                <PdSelect<string>
+                  size="sm"
+                  fullWidth
+                  searchable={matrixPresets.length > 5}
+                  testId="cmp-template-select"
+                  ariaLabel={tr('Сохранённый шаблон матрицы', 'Saved matrix template')}
+                  searchPlaceholder={tr('Поиск шаблона…', 'Search template…')}
+                  value={preset === 'custom' && activeMatrixPresetId != null ? String(activeMatrixPresetId) : ''}
+                  placeholder={tr('Выбрать сохранённый шаблон…', 'Select saved template…')}
+                  options={[
+                    { value: '', label: tr('Без шаблона (ручной выбор)', 'No template (manual)') },
+                    ...matrixPresets.map((p) => {
+                      const count = Array.isArray(p.params?.stats) ? p.params.stats.length : 0;
+                      return {
+                        value: String(p.preset_id),
+                        label: `${p.name} (${count})`,
+                      };
+                    }),
+                  ]}
+                  onChange={(val) => {
+                    if (!val) {
+                      setActiveMatrixPresetId(null);
+                      return;
+                    }
+                    const found = matrixPresets.find((p) => String(p.preset_id) === val);
+                    if (found) applyMatrixPreset(found);
+                  }}
+                />
+              </div>
+              {preset === 'custom' && activeMatrixPresetId != null ? (() => {
+                const curTpl = matrixPresets.find((p) => p.preset_id === activeMatrixPresetId);
+                return curTpl ? (
+                  <button
+                    type="button"
+                    className="pd-btn sm ghost-danger icon-only"
+                    data-testid="cmp-template-delete-btn"
+                    title={tr(`Удалить шаблон «${curTpl.name}»`, `Delete template "${curTpl.name}"`)}
+                    aria-label={tr(`Удалить шаблон ${curTpl.name}`, `Delete template ${curTpl.name}`)}
+                    onClick={() => handleDeleteMatrixPreset(curTpl)}
+                  >
+                    <Trash2 size={13} />
+                  </button>
+                ) : null;
+              })() : null}
             </div>
           </div>
         ) : null}
@@ -1445,6 +1768,7 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
                   disabled={draftStats.length === 0}
                   onClick={() => {
                     setCustomStats(draftStats);
+                    setActiveMatrixPresetId(null);
                     setPreset('custom');
                     setStatPickerOpen(false);
                   }}
@@ -1456,41 +1780,51 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
           }
         >
           <div className="cmp-picker-layout">
-            {/* Source Bar: Built-in Catalog + Every Imported Popup */}
-            <div className="cmp-picker-sources">
-              <button
-                type="button"
-                className={`cmp-picker-source-btn ${pickerSource === 'catalog' ? 'active' : ''}`}
-                onClick={() => {
-                  setPickerSource('catalog');
-                  setPickerGroup('');
-                  setStatSearch('');
-                }}
-              >
-                {tr('Каталог и кастомные', 'Catalog & Custom')} ({catalog.length})
-              </button>
-              {popups.map((p) => (
-                <button
-                  key={p.popup_id}
-                  type="button"
-                  className={`cmp-picker-source-btn ${pickerSource === p.popup_id ? 'active' : ''}`}
-                  onClick={() => {
-                    setPickerSource(p.popup_id);
-                    setPickerPageId('');
-                    setPickerPageFilter('');
-                    setStatSearch('');
-                    setPopupPages([]);
-                    setPopupStats([]);
-                    setPopupTotalStats(0);
-                    setPopupTotalMatching(0);
+            {/* Source Bar: Built-in Catalog + Searchable Popup Selector */}
+            <div className="cmp-picker-sources" data-testid="cmp-picker-sources">
+              <span className="cmp-bar-label" style={{ flex: 'none' }}>
+                {tr('Источник статов:', 'Stat source:')}
+              </span>
+              <div style={{ flex: '1 1 280px', maxWidth: 420, minWidth: 0 }}>
+                <PdSelect<string>
+                  size="sm"
+                  fullWidth
+                  searchable={popups.length > 5}
+                  testId="cmp-picker-source-select"
+                  ariaLabel={tr('Источник статов для матрицы', 'Stat source for matrix')}
+                  searchPlaceholder={tr('Поиск попапа…', 'Search popup…')}
+                  value={pickerSource === 'catalog' ? 'catalog' : String(pickerSource)}
+                  options={[
+                    {
+                      value: 'catalog',
+                      label: `${tr('Каталог и кастомные', 'Catalog & Custom')} (${catalog.length})`,
+                    },
+                    ...popups.map((p) => ({
+                      value: String(p.popup_id),
+                      label: `${p.name} (${p.page_count})`,
+                    })),
+                  ]}
+                  onChange={(val) => {
+                    if (val === 'catalog') {
+                      setPickerSource('catalog');
+                      setPickerGroup('');
+                      setStatSearch('');
+                    } else {
+                      const pid = Number(val);
+                      if (Number.isFinite(pid)) {
+                        setPickerSource(pid);
+                        setPickerPageId('');
+                        setPickerPageFilter('');
+                        setStatSearch('');
+                        setPopupPages([]);
+                        setPopupStats([]);
+                        setPopupTotalStats(0);
+                        setPopupTotalMatching(0);
+                      }
+                    }
                   }}
-                >
-                  {p.name}
-                  <span className="faint" style={{ fontSize: 11 }}>
-                    ({p.page_count})
-                  </span>
-                </button>
-              ))}
+                />
+              </div>
             </div>
 
             {/* 3 Columns: Pages/Groups Tree | Fast Searchable Stats | Selected Basket */}
@@ -1800,7 +2134,7 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
       </div>
 
       {/* Main Live Matrix Panel */}
-      <section className="pd-panel scroll-col" style={{ flex: '1 1 0' }}>
+      <section className="pd-panel scroll-col cmp-matrix-panel" style={{ flex: '1 1 0' }}>
         <div className="pd-panel-head">
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
             <h2 className="pd-panel-title">
@@ -1810,7 +2144,27 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
               <span className="pop-eval-dot" title={tr('Расчёт...', 'Evaluating...')} />
             ) : null}
           </div>
-          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+            {savedMeta ? (
+              <span className="pd-badge" data-testid="cmp-saved-badge" style={{ fontSize: 11 }}>
+                {tr('Сохранено', 'Saved')}
+                {savedMeta.createdAt ? ` · ${fmtDateCompact(savedMeta.createdAt)}` : ''}
+              </span>
+            ) : null}
+            {savedMeta?.isStale ? (
+              <span
+                className="pd-badge"
+                data-testid="cmp-stale-badge"
+                style={{
+                  fontSize: 11,
+                  borderColor: 'rgba(245, 179, 66, 0.55)',
+                  color: '#f5b342',
+                  background: 'rgba(245, 179, 66, 0.12)',
+                }}
+              >
+                {tr('База обновилась', 'DB updated')}
+              </span>
+            ) : null}
             <span className="dim" style={{ fontSize: 11.5 }}>
               {tr('Клик по ячейке → инспектор и все раздачи · ★ эталон градиента', 'Click cell → inspector & all hands · ★ gradient baseline')}
               {evalMs != null ? ` · ${Math.round(evalMs)} ${tr('мс', 'ms')}` : ''}
@@ -1879,7 +2233,7 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
                     const isRef = matrix.reference_subject_id === sid;
                     return (
                       <th key={sid} className="num">
-                        <div className="cmp-th-subj">
+                        <div className="cmp-th-subj" title={sid === 'pool' ? tr('Вся база (пул)', 'All Hands (Pool)') : slabel}>
                           <span>{sid === 'pool' ? tr('Вся база (пул)', 'All Hands (Pool)') : slabel}</span>
                           {isRef ? (
                             <span className="pd-badge gold" style={{ fontSize: 9.5 }}>
@@ -1987,7 +2341,7 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
                   const dispSubj = sid === 'pool' ? tr('Вся база (пул)', 'All Hands (Pool)') : slabel;
                   return (
                     <tr key={sid}>
-                      <td className="cmp-sticky-col" style={{ fontWeight: 650, whiteSpace: 'nowrap' }}>
+                      <td className="cmp-sticky-col" style={{ fontWeight: 650, whiteSpace: 'nowrap' }} title={dispSubj}>
                         <span>{dispSubj}</span>
                         {isRef ? (
                           <span className="pd-badge gold" style={{ marginLeft: 6, fontSize: 9.5 }}>
@@ -2081,12 +2435,16 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
         onClose={() => setAliasEditorOpen(false)}
         dbKey={stableDb}
         dbIdentity={stableDb}
+        existingFolders={aliasExistingFolders}
         allowSelectOnSave
         selectButtonLabel={tr('Создать и добавить', 'Create & Add')}
         onNotify={onNotify}
         onSaved={async (saved, selectImmediately) => {
           const aRes = await api.listAliases().catch(() => null);
-          if (aRes) setAliases(aRes.aliases);
+          if (aRes) {
+        setAliases(aRes.aliases);
+        setAliasFolders(aRes.folders ?? []);
+      }
           await onSubjectsChanged?.();
           if (selectImmediately) {
             addSubject({
@@ -2098,6 +2456,91 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
           }
         }}
       />
+
+      <Modal
+        open={saveRunModalOpen}
+        onClose={() => !saving && setSaveRunModalOpen(false)}
+        title={tr('Сохранить отчёт сравнения', 'Save Comparison Report')}
+      >
+        <form onSubmit={(e) => void handleConfirmSaveRun(e)} style={{ display: 'grid', gap: 10 }}>
+          <label className="pots-field-col">
+            <span>{tr('Название', 'Title')}</span>
+            <input
+              className="pd-input"
+              data-testid="cmp-save-title-input"
+              required
+              autoFocus
+              value={saveRunTitle}
+              onChange={(e) => setSaveRunTitle(e.target.value)}
+            />
+          </label>
+          <label className="pots-field-col">
+            <span>{tr('Папка (через /)', 'Folder (use / for nested)')}</span>
+            <input
+              className="pd-input"
+              list="cmp-run-folders"
+              value={saveRunFolder}
+              onChange={(e) => setSaveRunFolder(e.target.value)}
+              placeholder={tr('Корень (без папки)', 'Root (no folder)')}
+            />
+            <datalist id="cmp-run-folders">
+              {runFolders.map((f) => (
+                <option key={f} value={f} />
+              ))}
+            </datalist>
+          </label>
+          <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 4 }}>
+            <button type="button" className="pd-btn" disabled={saving} onClick={() => setSaveRunModalOpen(false)}>
+              {tr('Отмена', 'Cancel')}
+            </button>
+            <button
+              type="submit"
+              className="pd-btn gold"
+              data-testid="cmp-save-report-confirm"
+              disabled={saving || !saveRunTitle.trim()}
+            >
+              {saving ? tr('Сохраняю…', 'Saving…') : tr('Сохранить', 'Save')}
+            </button>
+          </div>
+        </form>
+      </Modal>
+
+      <Modal
+        open={confirmDeletePreset != null}
+        onClose={() => {
+          if (!deletingPreset) setConfirmDeletePreset(null);
+        }}
+        title={tr('Удалить шаблон матрицы?', 'Delete matrix template?')}
+        footer={
+          <>
+            <button
+              type="button"
+              className="pd-btn sm ghost"
+              disabled={deletingPreset}
+              onClick={() => setConfirmDeletePreset(null)}
+            >
+              {tr('Отмена', 'Cancel')}
+            </button>
+            <button
+              type="button"
+              className="pd-btn sm danger"
+              disabled={deletingPreset}
+              onClick={() => void executeDeleteMatrixPreset()}
+            >
+              {deletingPreset ? tr('Удаляю…', 'Deleting…') : tr('Удалить', 'Delete')}
+            </button>
+          </>
+        }
+      >
+        <p style={{ margin: 0, fontSize: 13 }}>
+          {confirmDeletePreset
+            ? tr(
+                `Удалить шаблон матрицы «${confirmDeletePreset.name}»? Это действие нельзя отменить.`,
+                `Delete matrix template "${confirmDeletePreset.name}"? This cannot be undone.`
+              )
+            : null}
+        </p>
+      </Modal>
     </div>
   );
 };

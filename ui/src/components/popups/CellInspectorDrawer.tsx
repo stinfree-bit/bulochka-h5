@@ -1,12 +1,15 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Check, ChevronDown, ChevronLeft, ChevronRight, ExternalLink, GitCompare, Maximize2, MessageSquare, Minimize2, Sparkles, X } from 'lucide-react';
+import { Check, ChevronDown, ChevronLeft, ChevronRight, Download, ExternalLink, GitCompare, Maximize2, MessageSquare, Minimize2, Sparkles, Star, X } from 'lucide-react';
 import { api } from '../../api/client';
 import type {
   BulochkaBadgeRecord,
   BulochkaStatusDto,
   BxDto,
+  ExportModalPreset,
   FcrDto,
   FilterSpec,
+  HandBookmarkDto,
+  HandBookmarkFolderDto,
   HandListPager,
   HandPreviewItemDto,
   HandSet,
@@ -29,11 +32,13 @@ import {
   fmtRatioBp,
   fmtSigned,
   fmtSignedBb,
+  formatPositionLabel,
 } from '../../utils/format';
 import { strengthLabelForLang, useI18n } from '../../i18n';
 import { registerEscapeHandler } from '../../utils/escapeStack';
 import { CardRow } from '../CardTile';
 import { detachHandToWindow } from '../hand/DetachedHandWindow';
+import { HandRowContextMenu, type HandRowContextMenuState } from '../hand/HandRowContextMenu';
 import { PdSelect } from '../PdSelect';
 import { RangeMatrix13x13, summarizeComboSelection } from '../RangeMatrix13x13';
 
@@ -56,10 +61,19 @@ interface CellInspectorDrawerProps {
   wide?: boolean;
   onToggleWide?: () => void;
   onSendHandsToVychitka?: (handUids: number[], spotLabel: string) => void;
+  onOpenExport?: (preset: ExportModalPreset) => void;
   onOpenStudySet?: (setId: string, mode: StudySetMode) => void;
   onNotify?: (tone: 'info' | 'good' | 'bad', msg: string) => void;
   onClose: () => void;
   onOpenHand: OpenHandFn;
+  starredMap?: Map<number, HandBookmarkDto>;
+  starredFolders?: HandBookmarkFolderDto[];
+  onToggleStar?: (handUid: number, targetPlayerId?: number | null) => Promise<void> | void;
+  onAssignStarFolder?: (
+    handUid: number,
+    folderId: number | null,
+    targetPlayerId?: number | null
+  ) => Promise<void> | void;
 }
 
 function inferDefaultSizingBasis(statId: string, statTitle?: string): SizingBasis {
@@ -91,12 +105,18 @@ function readStoredPageLimit(): PageLimitOption {
   return DEFAULT_PAGE_LIMIT;
 }
 
-function mapDrilldownItemsToPreviews(items: StatsInspectResponse['hands']['items']): HandPreviewItemDto[] {
+function mapDrilldownItemsToPreviews(
+  items: StatsInspectResponse['hands']['items'],
+  fallbackTargetPlayerId?: number | null,
+  aliasId?: number | null
+): HandPreviewItemDto[] {
   const byUid = new Map<number, HandPreviewItemDto>();
   for (const h of items) {
     const prev = byUid.get(h.hand_uid);
     // If multiple seats matched the same hand under Pool, keep the first or prefer one with revealed hole cards
     if (!prev || (prev.hole_cards.length === 0 && h.hole_cards.length > 0)) {
+      const resolvedPid =
+        h.player_id && h.player_id > 0 ? h.player_id : fallbackTargetPlayerId ?? null;
       byUid.set(h.hand_uid, {
         hand_uid: h.hand_uid,
         room: h.room,
@@ -108,6 +128,8 @@ function mapDrilldownItemsToPreviews(items: StatsInspectResponse['hands']['items
         action: h.action,
         sizing_bp: h.sizing_bp,
         timestamp_utc: h.timestamp_utc,
+        target_player_id: resolvedPid,
+        alias_id: aliasId ?? null,
       });
     }
   }
@@ -230,10 +252,15 @@ export const CellInspectorDrawer: React.FC<CellInspectorDrawerProps> = ({
   wide = false,
   onToggleWide,
   onSendHandsToVychitka,
+  onOpenExport,
   onOpenStudySet,
   onNotify,
   onClose,
   onOpenHand,
+  starredMap,
+  starredFolders = [],
+  onToggleStar,
+  onAssignStarFolder,
 }) => {
   const { lang, tr } = useI18n();
   const [handSet, setHandSet] = useState<HandSet>(initialHandSet);
@@ -248,6 +275,7 @@ export const CellInspectorDrawer: React.FC<CellInspectorDrawerProps> = ({
     }
   };
   const [compareOpen, setCompareOpen] = useState(false);
+  const [ctxMenu, setCtxMenu] = useState<HandRowContextMenuState | null>(null);
   const [minusStatId, setMinusStatId] = useState<string>('');
   const [minusHandSet, setMinusHandSet] = useState<HandSet>('action');
   const [sizingBasis, setSizingBasis] = useState<SizingBasis>(() =>
@@ -308,6 +336,12 @@ export const CellInspectorDrawer: React.FC<CellInspectorDrawerProps> = ({
     });
     setOffset(0);
   };
+
+  useEffect(() => {
+    setCompareOpen(false);
+    setMinusStatId('');
+    setMinusHandSet('action');
+  }, [selectionScopeKey]);
 
   useEffect(() => {
     setSelectedBuckets([]);
@@ -465,6 +499,10 @@ export const CellInspectorDrawer: React.FC<CellInspectorDrawerProps> = ({
     data?.stat_scope === 'turn' ||
     data?.stat_scope === 'river' ||
     data?.stat_scope === 'postflop';
+  const hasMatrixData = Boolean(
+    data?.matrix?.cells?.some((c) => c.actions > 0 || c.opps > 0)
+  );
+  const showRangeMatrix = !isPostflop && (isPreflop || hasMatrixData);
 
   const diagramClasses = useMemo(() => {
     const all = data?.postflop_diagram?.classes ?? [];
@@ -478,16 +516,42 @@ export const CellInspectorDrawer: React.FC<CellInspectorDrawerProps> = ({
     [diagramClasses]
   );
 
+  const fallbackSubjectPid = subject.kind === 'player' ? subject.player_id : null;
+  const fallbackSubjectAliasId = subject.kind === 'alias' ? subject.alias_id : null;
+
   const handPreviews: HandPreviewItemDto[] = useMemo(
-    () => mapDrilldownItemsToPreviews(data?.hands.items ?? []),
-    [data]
+    () =>
+      mapDrilldownItemsToPreviews(
+        data?.hands.items ?? [],
+        fallbackSubjectPid,
+        fallbackSubjectAliasId
+      ),
+    [data, fallbackSubjectAliasId, fallbackSubjectPid]
   );
 
   const handUids = useMemo(() => handPreviews.map((h) => h.hand_uid), [handPreviews]);
+  const detachedHandList = useMemo(
+    () => (data?.hands.items ?? []).map((x) => x.hand_uid),
+    [data]
+  );
+  const detachedHandTargets = useMemo(
+    () =>
+      (data?.hands.items ?? []).map((x) =>
+        x.player_id && x.player_id > 0 ? x.player_id : fallbackSubjectPid
+      ),
+    [data, fallbackSubjectPid]
+  );
+  const detachedHandAliases = useMemo(
+    () =>
+      fallbackSubjectAliasId != null
+        ? (data?.hands.items ?? []).map(() => fallbackSubjectAliasId)
+        : [],
+    [data, fallbackSubjectAliasId]
+  );
   const [spotModalOpen, setSpotModalOpen] = useState(false);
 
-  const fetchKnownSpotHandUids = useCallback(
-    async (limit: number, signal?: AbortSignal): Promise<number[]> => {
+  const fetchSpotHandUids = useCallback(
+    async (limit: number, onlyKnownCards: boolean, signal?: AbortSignal): Promise<number[]> => {
       const res = await api.inspectStat(
         {
           popup_id: popupId ?? null,
@@ -504,7 +568,7 @@ export const CellInspectorDrawer: React.FC<CellInspectorDrawerProps> = ({
           combo_labels: selectedCombos.length > 0 ? selectedCombos : null,
           hand_class_slot: selectedStrengthSlots.length === 1 ? selectedStrengthSlots[0] : null,
           hand_class_slots: selectedStrengthSlots.length > 0 ? selectedStrengthSlots : null,
-          only_with_hole_cards: true,
+          only_with_hole_cards: onlyKnownCards,
           is_facing_bet: activeHist?.is_facing_bet ?? null,
           limit: Math.min(Math.max(limit, 1), 20_000),
           offset: 0,
@@ -538,6 +602,11 @@ export const CellInspectorDrawer: React.FC<CellInspectorDrawerProps> = ({
       selectedStrengthSlots,
       activeHist?.is_facing_bet,
     ]
+  );
+
+  const fetchKnownSpotHandUids = useCallback(
+    (limit: number, signal?: AbortSignal) => fetchSpotHandUids(limit, true, signal),
+    [fetchSpotHandUids]
   );
 
   const loadedOffset = data?.hands.offset ?? 0;
@@ -626,7 +695,11 @@ export const CellInspectorDrawer: React.FC<CellInspectorDrawerProps> = ({
           offset: nextOffset,
           hands_only: true,
         });
-        const previews = mapDrilldownItemsToPreviews(res.hands.items);
+        const previews = mapDrilldownItemsToPreviews(
+          res.hands.items,
+          fallbackSubjectPid,
+          resolvedAliasId
+        );
         const uids = previews.map((p) => p.hand_uid);
         const fetchedRawCount = res.hands.items.length;
         const rawLower = Boolean(res.hands.total_is_lower_bound);
@@ -672,7 +745,7 @@ export const CellInspectorDrawer: React.FC<CellInspectorDrawerProps> = ({
     const gt = filter?.game_types ?? [];
     if (gt.length > 0 && !gt.includes('nlh')) return false;
     const fm = filter?.game_formats ?? [];
-    if (fm.length > 0 && fm.every((x) => x === 'cash' || x === 'snap_zoom' || x === 'allin_or_fold')) {
+    if (fm.length > 0 && fm.every((x) => x === 'allin_or_fold' || x === 'flipout')) {
       return false;
     }
     return true;
@@ -782,7 +855,7 @@ export const CellInspectorDrawer: React.FC<CellInspectorDrawerProps> = ({
             {onToggleWide ? (
               <button
                 type="button"
-                className={`pd-btn xs icon-only ${wide ? 'active' : 'ghost'}`}
+                className={`pd-btn xs icon-only ins-wide-toggle ${wide ? 'active' : 'ghost'}`}
                 onClick={onToggleWide}
                 title={
                   wide
@@ -1059,8 +1132,8 @@ export const CellInspectorDrawer: React.FC<CellInspectorDrawerProps> = ({
         ) : data ? (
           <>
             <div className="ins-col-analytics">
-            {/* PREFLOP ONLY: 13x13 Preflop Range Matrix (NEVER shown on postflop stats!) */}
-            {isPreflop ? (
+            {/* PREFLOP / HAND-SCOPE WITH RANGE DATA: 13x13 Matrix (excluded on postflop stats) */}
+            {showRangeMatrix ? (
               <RangeMatrix13x13
                 matrix={data.matrix}
                 handSet={handSet}
@@ -1430,6 +1503,32 @@ export const CellInspectorDrawer: React.FC<CellInspectorDrawerProps> = ({
                     </span>
                     <span>{tr('Только с известными картами', 'Known cards only')}</span>
                   </button>
+                  {onOpenExport && handUids.length > 0 ? (
+                    <button
+                      type="button"
+                      className="pd-btn xs ghost"
+                      data-testid="inspector-export-btn"
+                      onClick={() =>
+                        onOpenExport({
+                          mode: 'spot',
+                          label: subjectLabel ? `${heading} · ${subjectLabel}` : heading,
+                          handUids:
+                            !hasMoreHands && loadedOffset === 0 ? handUids : undefined,
+                          fetchHandUids:
+                            hasMoreHands || loadedOffset > 0
+                              ? () => fetchSpotHandUids(20_000, onlyWithCards)
+                              : undefined,
+                        })
+                      }
+                      title={tr(
+                        'Экспортировать все раздачи этой выборки (.txt / .zip)',
+                        'Export all hands matching this inspector selection (.txt / .zip)'
+                      )}
+                    >
+                      <Download size={11} />
+                      <span>{tr('Экспорт', 'Export')}</span>
+                    </button>
+                  ) : null}
                   {bulochkaStatus?.connected &&
                   isMttNlhFilter &&
                   handUids.length > 0 &&
@@ -1568,9 +1667,25 @@ export const CellInspectorDrawer: React.FC<CellInspectorDrawerProps> = ({
                   {data.hands.items.map((h, i) => {
                     const timeline = h.timeline ?? [];
                     const datePrefix = h.timestamp_utc ? `${fmtDateCompact(h.timestamp_utc)} · ` : '';
-                    const tip = `${datePrefix}#${h.hand_uid} · ${h.player_name} (${h.position}) · ${h.room} · ${fmtSignedBb(h.net_bb, 1)}`;
+                    const posLbl = formatPositionLabel(h.position);
+                    const tip = `${datePrefix}#${h.hand_uid} · ${h.player_name} (${posLbl}) · ${h.room} · ${fmtSignedBb(h.net_bb, 1)}`;
+                    const rowTargetPid =
+                      h.player_id || (subject.kind === 'player' ? subject.player_id : null);
+                    const isStarred = Boolean(starredMap?.has(h.hand_uid));
                     return (
-                      <div key={`${h.hand_uid}-${h.player_id}-${i}`} className="hstrip-row-wrap">
+                      <div
+                        key={`${h.hand_uid}-${h.player_id}-${i}`}
+                        className="hstrip-row-wrap"
+                        onContextMenu={(e) => {
+                          e.preventDefault();
+                          setCtxMenu({
+                            x: e.clientX,
+                            y: e.clientY,
+                            handUid: h.hand_uid,
+                            targetPlayerId: rowTargetPid,
+                          });
+                        }}
+                      >
                         <button
                           type="button"
                           className="hstrip-row"
@@ -1580,7 +1695,7 @@ export const CellInspectorDrawer: React.FC<CellInspectorDrawerProps> = ({
                           <span className="hstrip-hole">
                             <CardRow cards={h.hole_cards} width={22} flat tight emptyPlaceholder />
                           </span>
-                          <span className="hstrip-pos">{h.position}</span>
+                          <span className="hstrip-pos">{posLbl}</span>
                           <span className="hstrip-line">
                             {timeline.length > 0 ? (
                               timeline.map((st, si) => (
@@ -1664,24 +1779,47 @@ export const CellInspectorDrawer: React.FC<CellInspectorDrawerProps> = ({
                             </span>
                           </span>
                         </button>
-                        <button
-                          type="button"
-                          className="hstrip-popout-btn"
-                          title={tr('Отсоединить раздачу в отдельное окно', 'Pop out hand in separate window')}
-                          onClick={() =>
-                            void detachHandToWindow({
-                              handUid: h.hand_uid,
-                              targetPlayerId:
-                                h.player_id || (subject.kind === 'player' ? subject.player_id : null),
-                              handList: handUids,
-                              mode: 'plain',
-                              dbPath,
-                              onNotify,
-                            })
-                          }
-                        >
-                          <ExternalLink size={12} />
-                        </button>
+                        <div className="hstrip-row-actions">
+                          {onToggleStar ? (
+                            <button
+                              type="button"
+                              className={`hstrip-star-btn ${isStarred ? 'is-starred' : ''}`}
+                              data-testid={`hstrip-star-btn-${h.hand_uid}`}
+                              aria-pressed={isStarred}
+                              title={
+                                isStarred
+                                  ? tr('Убрать из избранного ★', 'Remove bookmark ★')
+                                  : tr('Отметить раздачу ★', 'Bookmark hand ★')
+                              }
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void onToggleStar(h.hand_uid, rowTargetPid);
+                              }}
+                            >
+                              <Star size={12} fill={isStarred ? 'currentColor' : 'none'} />
+                            </button>
+                          ) : null}
+                          <button
+                            type="button"
+                            className="hstrip-popout-btn"
+                            title={tr('Отсоединить раздачу в отдельное окно', 'Pop out hand in separate window')}
+                            onClick={() =>
+                              void detachHandToWindow({
+                                handUid: h.hand_uid,
+                                targetPlayerId: rowTargetPid,
+                                aliasId: subject.kind === 'alias' ? subject.alias_id : null,
+                                handList: detachedHandList.length ? detachedHandList : handUids,
+                                handTargets: detachedHandTargets,
+                                handAliases: detachedHandAliases,
+                                mode: 'plain',
+                                dbPath,
+                                onNotify,
+                              })
+                            }
+                          >
+                            <ExternalLink size={12} />
+                          </button>
+                        </div>
                       </div>
                     );
                   })}
@@ -1769,6 +1907,31 @@ export const CellInspectorDrawer: React.FC<CellInspectorDrawerProps> = ({
           onOpenStudySet?.(res.set.set_id, chosenMode);
         }}
         onNotify={onNotify}
+      />
+
+      <HandRowContextMenu
+        menu={ctxMenu}
+        onClose={() => setCtxMenu(null)}
+        starredMap={starredMap}
+        starredFolders={starredFolders}
+        onToggleStar={onToggleStar}
+        onAssignStarFolder={onAssignStarFolder}
+        onPopout={
+          ctxMenu
+            ? () =>
+                void detachHandToWindow({
+                  handUid: ctxMenu.handUid,
+                  targetPlayerId: ctxMenu.targetPlayerId ?? null,
+                  aliasId: subject.kind === 'alias' ? subject.alias_id : null,
+                  handList: detachedHandList.length ? detachedHandList : handUids,
+                  handTargets: detachedHandTargets,
+                  handAliases: detachedHandAliases,
+                  mode: 'plain',
+                  dbPath,
+                  onNotify,
+                })
+            : undefined
+        }
       />
     </aside>
   );

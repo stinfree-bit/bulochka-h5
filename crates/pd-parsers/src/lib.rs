@@ -36,6 +36,13 @@ pub fn detect_room_hint(raw_hand: &str) -> &'static str {
     }
     for p in static_parsers() {
         if p.can_parse(trimmed) {
+            // The shared parser advertises PokerStars even when parsing a
+            // malformed native ClawPoker export fails before reading seats.
+            if p.room() == Room::PokerStars
+                && trimmed.trim_start_matches('\u{FEFF}').starts_with("ClawPoker Hand #")
+            {
+                return Room::ClawPoker.as_str();
+            }
             return p.room().as_str();
         }
     }
@@ -125,18 +132,12 @@ pub fn detect_source_format_hint(source_path: &str) -> SourceFormatHint {
     if fname.contains("battle royale") || fname.contains("battle_royale") {
         return SourceFormatHint::BattleRoyale;
     }
-    if fname.contains("satellite")
-        || fname.contains("mega to ")
-        || fname.contains("mega_to")
-        || fname.contains("sat to ")
-        || fname.contains("sat_to")
-        || tournament_meta::has_step_digit(&fname)
-        || fname_raw.contains("Сателлит")
-        || fname_raw.contains("сателлит")
-    {
+    if tournament_meta::has_satellite_marker(&fname, fname_raw) {
         return SourceFormatHint::Satellite;
     }
     if fname.contains("mystery")
+        || tournament_meta::has_word_ci(&fname, "enigma")
+        || tournament_meta::has_word_ci(&fname, "cryptic")
         || fname.contains("wonderbox")
         || fname.contains("golden vault")
         || fname.contains("golden_vault")
@@ -217,6 +218,11 @@ pub(crate) fn apply_source_hint_fields(
             }
         }
         SourceFormatHint::FlipoutFree => {
+            // A GG-native header with its own paid buy-in wins over the file name
+            // (H2N3-stripped files carry a fake header from another room and stay zeroed).
+            if room == Room::GGPoker && *buyin_known && *buyin_cents > 0 {
+                return;
+            }
             *format = GameFormat::Flipout;
             *buyin_cents = 0;
             *bounty_pool_cents = 0;
@@ -231,13 +237,15 @@ pub(crate) fn apply_source_hint_fields(
             }
         }
         SourceFormatHint::BattleRoyale => {
-            if matches!(
-                *format,
-                GameFormat::Mtt
-                    | GameFormat::Sng
-                    | GameFormat::Pko
-                    | GameFormat::MysteryBounty
-            ) {
+            if room == Room::GGPoker
+                && matches!(
+                    *format,
+                    GameFormat::Mtt
+                        | GameFormat::Sng
+                        | GameFormat::Pko
+                        | GameFormat::MysteryBounty
+                )
+            {
                 *format = GameFormat::BattleRoyale;
             }
         }
@@ -289,6 +297,11 @@ pub fn parse_hand_auto(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason
     if trimmed.is_empty() {
         return Err(QuarantineReason::ParseError("empty hand text".into()));
     }
+    if trimmed.contains("PD_ERR_TRUNCATED_HAND_EXCEEDS_512K") {
+        return Err(QuarantineReason::ParseError(
+            "hand block exceeded 512 KiB safety limit and was truncated".into(),
+        ));
+    }
     for p in static_parsers() {
         if p.can_parse(trimmed) {
             return p.parse_hand(trimmed);
@@ -303,6 +316,14 @@ pub fn parse_hand_auto(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason
 #[cfg(test)]
 mod hint_tests {
     use super::*;
+
+    #[test]
+    fn clawpoker_quarantine_keeps_the_native_room_even_without_seats() {
+        let hand = "\u{FEFF}ClawPoker Hand #123: Hold'em No Limit ($1/$2 USD)\nTable 'North' 6-max";
+        assert!(parse_hand_auto(hand).is_err());
+        assert_eq!(detect_room_hint(hand), "clawpoker");
+        assert_eq!(detect_room_hint(&hand.replace("ClawPoker", "PokerStars")), "pokerstars");
+    }
 
     #[test]
     fn detect_source_format_hint_ignores_ancestor_folders() {

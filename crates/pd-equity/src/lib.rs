@@ -1854,7 +1854,7 @@ mod tests {
             RawEvent::simple(2, Street::River, ActionKind::Check, 0),
             RawEvent::simple(3, Street::River, ActionKind::Check, 0),
             RawEvent::simple(1, Street::River, ActionKind::Check, 0),
-            RawEvent::simple(1, Street::Showdown, ActionKind::Collect, units_from_f64(6.0)),
+            RawEvent::simple(2, Street::Showdown, ActionKind::Collect, units_from_f64(6.0)),
         ];
         let mut he = canonicalize_and_verify(
             make_base_raw("sc_e", [200.0, 200.0, 200.0], ev_e, "Kd Qc 7s 2d 3c"),
@@ -1865,5 +1865,1356 @@ mod tests {
         let re = compute_allin_ev(&mut he);
         assert!(!re.applied);
         assert_eq!(re.method, EvMethod::NotAllin);
+
+        // Scenario (f): Wave 2 NEW-P1 15 — `PostDead` dead blinds stay in main pot without creating
+        // unequal-ante caps or distorting all-in layer ceilings.
+        let ev_f = vec![
+            RawEvent::simple(1, Street::Preflop, ActionKind::PostSb, units_from_f64(1.0)),
+            RawEvent::simple(2, Street::Preflop, ActionKind::PostBb, units_from_f64(2.0)),
+            RawEvent::simple(3, Street::Preflop, ActionKind::PostDead, units_from_f64(2.0)),
+            RawEvent {
+                actor_seat: 1,
+                street: Street::Preflop,
+                action: ActionKind::AllIn,
+                amount: units_from_f64(19.0),
+                is_raise_to: false,
+                is_allin_marked: true,
+                board_idx: 0,
+                time_ms: 0,
+                synthesized: false,
+            },
+            RawEvent::simple(2, Street::Preflop, ActionKind::Call, units_from_f64(18.0)),
+            RawEvent::simple(3, Street::Preflop, ActionKind::Fold, 0),
+            RawEvent::simple(1, Street::Showdown, ActionKind::Collect, units_from_f64(42.0)),
+        ];
+        let mut hf = canonicalize_and_verify(
+            make_base_raw("sc_f", [20.0, 200.0, 200.0], ev_f, "Ad Qc 7s 5d 9c"),
+            105,
+            1,
+        )
+        .unwrap();
+        let rf = compute_allin_ev(&mut hf);
+        assert!(rf.applied);
+        assert_eq!(rf.layers.len(), 1);
+        assert_eq!(rf.layers[0].gross_units, units_from_f64(42.0));
+        let sum_f: i64 = rf.expected_collected.iter().sum();
+        assert!((sum_f - units_from_f64(42.0)).abs() <= 2);
+
+        // Scenario (g): Wave 2 NEW-P1 15 — conflicting declared `Main pot` fails closed with `EvMethod::ConflictingMainPot`
+        let mut hg = hb.clone();
+        hg.raw_text = "*** SUMMARY ***\nTotal pot $120.00 | Main pot $5.00. Side pot $115.00.\n".to_string();
+        let rg = compute_allin_ev(&mut hg);
+        assert!(!rg.applied);
+        assert_eq!(rg.method, EvMethod::ConflictingMainPot);
+        assert_ne!(hg.hand_rec.flags & hand_flags::ALLIN_EV_CONFLICTING_POT, 0);
+        assert_eq!(hg.players[0].rec.ev_net_units, hg.players[0].rec.net_units);
+
+        // Scenario (h): Wave 3 — `Side pot 1 $...` index-skip + layer count/amount mismatch check
+        let ev_h = vec![
+            RawEvent::simple(1, Street::Preflop, ActionKind::PostSb, units_from_f64(1.0)),
+            RawEvent::simple(2, Street::Preflop, ActionKind::PostBb, units_from_f64(2.0)),
+            RawEvent {
+                actor_seat: 1,
+                street: Street::Preflop,
+                action: ActionKind::AllIn,
+                amount: units_from_f64(19.0),
+                is_raise_to: false,
+                is_allin_marked: true,
+                board_idx: 0,
+                time_ms: 0,
+                synthesized: false,
+            },
+            RawEvent::simple(2, Street::Preflop, ActionKind::Call, units_from_f64(18.0)),
+            RawEvent {
+                actor_seat: 3,
+                street: Street::Preflop,
+                action: ActionKind::AllIn,
+                amount: units_from_f64(50.0),
+                is_raise_to: false,
+                is_allin_marked: true,
+                board_idx: 0,
+                time_ms: 0,
+                synthesized: false,
+            },
+            RawEvent::simple(2, Street::Preflop, ActionKind::Call, units_from_f64(30.0)),
+            RawEvent::simple(1, Street::Showdown, ActionKind::Collect, units_from_f64(60.0)),
+            RawEvent::simple(3, Street::Showdown, ActionKind::Collect, units_from_f64(60.0)),
+        ];
+        let mut hh = canonicalize_and_verify(
+            make_base_raw("sc_h", [20.0, 200.0, 50.0], ev_h, "Ad 2s 2h 7s 9c"),
+            106,
+            1,
+        )
+        .unwrap();
+        hh.raw_text = "*** SUMMARY ***\nTotal pot $120.00 | Main pot $60.00 | Side pot 1 $60.00\n".to_string();
+        let rh_ok = compute_allin_ev(&mut hh);
+        assert!(rh_ok.applied, "matching Main=60 + Side 1=60 must apply EV: {:?}", rh_ok.method);
+        assert_eq!(hh.hand_rec.flags & hand_flags::ALLIN_EV_CONFLICTING_POT, 0);
+
+        hh.raw_text = "*** SUMMARY ***\nTotal pot $120.00 | Main pot $60.00 | Side pot 1 $30.00 Side pot 2 $30.00\n".to_string();
+        let rh_bad = compute_allin_ev(&mut hh);
+        assert!(!rh_bad.applied);
+        assert_eq!(rh_bad.method, EvMethod::ConflictingMainPot);
+        assert_ne!(hh.hand_rec.flags & hand_flags::ALLIN_EV_CONFLICTING_POT, 0);
+    }
+
+    #[test]
+    fn v5100_wave4_allin_ev_pot_layers_and_conflicting_main_pot() {
+        // 1. 1/110/110 unequal individual ante with conflicting Summary `Main pot 21 | Side pot 200`
+        let make_mtt = |id: &str, stacks: [f64; 3], events: Vec<RawEvent>, raw_text: String| RawParsedHand {
+            room: Room::PokerStars,
+            room_hand_id: id.into(),
+            tournament_id: Some("88001".to_string()),
+            table_name: "MTTAnte".into(),
+            game_type: GameType::Nlh,
+            format: GameFormat::Mtt,
+            currency: Currency::Chips,
+            table_max: 3,
+            button_seat: 1,
+            timestamp_utc: 1_797_100_100,
+            sb_units: units_from_f64(50.0),
+            bb_units: units_from_f64(100.0),
+            ante_units: units_from_f64(10.0),
+            straddle_units: 0,
+            buyin_cents: 1000,
+            bounty_pool_cents: 0,
+            tournament_level: 1,
+            rake_units: 0,
+            splash_fee_units: 0,
+            splash_dropped_units: 0,
+            jackpot_units: 0,
+            cashout_fee_units: 0,
+            total_pot_reported: Some(units_from_f64(221.0)),
+            is_rit: false,
+            is_two_boards: false,
+            is_bomb_pot: false,
+            buyin_currency: Currency::Usd,
+            buyin_known: true,
+            fixed_short_bb: false,
+            seats: vec![
+                RawSeat {
+                    seat_no: 1,
+                    player_name: "Short".into(),
+                    starting_stack: units_from_f64(stacks[0]),
+                    bounty: 0,
+                    hole_cards: HoleCards::parse_tokens("As Ah"),
+                    is_hero: true,
+                    is_sitting_out: false,
+                    showed_hand: true,
+                    mucked_hand: false,
+                },
+                RawSeat {
+                    seat_no: 2,
+                    player_name: "DeepA".into(),
+                    starting_stack: units_from_f64(stacks[1]),
+                    bounty: 0,
+                    hole_cards: HoleCards::parse_tokens("Qc Qd"),
+                    is_hero: false,
+                    is_sitting_out: false,
+                    showed_hand: true,
+                    mucked_hand: false,
+                },
+                RawSeat {
+                    seat_no: 3,
+                    player_name: "DeepB".into(),
+                    starting_stack: units_from_f64(stacks[2]),
+                    bounty: 0,
+                    hole_cards: HoleCards::parse_tokens("Kc Kd"),
+                    is_hero: false,
+                    is_sitting_out: false,
+                    showed_hand: true,
+                    mucked_hand: false,
+                },
+            ],
+            events,
+            boards: {
+                let mut bs = BoardSet::EMPTY;
+                bs.set_board(0, &parse_cards("2c 7d 9h Jc 4s"));
+                bs
+            },
+            raw_text,
+        };
+        let ev_110 = vec![
+            RawEvent {
+                actor_seat: 1,
+                street: Street::Preflop,
+                action: ActionKind::PostAnte,
+                amount: units_from_f64(1.0),
+                is_raise_to: false,
+                is_allin_marked: true,
+                board_idx: 0,
+                time_ms: 0,
+                synthesized: false,
+            },
+            RawEvent::simple(2, Street::Preflop, ActionKind::PostAnte, units_from_f64(10.0)),
+            RawEvent::simple(3, Street::Preflop, ActionKind::PostAnte, units_from_f64(10.0)),
+            RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, units_from_f64(50.0)),
+            RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, units_from_f64(100.0)),
+            RawEvent::simple(2, Street::Preflop, ActionKind::Call, units_from_f64(50.0)),
+            RawEvent::simple(1, Street::Showdown, ActionKind::Collect, units_from_f64(3.0)),
+            RawEvent::simple(3, Street::Showdown, ActionKind::Collect, units_from_f64(218.0)),
+        ];
+        assert!(
+            matches!(
+                canonicalize_and_verify(
+                    make_mtt(
+                        "ante_conflict",
+                        [1.0, 110.0, 110.0],
+                        ev_110.clone(),
+                        "*** SUMMARY ***\nTotal pot 221 | Main pot 21 | Side pot 200 | Rake 0\n"
+                            .to_string(),
+                    ),
+                    201,
+                    1,
+                ),
+                Err(pd_model::QuarantineReason::ChipImbalance { .. })
+            ),
+            "mismatched declared Main pot 21 / Side pot 200 must quarantine at canonicalization"
+        );
+
+        // Matching Summary `Main pot 3 | Side pot 218` succeeds and caps Short's equity at <= 3 chips
+        let mut h_ok = canonicalize_and_verify(
+            make_mtt(
+                "ante_ok",
+                [1.0, 110.0, 110.0],
+                ev_110,
+                "*** SUMMARY ***\nTotal pot 221 | Main pot 3 | Side pot 218 | Rake 0\n".to_string(),
+            ),
+            202,
+            1,
+        )
+        .unwrap();
+        let mut h_bad = h_ok.clone();
+        h_bad.raw_text =
+            "*** SUMMARY ***\nTotal pot 221 | Main pot 21 | Side pot 200 | Rake 0\n".to_string();
+        let r_bad = compute_allin_ev(&mut h_bad);
+        assert!(!r_bad.applied);
+        assert_eq!(r_bad.method, EvMethod::ConflictingMainPot);
+        assert_ne!(h_bad.hand_rec.flags & hand_flags::ALLIN_EV_CONFLICTING_POT, 0);
+        assert_eq!(h_bad.players[0].rec.ev_net_units, h_bad.players[0].rec.net_units);
+        let r_ok = compute_allin_ev(&mut h_ok);
+        assert!(r_ok.applied);
+        assert!(r_ok.expected_collected[0] <= units_from_f64(3.0));
+
+        // 2. Zero-fee hand gets exact 0 layer tolerance (45.01 + 49.99 vs Main 45 + Side 50 -> ConflictingMainPot)
+        let mut h_zero_fee = h_ok.clone();
+        h_zero_fee.raw_text = "*** SUMMARY ***\nTotal pot 221 | Main pot 3.05 | Side pot 217.95 | Rake 0\n".to_string();
+        let r_zf = compute_allin_ev(&mut h_zero_fee);
+        assert!(!r_zf.applied);
+        assert_eq!(r_zf.method, EvMethod::ConflictingMainPot);
+
+        // 3. After-Rake & reversed Side pot 2 | Side pot 1 parsed accurately; dup/gap/Main ??? rejected
+        let mut h_rev = h_ok.clone();
+        h_rev.raw_text = "*** SUMMARY ***\nTotal pot 221 | Main pot 3 | Rake 0 | Side pot 1 218\n".to_string();
+        assert!(compute_allin_ev(&mut h_rev).applied);
+        let mut h_bad_main = h_ok.clone();
+        h_bad_main.raw_text = "*** SUMMARY ***\nTotal pot 221 | Main pot ??? | Side pot 218 | Rake 0\n".to_string();
+        assert_eq!(compute_allin_ev(&mut h_bad_main).method, EvMethod::ConflictingMainPot);
+
+        // 4. HU GGPoker all-in-on-ante 686/900 keeps single 1586 main pot and computes exact All-in EV
+        let ev_hu_ante = vec![
+            RawEvent {
+                actor_seat: 1,
+                street: Street::Preflop,
+                action: ActionKind::PostAnte,
+                amount: units_from_f64(686.0),
+                is_raise_to: false,
+                is_allin_marked: true,
+                board_idx: 0,
+                time_ms: 0,
+                synthesized: false,
+            },
+            RawEvent::simple(2, Street::Preflop, ActionKind::PostAnte, units_from_f64(900.0)),
+            RawEvent::simple(2, Street::Preflop, ActionKind::PostBb, units_from_f64(1000.0)),
+            RawEvent::simple(2, Street::Preflop, ActionKind::UncalledReturn, units_from_f64(1000.0)),
+            RawEvent::simple(1, Street::Showdown, ActionKind::Collect, units_from_f64(1586.0)),
+        ];
+        let mut hu_raw = make_mtt(
+            "gg_hu_ante",
+            [686.0, 5000.0, 1.0],
+            ev_hu_ante,
+            "*** SUMMARY ***\nTotal pot 1586 | Rake 0\n".to_string(),
+        );
+        hu_raw.bb_units = units_from_f64(1000.0);
+        hu_raw.ante_units = units_from_f64(900.0);
+        hu_raw.seats.pop();
+        hu_raw.table_max = 2;
+        let mut ch_hu = canonicalize_and_verify(hu_raw, 203, 1).unwrap();
+        let r_hu = compute_allin_ev(&mut ch_hu);
+        assert!(r_hu.applied, "HU 686/900 all-in-on-ante must apply EV: {:?}", r_hu.method);
+        assert_eq!(r_hu.layers.len(), 1);
+        assert_eq!(r_hu.layers[0].gross_units, units_from_f64(1586.0));
+    }
+
+    #[test]
+    fn r8_p1_04_declared_net_layers_match_with_and_without_raw_text() {
+        // 4 seats: Dead ($100 folds), Short ($100 all-in), DeepA ($250 all-in), DeepB ($250 call).
+        // Gross layers: Main $400 (Short, DeepA, DeepB + dead $100), Side $300 (DeepA, DeepB).
+        // Rake = $10; Summary declares net Main $392 | Side $298 (distinct from proportional $394 / $296!).
+        let u = units_from_f64(1.0);
+        let mut bs = BoardSet::EMPTY;
+        bs.set_board(0, &parse_cards("2c 7d 9h Js 4s"));
+        let raw_events = vec![
+            RawEvent::simple(1, Street::Preflop, ActionKind::PostSb, 50 * u),
+            RawEvent::simple(2, Street::Preflop, ActionKind::PostBb, 100 * u),
+            RawEvent {
+                actor_seat: 3,
+                street: Street::Preflop,
+                action: ActionKind::AllIn,
+                amount: 100 * u,
+                is_raise_to: false,
+                is_allin_marked: true,
+                board_idx: 0,
+                time_ms: 0,
+                synthesized: false,
+            },
+            RawEvent::simple(4, Street::Preflop, ActionKind::Call, 100 * u),
+            RawEvent::simple(1, Street::Preflop, ActionKind::Call, 50 * u),
+            RawEvent::simple(2, Street::Preflop, ActionKind::Check, 0),
+            RawEvent::simple(1, Street::Flop, ActionKind::Check, 0),
+            RawEvent {
+                actor_seat: 2,
+                street: Street::Flop,
+                action: ActionKind::AllIn,
+                amount: 150 * u,
+                is_raise_to: false,
+                is_allin_marked: true,
+                board_idx: 0,
+                time_ms: 0,
+                synthesized: false,
+            },
+            RawEvent::simple(4, Street::Flop, ActionKind::Call, 150 * u),
+            RawEvent::simple(1, Street::Flop, ActionKind::Fold, 0),
+            RawEvent::simple(3, Street::Showdown, ActionKind::Collect, 392 * u),
+            RawEvent::simple(2, Street::Showdown, ActionKind::Collect, 298 * u),
+        ];
+        let raw_summary = "*** SUMMARY ***\nTotal pot $700.00 | Main pot $392.00 | Side pot $298.00 | Rake $10.00\n".to_string();
+        let make_raw = |rt: String| RawParsedHand {
+            room: Room::PokerStars,
+            room_hand_id: "r8_p104".to_string(),
+            tournament_id: None,
+            table_name: "DeclNetT".to_string(),
+            game_type: GameType::Nlh,
+            format: GameFormat::Cash,
+            currency: Currency::Usd,
+            table_max: 6,
+            button_seat: 3,
+            timestamp_utc: 1_797_200_100,
+            sb_units: 50 * u,
+            bb_units: 100 * u,
+            ante_units: 0,
+            straddle_units: 0,
+            buyin_cents: 0,
+            bounty_pool_cents: 0,
+            buyin_currency: Currency::Usd,
+            buyin_known: false,
+            tournament_level: 0,
+            rake_units: 10 * u,
+            splash_fee_units: 0,
+            splash_dropped_units: 0,
+            jackpot_units: 0,
+            cashout_fee_units: 0,
+            total_pot_reported: Some(700 * u),
+            is_rit: false,
+            is_two_boards: false,
+            is_bomb_pot: false,
+            fixed_short_bb: false,
+            seats: vec![
+                RawSeat {
+                    seat_no: 1,
+                    player_name: "Dead".to_string(),
+                    starting_stack: 500 * u,
+                    bounty: 0,
+                    hole_cards: HoleCards::EMPTY,
+                    is_hero: false,
+                    is_sitting_out: false,
+                    showed_hand: false,
+                    mucked_hand: false,
+                },
+                RawSeat {
+                    seat_no: 2,
+                    player_name: "DeepA".to_string(),
+                    starting_stack: 250 * u,
+                    bounty: 0,
+                    hole_cards: HoleCards::parse_tokens("Kh Kd"),
+                    is_hero: false,
+                    is_sitting_out: false,
+                    showed_hand: true,
+                    mucked_hand: false,
+                },
+                RawSeat {
+                    seat_no: 3,
+                    player_name: "Short".to_string(),
+                    starting_stack: 100 * u,
+                    bounty: 0,
+                    hole_cards: HoleCards::parse_tokens("As Ac"),
+                    is_hero: true,
+                    is_sitting_out: false,
+                    showed_hand: true,
+                    mucked_hand: false,
+                },
+                RawSeat {
+                    seat_no: 4,
+                    player_name: "DeepB".to_string(),
+                    starting_stack: 250 * u,
+                    bounty: 0,
+                    hole_cards: HoleCards::parse_tokens("Qh Qd"),
+                    is_hero: false,
+                    is_sitting_out: false,
+                    showed_hand: true,
+                    mucked_hand: false,
+                },
+            ],
+            events: raw_events.clone(),
+            boards: bs.clone(),
+            raw_text: rt,
+        };
+
+        let mut h_raw = canonicalize_and_verify(make_raw(raw_summary), 801, 1).unwrap();
+        assert_eq!(h_raw.accounting.declared_net_layers, vec![392 * u, 298 * u]);
+        let r_raw = compute_allin_ev(&mut h_raw);
+        assert!(r_raw.applied);
+        assert_ne!(h_raw.hand_rec.flags & hand_flags::HAS_ALLIN_EQUITY, 0);
+
+        let mut h_rawless_decl = canonicalize_and_verify(make_raw(String::new()), 801, 1).unwrap();
+        assert!(h_rawless_decl.accounting.declared_net_layers.is_empty());
+        h_rawless_decl.accounting.declared_net_layers = vec![392 * u, 298 * u];
+        let r_rawless = compute_allin_ev(&mut h_rawless_decl);
+        assert!(r_rawless.applied);
+        assert_ne!(h_rawless_decl.hand_rec.flags & hand_flags::HAS_ALLIN_EQUITY, 0);
+
+        let mut h_prop_fallback = canonicalize_and_verify(make_raw(String::new()), 801, 1).unwrap();
+        let r_prop = compute_allin_ev(&mut h_prop_fallback);
+        assert!(r_prop.applied);
+
+        for i in 0..h_raw.players.len() {
+            assert_eq!(
+                h_raw.players[i].rec.ev_net_units,
+                h_rawless_decl.players[i].rec.ev_net_units,
+                "R7-P1-04 rawless declared_net_layers EV must match raw_text EV for seat idx {i}"
+            );
+        }
+        assert_ne!(
+            h_raw.players[2].rec.ev_net_units,
+            h_prop_fallback.players[2].rec.ev_net_units,
+            "R7-P1-04 declared 392/298 EV must strictly differ from proportional 394/296 fallback"
+        );
+    }
+
+    #[test]
+    fn r8_p1_01_03_partial_and_missing_main_ev_parity_plus_single_layer() {
+        let u = units_from_f64(1.0);
+        let mut bs = BoardSet::EMPTY;
+        bs.set_board(0, &parse_cards("2c 7d 9h Js 4s"));
+
+        // 1) Missing Main pot + Side pot $298 (distinct from proportional $296) -> raw & rawless EV match
+        let raw_events = vec![
+            RawEvent::simple(1, Street::Preflop, ActionKind::PostSb, 50 * u),
+            RawEvent::simple(2, Street::Preflop, ActionKind::PostBb, 100 * u),
+            RawEvent {
+                actor_seat: 3,
+                street: Street::Preflop,
+                action: ActionKind::AllIn,
+                amount: 100 * u,
+                is_raise_to: false,
+                is_allin_marked: true,
+                board_idx: 0,
+                time_ms: 0,
+                synthesized: false,
+            },
+            RawEvent::simple(4, Street::Preflop, ActionKind::Call, 100 * u),
+            RawEvent::simple(1, Street::Preflop, ActionKind::Call, 50 * u),
+            RawEvent::simple(2, Street::Preflop, ActionKind::Check, 0),
+            RawEvent::simple(1, Street::Flop, ActionKind::Check, 0),
+            RawEvent {
+                actor_seat: 2,
+                street: Street::Flop,
+                action: ActionKind::AllIn,
+                amount: 150 * u,
+                is_raise_to: false,
+                is_allin_marked: true,
+                board_idx: 0,
+                time_ms: 0,
+                synthesized: false,
+            },
+            RawEvent::simple(4, Street::Flop, ActionKind::Call, 150 * u),
+            RawEvent::simple(1, Street::Flop, ActionKind::Fold, 0),
+            RawEvent::simple(3, Street::Showdown, ActionKind::Collect, 392 * u),
+            RawEvent::simple(2, Street::Showdown, ActionKind::Collect, 298 * u),
+        ];
+        let seats4 = vec![
+            RawSeat {
+                seat_no: 1,
+                player_name: "Dead".into(),
+                starting_stack: 500 * u,
+                bounty: 0,
+                hole_cards: HoleCards::EMPTY,
+                is_hero: false,
+                is_sitting_out: false,
+                showed_hand: false,
+                mucked_hand: false,
+            },
+            RawSeat {
+                seat_no: 2,
+                player_name: "DeepA".into(),
+                starting_stack: 250 * u,
+                bounty: 0,
+                hole_cards: HoleCards::parse_tokens("Kh Kd"),
+                is_hero: false,
+                is_sitting_out: false,
+                showed_hand: true,
+                mucked_hand: false,
+            },
+            RawSeat {
+                seat_no: 3,
+                player_name: "Short".into(),
+                starting_stack: 100 * u,
+                bounty: 0,
+                hole_cards: HoleCards::parse_tokens("As Ac"),
+                is_hero: true,
+                is_sitting_out: false,
+                showed_hand: true,
+                mucked_hand: false,
+            },
+            RawSeat {
+                seat_no: 4,
+                player_name: "DeepB".into(),
+                starting_stack: 250 * u,
+                bounty: 0,
+                hole_cards: HoleCards::parse_tokens("Qh Qd"),
+                is_hero: false,
+                is_sitting_out: false,
+                showed_hand: true,
+                mucked_hand: false,
+            },
+        ];
+        let make_4 = |rt: String, rake_u: pd_model::Units, evs: Vec<RawEvent>, st: Vec<RawSeat>| RawParsedHand {
+            room: Room::PokerStars,
+            room_hand_id: "r8_p101".into(),
+            tournament_id: None,
+            table_name: "PartialNetT".into(),
+            game_type: GameType::Nlh,
+            format: GameFormat::Cash,
+            currency: Currency::Usd,
+            table_max: 6,
+            button_seat: 3,
+            timestamp_utc: 1_797_200_200,
+            sb_units: 50 * u,
+            bb_units: 100 * u,
+            ante_units: 0,
+            straddle_units: 0,
+            buyin_cents: 0,
+            bounty_pool_cents: 0,
+            buyin_currency: Currency::Usd,
+            buyin_known: false,
+            tournament_level: 0,
+            rake_units: rake_u,
+            splash_fee_units: 0,
+            splash_dropped_units: 0,
+            jackpot_units: 0,
+            cashout_fee_units: 0,
+            total_pot_reported: Some(700 * u),
+            is_rit: false,
+            is_two_boards: false,
+            is_bomb_pot: false,
+            fixed_short_bb: false,
+            seats: st,
+            events: evs,
+            boards: bs.clone(),
+            raw_text: rt,
+        };
+        let mut h_miss_raw = canonicalize_and_verify(
+            make_4(
+                "*** SUMMARY ***\nTotal pot $700.00 Side pot $298.00 | Rake $10.00\n".into(),
+                10 * u,
+                raw_events,
+                seats4,
+            ),
+            810,
+            1,
+        )
+        .unwrap();
+        assert_eq!(h_miss_raw.accounting.declared_net_layers, vec![392 * u, 298 * u]);
+        let mut h_miss_rawless = h_miss_raw.clone();
+        h_miss_rawless.raw_text.clear();
+        assert!(compute_allin_ev(&mut h_miss_raw).applied);
+        assert!(compute_allin_ev(&mut h_miss_rawless).applied);
+        for i in 0..h_miss_raw.players.len() {
+            assert_eq!(
+                h_miss_raw.players[i].rec.ev_net_units,
+                h_miss_rawless.players[i].rec.ev_net_units,
+                "missing-main Net raw vs rawless EV parity at seat {i}"
+            );
+        }
+
+        // 2) 3-layer PartialNet (`Main $392` on [400, 450, 300], rake $30 -> [392, 437, 291])
+        let ev3 = vec![
+            RawEvent::simple(1, Street::Preflop, ActionKind::PostSb, 50 * u),
+            RawEvent::simple(2, Street::Preflop, ActionKind::PostBb, 100 * u),
+            RawEvent {
+                actor_seat: 3,
+                street: Street::Preflop,
+                action: ActionKind::AllIn,
+                amount: 400 * u,
+                is_raise_to: false,
+                is_allin_marked: true,
+                board_idx: 0,
+                time_ms: 0,
+                synthesized: false,
+            },
+            RawEvent::simple(4, Street::Preflop, ActionKind::Call, 400 * u),
+            RawEvent {
+                actor_seat: 1,
+                street: Street::Preflop,
+                action: ActionKind::AllIn,
+                amount: 50 * u,
+                is_raise_to: false,
+                is_allin_marked: true,
+                board_idx: 0,
+                time_ms: 0,
+                synthesized: false,
+            },
+            RawEvent {
+                actor_seat: 2,
+                street: Street::Preflop,
+                action: ActionKind::AllIn,
+                amount: 150 * u,
+                is_raise_to: false,
+                is_allin_marked: true,
+                board_idx: 0,
+                time_ms: 0,
+                synthesized: false,
+            },
+            RawEvent::simple(1, Street::Showdown, ActionKind::Collect, 392 * u),
+            RawEvent::simple(2, Street::Showdown, ActionKind::Collect, 4_368_000),
+            RawEvent::simple(3, Street::Showdown, ActionKind::Collect, 2_912_000),
+        ];
+        let st3 = vec![
+            RawSeat {
+                seat_no: 1,
+                player_name: "P1".into(),
+                starting_stack: 100 * u,
+                bounty: 0,
+                hole_cards: HoleCards::parse_tokens("As Ac"),
+                is_hero: true,
+                is_sitting_out: false,
+                showed_hand: true,
+                mucked_hand: false,
+            },
+            RawSeat {
+                seat_no: 2,
+                player_name: "P2".into(),
+                starting_stack: 250 * u,
+                bounty: 0,
+                hole_cards: HoleCards::parse_tokens("Ks Kd"),
+                is_hero: false,
+                is_sitting_out: false,
+                showed_hand: true,
+                mucked_hand: false,
+            },
+            RawSeat {
+                seat_no: 3,
+                player_name: "P3".into(),
+                starting_stack: 400 * u,
+                bounty: 0,
+                hole_cards: HoleCards::parse_tokens("Qs Qd"),
+                is_hero: false,
+                is_sitting_out: false,
+                showed_hand: true,
+                mucked_hand: false,
+            },
+            RawSeat {
+                seat_no: 4,
+                player_name: "P4".into(),
+                starting_stack: 400 * u,
+                bounty: 0,
+                hole_cards: HoleCards::parse_tokens("Tc Th"),
+                is_hero: false,
+                is_sitting_out: false,
+                showed_hand: true,
+                mucked_hand: false,
+            },
+        ];
+        let mut h3_raw_req = make_4(
+            "*** SUMMARY ***\nTotal pot $1150.00 Main pot $392.00 | Rake $30.00\n".into(),
+            30 * u,
+            ev3,
+            st3,
+        );
+        h3_raw_req.total_pot_reported = Some(1150 * u);
+        let mut h3_raw = canonicalize_and_verify(h3_raw_req, 811, 1).unwrap();
+        assert_eq!(
+            h3_raw.accounting.declared_net_layers,
+            vec![392 * u, 4_368_000, 2_912_000]
+        );
+        let mut h3_rawless = h3_raw.clone();
+        h3_rawless.raw_text.clear();
+        assert!(compute_allin_ev(&mut h3_raw).applied);
+        assert!(compute_allin_ev(&mut h3_rawless).applied);
+        for i in 0..h3_raw.players.len() {
+            assert_eq!(
+                h3_raw.players[i].rec.ev_net_units,
+                h3_rawless.players[i].rec.ev_net_units,
+                "3-layer PartialNet raw vs rawless EV parity at seat {i}"
+            );
+        }
+
+        // 3) Single-layer $3.89 on $4.00 pot / $0.10 rake -> ConflictingMainPot
+        let r_ev = vec![
+            RawEvent::simple(1, Street::Preflop, ActionKind::PostSb, 10_000),
+            RawEvent::simple(2, Street::Preflop, ActionKind::PostBb, 20_000),
+            RawEvent {
+                actor_seat: 1,
+                street: Street::Preflop,
+                action: ActionKind::Call,
+                amount: 10_000,
+                is_raise_to: false,
+                is_allin_marked: true,
+                board_idx: 0,
+                time_ms: 0,
+                synthesized: false,
+            },
+            RawEvent::simple(1, Street::Showdown, ActionKind::Collect, 39_000),
+        ];
+        let r_st = vec![
+            RawSeat {
+                seat_no: 1,
+                player_name: "H1".into(),
+                starting_stack: 20_000,
+                bounty: 0,
+                hole_cards: HoleCards::parse_tokens("As Ac"),
+                is_hero: true,
+                is_sitting_out: false,
+                showed_hand: true,
+                mucked_hand: false,
+            },
+            RawSeat {
+                seat_no: 2,
+                player_name: "V2".into(),
+                starting_stack: 20_000,
+                bounty: 0,
+                hole_cards: HoleCards::parse_tokens("Qc Qd"),
+                is_hero: false,
+                is_sitting_out: false,
+                showed_hand: true,
+                mucked_hand: false,
+            },
+        ];
+        let mut single_ok = make_4(
+            "*** SUMMARY ***\nTotal pot $4.00 Main pot $3.90 | Rake $0.10\n".into(),
+            1_000,
+            r_ev,
+            r_st,
+        );
+        single_ok.total_pot_reported = Some(40_000);
+        let mut h_389 = canonicalize_and_verify(single_ok, 812, 1).unwrap();
+        h_389.raw_text = "*** SUMMARY ***\nTotal pot $4.00 Main pot $3.89 | Rake $0.10\n".into();
+        let res_389 = compute_allin_ev(&mut h_389);
+        assert_eq!(res_389.method, EvMethod::ConflictingMainPot);
+    }
+
+    #[test]
+    fn r8_p2_04_eleven_way_too_many_players_vs_not_allin() {
+        let hole_strs = [
+            "2s 3s", "2h 3h", "2d 3d", "4c 5c", "4h 5h", "4d 5d", "6c 6s", "6h 6d", "7c 7s",
+            "8c 8s", "As Ac",
+        ];
+        let u = units_from_f64(1.0);
+        let mut bs = BoardSet::EMPTY;
+        bs.set_board(0, &parse_cards("Ad Kc Qh Jd 9c"));
+
+        let build_11 = |short_11th_allin: bool| {
+            let mut seats = Vec::with_capacity(11);
+            let mut events = Vec::new();
+            for (i, hc) in hole_strs.iter().enumerate() {
+                let s = (i + 1) as u8;
+                let st_stack = if short_11th_allin && i == 10 { 5 * u } else { 100 * u };
+                seats.push(RawSeat {
+                    seat_no: s,
+                    player_name: format!("P{s}"),
+                    starting_stack: st_stack,
+                    bounty: 0,
+                    hole_cards: HoleCards::parse_tokens(hc),
+                    is_hero: i == 0,
+                    is_sitting_out: false,
+                    showed_hand: true,
+                    mucked_hand: false,
+                });
+            }
+            events.push(RawEvent::simple(1, Street::Preflop, ActionKind::PostSb, 5 * u));
+            events.push(RawEvent::simple(2, Street::Preflop, ActionKind::PostBb, 10 * u));
+            for i in 2..11 {
+                let s = (i + 1) as u8;
+                if short_11th_allin && i == 10 {
+                    events.push(RawEvent {
+                        actor_seat: s,
+                        street: Street::Preflop,
+                        action: ActionKind::AllIn,
+                        amount: 5 * u,
+                        is_raise_to: false,
+                        is_allin_marked: true,
+                        board_idx: 0,
+                        time_ms: 0,
+                        synthesized: false,
+                    });
+                } else {
+                    events.push(RawEvent::simple(s, Street::Preflop, ActionKind::Call, 10 * u));
+                }
+            }
+            events.push(RawEvent::simple(1, Street::Preflop, ActionKind::Call, 5 * u));
+            events.push(RawEvent::simple(2, Street::Preflop, ActionKind::Check, 0));
+            let active_post = if short_11th_allin { 10 } else { 11 };
+            for st in [Street::Flop, Street::Turn, Street::River] {
+                for i in 0..active_post {
+                    events.push(RawEvent::simple((i + 1) as u8, st, ActionKind::Check, 0));
+                }
+            }
+            if short_11th_allin {
+                events.push(RawEvent::simple(11, Street::Showdown, ActionKind::Collect, 55 * u));
+                events.push(RawEvent::simple(10, Street::Showdown, ActionKind::Collect, 50 * u));
+            } else {
+                events.push(RawEvent::simple(11, Street::Showdown, ActionKind::Collect, 110 * u));
+            }
+            RawParsedHand {
+                room: Room::PokerStars,
+                room_hand_id: if short_11th_allin { "11way_ai" } else { "11way_chk" }.into(),
+                tournament_id: None,
+                table_name: "11Max".into(),
+                game_type: GameType::Nlh,
+                format: GameFormat::Cash,
+                currency: Currency::Usd,
+                table_max: 11,
+                button_seat: 11,
+                timestamp_utc: 1_797_200_300,
+                sb_units: 5 * u,
+                bb_units: 10 * u,
+                ante_units: 0,
+                straddle_units: 0,
+                buyin_cents: 0,
+                bounty_pool_cents: 0,
+                buyin_currency: Currency::Usd,
+                buyin_known: false,
+                tournament_level: 0,
+                rake_units: 0,
+                splash_fee_units: 0,
+                splash_dropped_units: 0,
+                jackpot_units: 0,
+                cashout_fee_units: 0,
+                total_pot_reported: Some(if short_11th_allin { 105 * u } else { 110 * u }),
+                is_rit: false,
+                is_two_boards: false,
+                is_bomb_pot: false,
+                fixed_short_bb: false,
+                seats,
+                events,
+                boards: bs.clone(),
+                raw_text: String::new(),
+            }
+        };
+
+        let mut h_non_allin = canonicalize_and_verify(build_11(false), 820, 1).unwrap();
+        let res_non = compute_allin_ev(&mut h_non_allin);
+        assert!(!res_non.applied);
+        assert_eq!(res_non.method, EvMethod::NotAllin);
+        assert_eq!(res_non.n_alive, 11);
+        assert_eq!(
+            h_non_allin.hand_rec.flags & hand_flags::ALLIN_EV_TOO_MANY_PLAYERS,
+            0
+        );
+
+        let mut h_allin = canonicalize_and_verify(build_11(true), 821, 1).unwrap();
+        let res_allin = compute_allin_ev(&mut h_allin);
+        assert!(!res_allin.applied);
+        assert_eq!(res_allin.method, EvMethod::TooManyPlayers);
+        assert_eq!(res_allin.n_alive, 11);
+        assert_ne!(
+            h_allin.hand_rec.flags & hand_flags::ALLIN_EV_TOO_MANY_PLAYERS,
+            0,
+            "R9-P2-01: compute_allin_ev_in_place must set ALLIN_EV_TOO_MANY_PLAYERS"
+        );
+    }
+
+    #[test]
+    fn r9_p1_04_and_r9_p2_01_partial_net_parity_and_flag_reset() {
+        let u = units_from_f64(1.0);
+        let mut bs = BoardSet::EMPTY;
+        bs.set_board(0, &parse_cards("2c 7d 9h Js 4s"));
+        let raw_txt = "S1: collected $55.00 from main pot\n\
+                       S2: collected $135.00 from side pot\n\
+                       *** SUMMARY ***\n\
+                       Total pot $200.00 | Main pot $55.00 | Rake $10.00\n";
+        let raw = RawParsedHand {
+            room: Room::PokerStars,
+            room_hand_id: "r9_p1_04_partial".into(),
+            tournament_id: None,
+            table_name: "PartNet".into(),
+            game_type: GameType::Nlh,
+            format: GameFormat::Cash,
+            currency: Currency::Usd,
+            table_max: 6,
+            button_seat: 1,
+            timestamp_utc: 1_797_200_400,
+            sb_units: u,
+            bb_units: 2 * u,
+            ante_units: 0,
+            straddle_units: 0,
+            buyin_cents: 0,
+            bounty_pool_cents: 0,
+            buyin_currency: Currency::Usd,
+            buyin_known: false,
+            tournament_level: 0,
+            rake_units: 10 * u,
+            splash_fee_units: 0,
+            splash_dropped_units: 0,
+            jackpot_units: 0,
+            cashout_fee_units: 0,
+            total_pot_reported: Some(200 * u),
+            is_rit: false,
+            is_two_boards: false,
+            is_bomb_pot: false,
+            fixed_short_bb: false,
+            seats: vec![
+                RawSeat {
+                    seat_no: 1,
+                    player_name: "S1".into(),
+                    starting_stack: 20 * u,
+                    bounty: 0,
+                    hole_cards: HoleCards::parse_tokens("9c 9s"),
+                    is_hero: true,
+                    is_sitting_out: false,
+                    showed_hand: true,
+                    mucked_hand: false,
+                },
+                RawSeat {
+                    seat_no: 2,
+                    player_name: "S2".into(),
+                    starting_stack: 90 * u,
+                    bounty: 0,
+                    hole_cards: HoleCards::parse_tokens("Ah Ad"),
+                    is_hero: false,
+                    is_sitting_out: false,
+                    showed_hand: true,
+                    mucked_hand: false,
+                },
+                RawSeat {
+                    seat_no: 3,
+                    player_name: "S3".into(),
+                    starting_stack: 90 * u,
+                    bounty: 0,
+                    hole_cards: HoleCards::parse_tokens("Kh Kd"),
+                    is_hero: false,
+                    is_sitting_out: false,
+                    showed_hand: true,
+                    mucked_hand: false,
+                },
+            ],
+            events: vec![
+                RawEvent {
+                    actor_seat: 1,
+                    street: Street::Preflop,
+                    action: ActionKind::AllIn,
+                    amount: 20 * u,
+                    is_raise_to: false,
+                    is_allin_marked: true,
+                    board_idx: 0,
+                    time_ms: 0,
+                    synthesized: false,
+                },
+                RawEvent {
+                    actor_seat: 2,
+                    street: Street::Preflop,
+                    action: ActionKind::AllIn,
+                    amount: 90 * u,
+                    is_raise_to: false,
+                    is_allin_marked: true,
+                    board_idx: 0,
+                    time_ms: 0,
+                    synthesized: false,
+                },
+                RawEvent {
+                    actor_seat: 3,
+                    street: Street::Preflop,
+                    action: ActionKind::AllIn,
+                    amount: 90 * u,
+                    is_raise_to: false,
+                    is_allin_marked: true,
+                    board_idx: 0,
+                    time_ms: 0,
+                    synthesized: false,
+                },
+                RawEvent::simple(1, Street::Showdown, ActionKind::Collect, 55 * u),
+                RawEvent::simple(2, Street::Showdown, ActionKind::Collect, 135 * u),
+            ],
+            boards: bs,
+            raw_text: raw_txt.into(),
+        };
+        let mut h_raw = canonicalize_and_verify(raw, 822, 1).expect("canonicalize partial net");
+        assert_eq!(h_raw.accounting.declared_net_layers, vec![55 * u, 135 * u]);
+        let mut h_rawless = h_raw.clone();
+        h_rawless.raw_text.clear();
+
+        let r_raw = compute_allin_ev(&mut h_raw);
+        let r_rawless = compute_allin_ev(&mut h_rawless);
+        assert!(r_raw.applied && r_rawless.applied);
+        assert_eq!(r_raw.method, r_rawless.method);
+        for (a, b) in h_raw.players.iter().zip(h_rawless.players.iter()) {
+            assert_eq!(
+                a.rec.ev_net_units, b.rec.ev_net_units,
+                "R9-P1-04: raw vs rawless EV mismatch on seat {}",
+                a.rec.seat_no
+            );
+        }
+
+        // R9-P2-01: pre-existing ALLIN_EV_TOO_MANY_PLAYERS clears when recomputed on normal hand
+        h_rawless.hand_rec.flags |= hand_flags::ALLIN_EV_TOO_MANY_PLAYERS;
+        let _ = compute_allin_ev_in_place(&mut h_rawless);
+        assert_eq!(
+            h_rawless.hand_rec.flags & hand_flags::ALLIN_EV_TOO_MANY_PLAYERS,
+            0,
+            "recompute on 3-way hand must clear ALLIN_EV_TOO_MANY_PLAYERS"
+        );
+    }
+
+    #[test]
+    fn r10_p1_08_partial_net_tied_three_layer_ev_parity() {
+        let u = units_from_f64(1.0); // 10_000 units = $1.00
+        let mut bs = BoardSet::EMPTY;
+        bs.set_board(0, &parse_cards("As Ks Qh 8d 6c"));
+        let raw_txt = "P1 collected $3.90 from main pot\n\
+                       P2 collected $1.30 from side pot\n\
+                       P3 collected $3.30 from pot\n\
+                       *** SUMMARY ***\n\
+                       Total pot $9.00 Main pot $3.90. | Rake $0.50\n";
+        let raw = RawParsedHand {
+            room: Room::PokerStars,
+            room_hand_id: "r10_p1_08_three_layer_tie".into(),
+            tournament_id: None,
+            table_name: "ThreeLayerTie".into(),
+            game_type: GameType::Nlh,
+            format: GameFormat::Cash,
+            currency: Currency::Usd,
+            table_max: 6,
+            button_seat: 1,
+            timestamp_utc: 1_797_200_500,
+            sb_units: 100,
+            bb_units: 200,
+            ante_units: 0,
+            straddle_units: 0,
+            buyin_cents: 0,
+            bounty_pool_cents: 0,
+            buyin_currency: Currency::Usd,
+            buyin_known: false,
+            tournament_level: 0,
+            rake_units: 5_000,
+            splash_fee_units: 0,
+            splash_dropped_units: 0,
+            jackpot_units: 0,
+            cashout_fee_units: 0,
+            total_pot_reported: Some(90_000),
+            is_rit: false,
+            is_two_boards: false,
+            is_bomb_pot: false,
+            fixed_short_bb: false,
+            seats: vec![
+                RawSeat {
+                    seat_no: 1,
+                    player_name: "P1".into(),
+                    starting_stack: 10_000,
+                    bounty: 0,
+                    hole_cards: HoleCards::parse_tokens("Ah Ad"),
+                    is_hero: true,
+                    is_sitting_out: false,
+                    showed_hand: true,
+                    mucked_hand: false,
+                },
+                RawSeat {
+                    seat_no: 2,
+                    player_name: "P2".into(),
+                    starting_stack: 25_000,
+                    bounty: 0,
+                    hole_cards: HoleCards::parse_tokens("Kc Qc"),
+                    is_hero: false,
+                    is_sitting_out: false,
+                    showed_hand: true,
+                    mucked_hand: false,
+                },
+                RawSeat {
+                    seat_no: 3,
+                    player_name: "P3".into(),
+                    starting_stack: 45_000,
+                    bounty: 0,
+                    hole_cards: HoleCards::parse_tokens("Kd Qd"),
+                    is_hero: false,
+                    is_sitting_out: false,
+                    showed_hand: true,
+                    mucked_hand: false,
+                },
+                RawSeat {
+                    seat_no: 4,
+                    player_name: "P4".into(),
+                    starting_stack: 10_000,
+                    bounty: 0,
+                    hole_cards: HoleCards::parse_tokens("7d 4c"),
+                    is_hero: false,
+                    is_sitting_out: false,
+                    showed_hand: true,
+                    mucked_hand: false,
+                },
+            ],
+            events: vec![
+                RawEvent {
+                    actor_seat: 1,
+                    street: Street::Flop,
+                    action: ActionKind::AllIn,
+                    amount: 10_000,
+                    is_raise_to: false,
+                    is_allin_marked: true,
+                    board_idx: 0,
+                    time_ms: 0,
+                    synthesized: false,
+                },
+                RawEvent {
+                    actor_seat: 4,
+                    street: Street::Flop,
+                    action: ActionKind::AllIn,
+                    amount: 10_000,
+                    is_raise_to: false,
+                    is_allin_marked: true,
+                    board_idx: 0,
+                    time_ms: 0,
+                    synthesized: false,
+                },
+                RawEvent {
+                    actor_seat: 2,
+                    street: Street::Flop,
+                    action: ActionKind::AllIn,
+                    amount: 25_000,
+                    is_raise_to: false,
+                    is_allin_marked: true,
+                    board_idx: 0,
+                    time_ms: 0,
+                    synthesized: false,
+                },
+                RawEvent {
+                    actor_seat: 3,
+                    street: Street::Flop,
+                    action: ActionKind::AllIn,
+                    amount: 45_000,
+                    is_raise_to: false,
+                    is_allin_marked: true,
+                    board_idx: 0,
+                    time_ms: 0,
+                    synthesized: false,
+                },
+                RawEvent::simple(1, Street::Showdown, ActionKind::Collect, 39_000),
+                RawEvent::simple(2, Street::Showdown, ActionKind::Collect, 13_000),
+                RawEvent::simple(3, Street::Showdown, ActionKind::Collect, 33_000),
+            ],
+            boards: bs,
+            raw_text: raw_txt.into(),
+        };
+        let mut h_raw = canonicalize_and_verify(raw, 823, 1).expect("canonicalize R10-P1-08");
+        assert_eq!(h_raw.accounting.declared_net_layers, vec![39_000, 26_000, 20_000]);
+
+        let mut h_rawless = h_raw.clone();
+        h_rawless.raw_text.clear();
+
+        let mut h_reopened = h_raw.clone();
+        h_reopened.accounting.declared_net_layers.clear();
+        for p in &mut h_reopened.players {
+            p.rec.ev_net_units = 0;
+        }
+
+        let r_raw = compute_allin_ev(&mut h_raw);
+        let r_rawless = compute_allin_ev(&mut h_rawless);
+        let r_reopen = compute_allin_ev(&mut h_reopened);
+        assert!(r_raw.applied && r_rawless.applied && r_reopen.applied);
+        assert_eq!(r_raw.method, r_rawless.method);
+        assert_eq!(r_raw.method, r_reopen.method);
+        let layer_nets: Vec<i64> = r_raw.layers.iter().map(|l| l.net_units.round() as i64).collect();
+        assert_eq!(layer_nets, vec![39_000, 26_000, 20_000]);
+        assert_eq!(r_raw.layers, r_rawless.layers);
+        assert_eq!(r_raw.layers, r_reopen.layers);
+        for i in 0..4 {
+            assert_eq!(
+                h_raw.players[i].rec.ev_net_units,
+                h_rawless.players[i].rec.ev_net_units,
+                "R10-P1-08 raw vs rawless EV mismatch on seat {}",
+                i + 1
+            );
+            assert_eq!(
+                h_raw.players[i].rec.ev_net_units,
+                h_reopened.players[i].rec.ev_net_units,
+                "R10-P1-08 raw vs reopened EV mismatch on seat {}",
+                i + 1
+            );
+        }
+        let _ = u;
+    }
+
+    #[test]
+    fn v5109_clubgg_pot_idx_net_layers_allin_ev() {
+        let u = units_from_f64(1.0); // 10_000 units = $1.00
+        let mut bs = BoardSet::EMPTY;
+        bs.set_board(0, &parse_cards("Kh 4c Jd 5h 7s"));
+        let raw_txt = "*** SUMMARY ***\n\
+                       Total pot:210.40 Rake:5.00 Pot Count:2 Bad Beat Jackpot fee:0.25\n\
+                       Pot Idx 0 - Pot:96.80 Rake:2.31 Bad Beat Jackpot fee:0.25\n\
+                       Pot Idx 1 - Pot:113.60 Rake:2.69\n";
+        let mk_fold_seat = |seat_no: u8, name: &str| RawSeat {
+            seat_no,
+            player_name: name.into(),
+            starting_stack: 100 * u,
+            bounty: 0,
+            hole_cards: HoleCards::EMPTY,
+            is_hero: false,
+            is_sitting_out: false,
+            showed_hand: false,
+            mucked_hand: false,
+        };
+        let rto = |actor_seat: u8, amount: pd_model::Units| RawEvent {
+            actor_seat,
+            street: Street::Preflop,
+            action: ActionKind::Raise,
+            amount,
+            is_raise_to: true,
+            is_allin_marked: false,
+            board_idx: 0,
+            time_ms: 0,
+            synthesized: false,
+        };
+        let raw = RawParsedHand {
+            room: Room::ClubGG,
+            room_hand_id: "9300002".into(),
+            tournament_id: None,
+            table_name: "TestPLO5".into(),
+            game_type: GameType::Plo5,
+            format: GameFormat::Cash,
+            currency: Currency::Usd,
+            table_max: 6,
+            button_seat: 4,
+            timestamp_utc: 1_797_200_600,
+            sb_units: 5_000,
+            bb_units: 10_000,
+            ante_units: 2_000,
+            straddle_units: 0,
+            buyin_cents: 0,
+            bounty_pool_cents: 0,
+            buyin_currency: Currency::Usd,
+            buyin_known: false,
+            tournament_level: 0,
+            rake_units: 50_000,
+            splash_fee_units: 0,
+            splash_dropped_units: 0,
+            jackpot_units: 2_500,
+            cashout_fee_units: 0,
+            total_pot_reported: Some(2_104_000),
+            is_rit: false,
+            is_two_boards: false,
+            is_bomb_pot: false,
+            fixed_short_bb: false,
+            seats: vec![
+                RawSeat {
+                    seat_no: 1,
+                    player_name: "CgP1".into(),
+                    starting_stack: 3_145_500,
+                    bounty: 0,
+                    hole_cards: HoleCards::parse_tokens("As Ad 8s 7d 3c"),
+                    is_hero: false,
+                    is_sitting_out: false,
+                    showed_hand: true,
+                    mucked_hand: false,
+                },
+                mk_fold_seat(2, "CgP2"),
+                mk_fold_seat(3, "CgP3"),
+                RawSeat {
+                    seat_no: 4,
+                    player_name: "CgP4".into(),
+                    starting_stack: 319_000,
+                    bounty: 0,
+                    hole_cards: HoleCards::parse_tokens("Jc 9h 8d 5s 5c"),
+                    is_hero: true,
+                    is_sitting_out: false,
+                    showed_hand: true,
+                    mucked_hand: false,
+                },
+                mk_fold_seat(5, "CgP5"),
+                RawSeat {
+                    seat_no: 6,
+                    player_name: "CgP6".into(),
+                    starting_stack: 887_000,
+                    bounty: 0,
+                    hole_cards: HoleCards::parse_tokens("Ah Ac Qs 6d 2h"),
+                    is_hero: false,
+                    is_sitting_out: false,
+                    showed_hand: true,
+                    mucked_hand: false,
+                },
+            ],
+            events: vec![
+                RawEvent::simple(5, Street::Preflop, ActionKind::PostAnte, 2_000),
+                RawEvent::simple(6, Street::Preflop, ActionKind::PostAnte, 2_000),
+                RawEvent::simple(1, Street::Preflop, ActionKind::PostAnte, 2_000),
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostAnte, 2_000),
+                RawEvent::simple(3, Street::Preflop, ActionKind::PostAnte, 2_000),
+                RawEvent::simple(4, Street::Preflop, ActionKind::PostAnte, 2_000),
+                RawEvent::simple(5, Street::Preflop, ActionKind::PostSb, 5_000),
+                RawEvent::simple(6, Street::Preflop, ActionKind::PostBb, 10_000),
+                rto(1, 47_000),
+                RawEvent::simple(2, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(3, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(4, Street::Preflop, ActionKind::Call, 47_000),
+                RawEvent::simple(5, Street::Preflop, ActionKind::Fold, 0),
+                rto(6, 205_000),
+                rto(1, 679_000),
+                RawEvent {
+                    actor_seat: 4,
+                    street: Street::Preflop,
+                    action: ActionKind::AllIn,
+                    amount: 270_000,
+                    is_raise_to: false,
+                    is_allin_marked: true,
+                    board_idx: 0,
+                    time_ms: 0,
+                    synthesized: false,
+                },
+                RawEvent {
+                    actor_seat: 6,
+                    street: Street::Preflop,
+                    action: ActionKind::AllIn,
+                    amount: 680_000,
+                    is_raise_to: false,
+                    is_allin_marked: true,
+                    board_idx: 0,
+                    time_ms: 0,
+                    synthesized: false,
+                },
+                RawEvent::simple(1, Street::Preflop, ActionKind::Call, 206_000),
+                // Nets match ClubGG Pot Idx 0 ($94.24) and Pot Idx 1 ($110.91 = 55.46 + 55.45)
+                RawEvent::simple(4, Street::Showdown, ActionKind::Collect, 942_400),
+                RawEvent::simple(1, Street::Showdown, ActionKind::Collect, 554_500),
+                RawEvent::simple(6, Street::Showdown, ActionKind::Collect, 554_600),
+            ],
+            boards: bs,
+            raw_text: raw_txt.into(),
+        };
+        let mut h_raw = canonicalize_and_verify(raw, 930_002, 1).expect("canonicalize ClubGG PLO5");
+        assert_eq!(h_raw.accounting.declared_net_layers, vec![942_400, 1_109_100]);
+
+        let mut h_reopen = h_raw.clone();
+        h_reopen.accounting.declared_net_layers.clear();
+        for p in &mut h_reopen.players {
+            p.rec.ev_net_units = 0;
+        }
+
+        let r_raw = compute_allin_ev(&mut h_raw);
+        let r_reopen = compute_allin_ev(&mut h_reopen);
+        assert!(r_raw.applied && r_reopen.applied);
+        let layer_nets: Vec<i64> = r_raw.layers.iter().map(|l| l.net_units.round() as i64).collect();
+        assert_eq!(layer_nets, vec![942_400, 1_109_100]);
+        assert_eq!(r_raw.layers, r_reopen.layers);
+        for (i, (pr, po)) in h_raw.players.iter().zip(h_reopen.players.iter()).enumerate() {
+            assert_eq!(pr.rec.ev_net_units, po.rec.ev_net_units, "seat {i} EV mismatch");
+        }
     }
 }

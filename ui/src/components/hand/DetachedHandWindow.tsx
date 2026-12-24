@@ -1,10 +1,11 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AlertTriangle, ChevronLeft, ChevronRight, Eye, EyeOff, Pin, PinOff } from 'lucide-react';
-import { api } from '../../api/client';
-import type { HandDetailResponse } from '../../api/types';
+import { AlertTriangle, ChevronLeft, ChevronRight, Eye, EyeOff, Pin, PinOff, Star } from 'lucide-react';
+import { ApiError, api } from '../../api/client';
+import type { HandBookmarkDto, HandDetailResponse } from '../../api/types';
 import { useI18n } from '../../i18n';
 import { initAppZoom } from '../../utils/appZoom';
-import { cleanPath, fileBasename, isTournamentFormatKey } from '../../utils/format';
+import { notifyBookmarksChanged, subscribeBookmarksChanged } from '../../utils/bookmarkSync';
+import { cleanPath, fileBasename, fmtInt, isTournamentFormatKey } from '../../utils/format';
 import { hydrateUiPrefsFromServer } from '../../utils/uiPrefs';
 import type { HandViewerMode } from './HandViewerModal';
 import { PlainHandCard } from './PlainHandCard';
@@ -22,7 +23,10 @@ function normalizeDbPath(p: string | null | undefined): string {
 export async function detachHandToWindow(opts: {
   handUid: number;
   targetPlayerId?: number | null;
+  aliasId?: number | null;
   handList?: number[];
+  handTargets?: (number | null)[];
+  handAliases?: (number | null)[];
   mode?: HandViewerMode;
   unitMode?: 'bb' | 'cash';
   maskNames?: boolean;
@@ -34,7 +38,10 @@ export async function detachHandToWindow(opts: {
     const res = await api.openHandWindow({
       hand_uid: opts.handUid,
       target_player_id: opts.targetPlayerId ?? null,
+      alias_id: opts.aliasId ?? null,
       hand_list: opts.handList ?? [],
+      hand_targets: opts.handTargets ?? [],
+      hand_aliases: opts.handAliases ?? [],
       mode,
       unit: opts.unitMode ?? 'bb',
       mask: Boolean(opts.maskNames),
@@ -59,6 +66,12 @@ export async function detachHandToWindow(opts: {
   }
 }
 
+interface DetachedHandEntry {
+  uid: number;
+  targetPlayerId: number | null;
+  aliasId: number | null;
+}
+
 function parseInitialParams() {
   const sp = new URLSearchParams(window.location.search);
   const handUidRaw = Number(sp.get('hand_uid') ?? '0');
@@ -66,6 +79,9 @@ function parseInitialParams() {
   const targetRaw = sp.get('target');
   const targetNum = targetRaw != null && targetRaw !== '' ? Number(targetRaw) : NaN;
   const targetPlayerId = Number.isFinite(targetNum) && targetNum > 0 ? targetNum : null;
+  const aliasRaw = sp.get('alias_id');
+  const aliasNum = aliasRaw != null && aliasRaw !== '' ? Number(aliasRaw) : NaN;
+  const aliasId = Number.isFinite(aliasNum) && aliasNum > 0 ? aliasNum : null;
   const winIdRaw = sp.get('win_id');
   const winIdNum = winIdRaw != null && winIdRaw !== '' ? Number(winIdRaw) : NaN;
   const windowId = Number.isFinite(winIdNum) && winIdNum > 0 ? winIdNum : null;
@@ -83,29 +99,64 @@ function parseInitialParams() {
   const savedModes = new Set<HandViewerMode>(savedModesRaw);
   if (hasSavedSize) savedModes.add(initialMode);
   const handsCsv = sp.get('hands') || '';
-  const handList: number[] = [];
-  const seen = new Set<number>();
-  for (const part of handsCsv.split(',')) {
+  const rawHands = handsCsv.split(',');
+  const hasPerHandTargetsRaw = sp.has('hand_targets');
+  const rawTargets = hasPerHandTargetsRaw ? (sp.get('hand_targets') || '').split(',') : [];
+  const hasPerHandTargets = hasPerHandTargetsRaw && rawTargets.length === rawHands.length;
+  const hasPerHandAliasesRaw = sp.has('hand_aliases');
+  const rawAliases = hasPerHandAliasesRaw ? (sp.get('hand_aliases') || '').split(',') : [];
+  const hasPerHandAliases = hasPerHandAliasesRaw && rawAliases.length === rawHands.length;
+  const parseOptPosId = (raw: string | undefined): number | null => {
+    const s = (raw ?? '').trim();
+    if (!s) return null;
+    const n = Number(s);
+    return Number.isFinite(n) && n > 0 ? n : null;
+  };
+  const handEntries: DetachedHandEntry[] = [];
+  const seenKeys = new Set<string>();
+  rawHands.forEach((part, idx) => {
     const n = Number(part.trim());
-    if (Number.isFinite(n) && n > 0 && !seen.has(n)) {
-      seen.add(n);
-      handList.push(n);
+    if (!Number.isFinite(n) || n <= 0) return;
+    const tPid = hasPerHandTargets ? parseOptPosId(rawTargets[idx]) : targetPlayerId;
+    const aId = hasPerHandAliases ? parseOptPosId(rawAliases[idx]) : aliasId;
+    const compositeKey = `${n}:${tPid ?? ''}:${aId ?? ''}`;
+    if (seenKeys.has(compositeKey)) return;
+    seenKeys.add(compositeKey);
+    handEntries.push({ uid: n, targetPlayerId: tPid, aliasId: aId });
+  });
+  let initialIndex = -1;
+  if (handUid != null) {
+    initialIndex = handEntries.findIndex(
+      (e) =>
+        e.uid === handUid &&
+        e.targetPlayerId === targetPlayerId &&
+        (aliasId == null || e.aliasId === aliasId)
+    );
+    if (initialIndex < 0) {
+      initialIndex = handEntries.findIndex(
+        (e) => e.uid === handUid && e.targetPlayerId === targetPlayerId
+      );
     }
-  }
-  if (handUid != null && !seen.has(handUid)) {
-    handList.unshift(handUid);
+    if (initialIndex < 0) {
+      handEntries.unshift({ uid: handUid, targetPlayerId, aliasId });
+      initialIndex = 0;
+    }
+  } else if (handEntries.length > 0) {
+    initialIndex = 0;
   }
   const dbPath = sp.get('db_path')?.trim() || null;
   return {
     handUid,
     targetPlayerId,
+    aliasId,
     windowId,
     initialMode,
     initialUnit,
     initialMask,
     hasSavedSize,
     savedModes,
-    handList,
+    handEntries,
+    initialIndex,
     dbPath,
   };
 }
@@ -114,7 +165,10 @@ export const DetachedHandWindow: React.FC = () => {
   const { tr } = useI18n();
   const initial = useMemo(() => parseInitialParams(), []);
 
-  const [handUid, setHandUid] = useState<number | null>(initial.handUid);
+  const [entryIdx, setEntryIdx] = useState<number>(initial.initialIndex);
+  const activeEntry =
+    entryIdx >= 0 && entryIdx < initial.handEntries.length ? initial.handEntries[entryIdx] : null;
+  const handUid = activeEntry?.uid ?? initial.handUid;
   const [mode, setMode] = useState<HandViewerMode>(initial.initialMode);
   const [unitMode, setUnitMode] = useState<'bb' | 'cash'>(initial.initialUnit);
   const [maskNames, setMaskNames] = useState<boolean>(initial.initialMask);
@@ -124,6 +178,13 @@ export const DetachedHandWindow: React.FC = () => {
   const [error, setError] = useState<string | null>(null);
   const [stepIdx, setStepIdx] = useState(0);
   const [healthDbPath, setHealthDbPath] = useState<string | null>(initial.dbPath);
+  const [healthDbUuid, setHealthDbUuid] = useState<string | null>(null);
+  const [anchorDbUuid, setAnchorDbUuid] = useState<string | null>(null);
+  const anchorDbUuidRef = useRef<string | null>(null);
+  const [starredMap, setStarredMap] = useState<Map<number, HandBookmarkDto>>(() => new Map());
+  const starredMapRef = useRef(starredMap);
+  starredMapRef.current = starredMap;
+  const starredSeqRef = useRef(0);
   const [toast, setToast] = useState<{ tone: 'info' | 'good' | 'bad'; msg: string } | null>(null);
   const rootRef = useRef<HTMLDivElement | null>(null);
   const modeRef = useRef<HandViewerMode>(initial.initialMode);
@@ -155,16 +216,31 @@ export const DetachedHandWindow: React.FC = () => {
     };
   }, []);
 
+  const syncHealthSnapshot = useCallback(async () => {
+    try {
+      const h = await api.health();
+      setHealthDbPath(h.active_db_path);
+      const nextUuid = h.active_db_uuid ?? null;
+      setHealthDbUuid(nextUuid);
+      if (!anchorDbUuidRef.current && nextUuid) {
+        const orig = normalizeDbPath(initial.dbPath);
+        const cur = normalizeDbPath(h.active_db_path);
+        if (!orig || !cur || orig === cur) {
+          anchorDbUuidRef.current = nextUuid;
+          setAnchorDbUuid(nextUuid);
+        }
+      }
+      return h;
+    } catch {
+      return null;
+    }
+  }, [initial.dbPath]);
+
   useEffect(() => {
-    if (!initial.dbPath) return;
     let alive = true;
     const poll = () => {
-      void api
-        .health()
-        .then((h) => {
-          if (alive) setHealthDbPath(h.active_db_path);
-        })
-        .catch(() => {});
+      if (!alive) return;
+      void syncHealthSnapshot();
     };
     poll();
     const timer = window.setInterval(poll, 15_000);
@@ -172,13 +248,19 @@ export const DetachedHandWindow: React.FC = () => {
       alive = false;
       window.clearInterval(timer);
     };
-  }, [initial.dbPath]);
+  }, [syncHealthSnapshot]);
 
   const dbMismatch = useMemo(() => {
     const orig = normalizeDbPath(initial.dbPath);
     const cur = normalizeDbPath(healthDbPath);
-    return Boolean(orig && cur && orig !== cur);
-  }, [initial.dbPath, healthDbPath]);
+    if (orig && cur && orig !== cur) return true;
+    const handOrAnchorUuid = hand?.db_uuid ?? anchorDbUuid;
+    if (handOrAnchorUuid && healthDbUuid && handOrAnchorUuid !== healthDbUuid) return true;
+    if (hand?.db_uuid && anchorDbUuid && hand.db_uuid !== anchorDbUuid) return true;
+    return false;
+  }, [initial.dbPath, healthDbPath, anchorDbUuid, healthDbUuid, hand?.db_uuid]);
+  const dbMismatchRef = useRef(dbMismatch);
+  dbMismatchRef.current = dbMismatch;
 
   // Detect manual user window resize per view mode so auto-fit never fights user's preferred dimensions
   useEffect(() => {
@@ -236,6 +318,44 @@ export const DetachedHandWindow: React.FC = () => {
     setToast({ tone, msg });
   }, []);
 
+  const refreshStarredIds = useCallback(async () => {
+    if (dbMismatchRef.current) return;
+    const seq = ++starredSeqRef.current;
+    try {
+      const res = await api.listStarredHandIds();
+      if (starredSeqRef.current !== seq || dbMismatchRef.current) return;
+      const next = new Map<number, HandBookmarkDto>();
+      for (const item of res.items) next.set(item.hand_uid, item);
+      setStarredMap(next);
+    } catch {
+      // ignore transient bookmark load error in detached window
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!dbMismatch) {
+      void refreshStarredIds();
+    }
+  }, [refreshStarredIds, healthDbPath, healthDbUuid, dbMismatch]);
+
+  useEffect(
+    () =>
+      subscribeBookmarksChanged(() => {
+        void syncHealthSnapshot().then((h) => {
+          const orig = normalizeDbPath(initial.dbPath);
+          const cur = normalizeDbPath(h?.active_db_path);
+          const pathChanged = Boolean(orig && cur && orig !== cur);
+          const uuidChanged = Boolean(
+            anchorDbUuidRef.current && h?.active_db_uuid && anchorDbUuidRef.current !== h.active_db_uuid
+          );
+          if (!pathChanged && !uuidChanged && !dbMismatchRef.current) {
+            void refreshStarredIds();
+          }
+        });
+      }),
+    [initial.dbPath, refreshStarredIds, syncHealthSnapshot]
+  );
+
   useEffect(() => {
     if (!toast) return;
     const t = window.setTimeout(() => setToast(null), 2200);
@@ -252,6 +372,116 @@ export const DetachedHandWindow: React.FC = () => {
   trRef.current = tr;
   useEffect(() => initAppZoom(), []);
 
+  const activeTargetPlayerId = activeEntry ? activeEntry.targetPlayerId : initial.targetPlayerId;
+
+  const isStarred = handUid != null && starredMap.has(handUid);
+  const currentHandLoaded = Boolean(
+    handUid != null && hand && hand.hand_uid === handUid && !loading && !dbMismatch
+  );
+
+  const toggleStar = useCallback(async () => {
+    if (handUid == null || !hand || hand.hand_uid !== handUid || loading) return;
+    if (dbMismatchRef.current) {
+      notify(
+        'bad',
+        trRef.current(
+          'Основное окно переключилось на другую базу — откройте раздачу заново из активной базы',
+          'Main window switched databases — reopen this hand from the active database'
+        )
+      );
+      return;
+    }
+    const expectedDbUuid = hand.db_uuid ?? anchorDbUuidRef.current ?? null;
+    const existing = starredMapRef.current.get(handUid);
+    if (existing) {
+      setStarredMap((prev) => {
+        const next = new Map(prev);
+        next.delete(handUid);
+        return next;
+      });
+      try {
+        const res = await api.deleteStarredHand(handUid, expectedDbUuid);
+        notifyBookmarksChanged(healthDbPath);
+        void refreshStarredIds();
+        notify(
+          'info',
+          trRef.current(
+            `Раздача #${handUid} снята с избранного (осталось ${fmtInt(res.total_starred)})`,
+            `Removed hand #${handUid} from starred (${fmtInt(res.total_starred)} left)`
+          )
+        );
+      } catch (err: unknown) {
+        setStarredMap((prev) => {
+          const next = new Map(prev);
+          next.set(handUid, existing);
+          return next;
+        });
+        if (err instanceof ApiError && err.status === 409) {
+          void syncHealthSnapshot();
+        }
+        notify(
+          'bad',
+          err instanceof Error
+            ? err.message
+            : trRef.current('Не удалось снять отметку с раздачи', 'Failed to remove star')
+        );
+      }
+      return;
+    }
+
+    const now = Math.floor(Date.now() / 1000);
+    const optimistic: HandBookmarkDto = {
+      hand_uid: handUid,
+      target_player_id: activeTargetPlayerId ?? null,
+      note: '',
+      folder_id: null,
+      folder_name: null,
+      created_at: now,
+      updated_at: now,
+    };
+    setStarredMap((prev) => {
+      const next = new Map(prev);
+      next.set(handUid, optimistic);
+      return next;
+    });
+    try {
+      const res = await api.upsertStarredHand(handUid, {
+        target_player_id: activeTargetPlayerId ?? null,
+        expected_db_uuid: expectedDbUuid,
+      });
+      setStarredMap((prev) => {
+        const next = new Map(prev);
+        next.set(handUid, res.bookmark);
+        return next;
+      });
+      notifyBookmarksChanged(healthDbPath);
+      void refreshStarredIds();
+      notify(
+        'good',
+        trRef.current(
+          `Раздача #${handUid} сохранена в ★ Избранные (${fmtInt(res.total_starred)})`,
+          `Saved hand #${handUid} to ★ Starred (${fmtInt(res.total_starred)})`
+        )
+      );
+    } catch (err: unknown) {
+      setStarredMap((prev) => {
+        const next = new Map(prev);
+        next.delete(handUid);
+        return next;
+      });
+      if (err instanceof ApiError && err.status === 409) {
+        void syncHealthSnapshot();
+      }
+      notify(
+        'bad',
+        err instanceof Error
+          ? err.message
+          : trRef.current('Не удалось сохранить раздачу в избранное', 'Failed to save starred hand')
+      );
+    }
+  }, [handUid, hand, loading, activeTargetPlayerId, healthDbPath, notify, refreshStarredIds, syncHealthSnapshot]);
+  const activeAliasId = activeEntry ? activeEntry.aliasId : initial.aliasId;
+
   useEffect(() => {
     if (handUid == null) {
       setHand(null);
@@ -261,9 +491,24 @@ export const DetachedHandWindow: React.FC = () => {
     setLoading(true);
     setError(null);
     api
-      .getHand(handUid, initial.targetPlayerId, ac.signal)
+      .getHand(handUid, activeTargetPlayerId, ac.signal, activeAliasId)
       .then((data) => {
         if (ac.signal.aborted) return;
+        const incomingUuid = data.db_uuid ?? null;
+        if (anchorDbUuidRef.current && incomingUuid && incomingUuid !== anchorDbUuidRef.current) {
+          void syncHealthSnapshot();
+          setError(
+            trRef.current(
+              'Активная база данных была переключена — эта раздача относится к прежней базе.',
+              'Active database changed — this hand window belongs to the previous database.'
+            )
+          );
+          return;
+        }
+        if (!anchorDbUuidRef.current && incomingUuid) {
+          anchorDbUuidRef.current = incomingUuid;
+          setAnchorDbUuid(incomingUuid);
+        }
         setHand(data);
         setStepIdx(getReplayStartStepIdx(data.steps));
       })
@@ -275,20 +520,20 @@ export const DetachedHandWindow: React.FC = () => {
         if (!ac.signal.aborted) setLoading(false);
       });
     return () => ac.abort();
-  }, [handUid, initial.targetPlayerId]);
+  }, [handUid, activeTargetPlayerId, activeAliasId]);
 
-  const idx = handUid != null ? initial.handList.indexOf(handUid) : -1;
-  const hasList = initial.handList.length > 1;
+  const idx = entryIdx;
+  const hasList = initial.handEntries.length > 1;
   const hasPrev = idx > 0;
-  const hasNext = idx >= 0 && idx < initial.handList.length - 1;
+  const hasNext = idx >= 0 && idx < initial.handEntries.length - 1;
 
   const goPrev = useCallback(() => {
-    if (hasPrev) setHandUid(initial.handList[idx - 1]);
-  }, [hasPrev, initial.handList, idx]);
+    if (hasPrev) setEntryIdx((i) => Math.max(0, i - 1));
+  }, [hasPrev]);
 
   const goNext = useCallback(() => {
-    if (hasNext) setHandUid(initial.handList[idx + 1]);
-  }, [hasNext, initial.handList, idx]);
+    if (hasNext) setEntryIdx((i) => Math.min(initial.handEntries.length - 1, i + 1));
+  }, [hasNext, initial.handEntries.length]);
 
   const switchMode = useCallback(
     (nextMode: HandViewerMode) => {
@@ -361,11 +606,14 @@ export const DetachedHandWindow: React.FC = () => {
       } else if (e.key === 'p' || e.key === 'P' || e.key === 'з' || e.key === 'З') {
         e.preventDefault();
         switchMode(mode === 'plain' ? 'table' : mode === 'table' ? 'both' : 'plain');
+      } else if (e.key === 'm' || e.key === 'M' || e.key === 'ь' || e.key === 'Ь') {
+        e.preventDefault();
+        void toggleStar();
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [hand, goPrev, goNext, mode, switchMode]);
+  }, [hand, goPrev, goNext, mode, switchMode, toggleStar]);
 
   return (
     <div className="dh-root" ref={rootRef}>
@@ -384,7 +632,7 @@ export const DetachedHandWindow: React.FC = () => {
                 <ChevronLeft size={14} />
               </button>
               <span className="faint num" style={{ fontSize: 11.5 }}>
-                {idx + 1}/{initial.handList.length}
+                {idx + 1}/{initial.handEntries.length}
               </span>
               <button
                 type="button"
@@ -407,7 +655,11 @@ export const DetachedHandWindow: React.FC = () => {
                   bb
                 </button>
                 <button type="button" aria-pressed={unitMode === 'cash'} onClick={() => setUnitMode('cash')}>
-                  {isTournamentFormatKey(hand?.format) ? tr('Фиш', 'Ch') : (hand?.currency_symbol || '$')}
+                  {isTournamentFormatKey(hand?.format)
+                    ? tr('Фиш', 'Ch')
+                    : hand?.currency === 'other'
+                      ? tr('Деньги', 'Cash')
+                      : hand?.currency_symbol || '$'}
                 </button>
               </div>
               <button
@@ -433,6 +685,29 @@ export const DetachedHandWindow: React.FC = () => {
               {tr('Оба', 'Split')}
             </button>
           </div>
+
+          {handUid != null ? (
+            <button
+              type="button"
+              className={`pd-btn xs ${isStarred ? 'active' : 'ghost'}`}
+              data-testid="dh-star-btn"
+              aria-pressed={isStarred}
+              disabled={!currentHandLoaded}
+              onClick={() => void toggleStar()}
+              title={
+                dbMismatch
+                  ? tr(
+                      'Основное окно переключилось на другую базу — отметка недоступна',
+                      'Main window switched databases — bookmarking disabled'
+                    )
+                  : isStarred
+                    ? tr('Убрать из избранного (M)', 'Remove star (M)')
+                    : tr('В избранное ★ (M)', 'Bookmark hand ★ (M)')
+              }
+            >
+              <Star size={13} fill={isStarred ? 'currentColor' : 'none'} />
+            </button>
+          ) : null}
 
           {initial.windowId != null ? (
             <button
@@ -486,12 +761,13 @@ export const DetachedHandWindow: React.FC = () => {
                 onMaskNamesChange={setMaskNames}
                 showTableMeta={mode === 'table'}
                 showHandActions={mode === 'table'}
+                canBookmark={handUid != null}
                 onNotify={notify}
                 handNav={
                   hasList && idx >= 0
                     ? {
                         index: idx + 1,
-                        total: initial.handList.length,
+                        total: initial.handEntries.length,
                         hasPrev,
                         hasNext,
                         onPrev: goPrev,

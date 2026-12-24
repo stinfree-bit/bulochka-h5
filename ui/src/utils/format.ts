@@ -3,6 +3,41 @@
  * ============================================================================ */
 
 import { getActiveUiLang, type UiLang } from '../i18n';
+import type { BattleRoyaleStage, GameFormat, Room } from '../api/types';
+
+export const ROOM_OPTIONS: Array<{ id: Room; label: string }> = [
+  { id: '888poker', label: '888poker' },
+  { id: 'coinpoker', label: 'CoinPoker' },
+  { id: 'pokerstars', label: 'PokerStars' },
+  { id: 'ggpoker', label: 'GGPoker' },
+  { id: 'wpn', label: 'WPN' },
+  { id: 'winamax', label: 'Winamax' },
+  { id: 'ipoker', label: 'iPoker' },
+  { id: 'wpt', label: 'WPT Global' },
+  { id: 'chico', label: 'Chico' },
+  { id: 'clubgg', label: 'ClubGG' },
+  { id: 'suprema', label: 'Suprema' },
+  { id: 'clawpoker', label: 'ClawPoker' },
+  { id: 'partypoker', label: 'PartyPoker' },
+  { id: 'pppoker', label: 'PPPoker' },
+  { id: 'pokerdom', label: 'Pokerdom' },
+  { id: 'xpoker', label: 'XPoker' },
+  { id: 'vbet', label: 'VBet' },
+];
+
+export const FORMAT_OPTIONS: Array<{ id: GameFormat; label: string }> = [
+  { id: 'cash', label: 'Кэш' },
+  { id: 'mtt', label: 'MTT' },
+  { id: 'pko', label: 'PKO' },
+  { id: 'mystery_bounty', label: 'Mystery' },
+  { id: 'blast_spin', label: 'BLAST/Spin' },
+  { id: 'sng', label: 'SNG' },
+  { id: 'snap_zoom', label: 'Snap/Zoom' },
+  { id: 'allin_or_fold', label: 'AoF' },
+  { id: 'satellite', label: 'Сателлит' },
+  { id: 'flipout', label: 'Flipout' },
+  { id: 'battle_royale', label: 'Battle Royale' },
+];
 
 /** Strips stray NUL bytes from legacy H2N3 XML strings and trims whitespace. */
 export function cleanText(s: string | null | undefined): string {
@@ -41,6 +76,12 @@ export function fmtPct(v: number | null | undefined, decimals = 1): string {
 export function fmtNum(v: number | null | undefined, decimals = 1): string {
   if (v == null || !Number.isFinite(v)) return '--';
   return v.toFixed(decimals);
+}
+
+export function fmtPValue(p: number | null | undefined): string {
+  if (p == null || !Number.isFinite(p)) return '--';
+  if (p < 0.0001) return '<0.0001';
+  return fmtNum(p, 4);
 }
 
 export function fmtInt(v: number | null | undefined, lang: UiLang = getActiveUiLang()): string {
@@ -85,6 +126,7 @@ export function currencySymbol(currency?: string | null): string {
     case 'rub':
       return '₽';
     case 'chips':
+    case 'other':
       return '';
     default:
       return '$';
@@ -96,7 +138,7 @@ export function fmtMoney(v: number | null | undefined, currency = 'usd', lang: U
   const sym = currencySymbol(currency);
   const abs = Math.abs(v);
   const sign = v < 0 ? '−' : '';
-  if (!sym) {
+  if (!sym && currency.toLowerCase() !== 'other') {
     return `${sign}${Math.round(abs).toLocaleString(lang === 'en' ? 'en-US' : 'ru-RU')}`;
   }
   const formatted = abs >= 1000 ? abs.toFixed(0) : abs >= 100 ? abs.toFixed(1) : abs.toFixed(2);
@@ -116,7 +158,7 @@ export function fmtBuyin(
   }
   const amt = (buyinCents ?? 0) / 100;
   const cur = (buyinCurrency || 'usd').toLowerCase();
-  const sym = currencySymbol(cur === 'chips' ? 'usd' : cur) || '$';
+  const sym = cur === 'other' ? '' : currencySymbol(cur === 'chips' ? 'usd' : cur) || '$';
   const fmtAmt = (v: number) =>
     v >= 1000 ? v.toFixed(0) : Number.isInteger(v) ? String(v) : v.toFixed(2);
   const nativeStr = `${sym}${fmtAmt(amt)}`;
@@ -198,6 +240,10 @@ export function roomLabel(room: string): string {
     suprema: 'Suprema',
     clawpoker: 'ClawPoker',
     partypoker: 'PartyPoker',
+    pppoker: 'PPPoker',
+    pokerdom: 'Pokerdom',
+    xpoker: 'XPoker',
+    vbet: 'VBet',
     unknown: getActiveUiLang() === 'en' ? 'Other' : 'Другой',
   };
   return map[key] ?? room;
@@ -219,6 +265,7 @@ export function formatLabel(fmt: string, lang: UiLang = getActiveUiLang()): stri
   const map: Record<string, string> = {
     all_mtt: en ? 'MTT (All)' : 'MTT (все)',
     cash: en ? 'Cash' : 'Кэш',
+    cash_hu: en ? 'Cash HU' : 'Кэш HU',
     mtt: 'Freezeout',
     pko: 'PKO',
     mystery_bounty: 'Mystery',
@@ -288,7 +335,7 @@ export function streetLabelRu(street: string, lang: UiLang = getActiveUiLang()):
 
 export function isCashFormatKey(fmt?: string | null): boolean {
   const f = (fmt || '').toLowerCase();
-  return f === 'cash' || f === 'snap_zoom' || f === 'allin_or_fold';
+  return f === 'cash' || f === 'cash_hu' || f === 'snap_zoom' || f === 'allin_or_fold';
 }
 
 export interface BuyinQuickPreset {
@@ -303,8 +350,8 @@ export interface BuyinQuickPreset {
 export const BUYIN_QUICK_PRESETS: BuyinQuickPreset[] = [
   { key: 'freeroll', ru: 'Фрироллы', en: 'Freerolls', minUsd: '0', maxUsd: '0', unknown: false },
   { key: 'micro', ru: '<$11', en: '<$11', minUsd: '0.01', maxUsd: '10.99', unknown: false },
-  { key: 'low', ru: '$11–$33', en: '$11–$33', minUsd: '11', maxUsd: '33', unknown: false },
-  { key: 'mid', ru: '$33–$109', en: '$33–$109', minUsd: '33', maxUsd: '109', unknown: false },
+  { key: 'low', ru: '$11–<$33', en: '$11–<$33', minUsd: '11', maxUsd: '32.99', unknown: false },
+  { key: 'mid', ru: '$33–<$109', en: '$33–<$109', minUsd: '33', maxUsd: '108.99', unknown: false },
   { key: 'high', ru: '$109+', en: '$109+', minUsd: '109', maxUsd: '', unknown: false },
   { key: 'unknown', ru: 'Неизвестен', en: 'Unknown', minUsd: '', maxUsd: '', unknown: true },
 ];
@@ -345,31 +392,68 @@ export function isTournamentFormatKey(fmt?: string | null): boolean {
   );
 }
 
-export function feltVariantForFormat(format?: string | null): 'standard' | 'pko' | 'mystery' {
+export function battleRoyaleStageForTableMax(
+  tableMax?: number | null
+): BattleRoyaleStage | null {
+  if (tableMax == null || !Number.isFinite(tableMax) || tableMax <= 0) return null;
+  if (tableMax >= 6) return 'mystery_ft';
+  if (tableMax === 5) return 'rush';
+  return 'flipout';
+}
+
+export function feltVariantForFormat(
+  format?: string | null,
+  tableMax?: number | null
+): 'standard' | 'pko' | 'mystery' {
   const f = (format || '').toLowerCase();
-  if (f === 'pko' || f === 'battle_royale') return 'pko';
+  if (f === 'pko') return 'pko';
   if (f === 'mystery_bounty' || f === 'mystery') return 'mystery';
+  if (f === 'battle_royale') {
+    return battleRoyaleStageForTableMax(tableMax) === 'mystery_ft' ? 'mystery' : 'standard';
+  }
   return 'standard';
 }
 
-/** Canonical preflop action order matching H2N / bulochka seat roster order. */
+/** Canonical preflop cut-from-left position order (10-max EP .. BB). */
 const PREFLOP_POS_ORDER: Record<string, number> = {
+  EP: 0,
+  EP1: 1,
   UTG: 1,
+  EP2: 2,
   'UTG+1': 2,
+  UTG1: 2,
+  MP: 3,
   'UTG+2': 3,
-  EP: 3,
+  UTG2: 3,
   LJ: 4,
-  MP: 4,
   MP1: 4,
+  HJ: 5,
   MP2: 5,
-  HJ: 6,
-  CO: 7,
-  BTN: 8,
-  SB: 9,
-  BB: 10,
-  STR: 11,
+  CO: 6,
+  BTN: 7,
+  SB: 8,
+  BB: 9,
+  STR: 10,
   UNK: 99,
 };
+
+/** Normalize legacy UTG/UTG+1/UTG+2 strings into unified EP1/EP2/MP labels for display. */
+export function formatPositionLabel(pos?: string | null): string {
+  const s = (pos || '').trim();
+  if (!s) return '';
+  switch (s.toUpperCase()) {
+    case 'UTG':
+      return 'EP1';
+    case 'UTG+1':
+    case 'UTG1':
+      return 'EP2';
+    case 'UTG+2':
+    case 'UTG2':
+      return 'MP';
+    default:
+      return s;
+  }
+}
 
 export function preflopPositionRank(pos: string): number {
   return PREFLOP_POS_ORDER[(pos || '').toUpperCase()] ?? 50;
@@ -407,4 +491,112 @@ export function computeStatsSummary(values: number[]): {
   }
   const sigma = Math.sqrt(variance / n);
   return { n, sum, mean, min, max, sigma };
+}
+
+/**
+ * Strip leading `#` on numeric H2N3 ID tokens (`#12345`, `#-257761586`) for uniform search matching.
+ */
+export function normalizeStatSearchQuery(raw: string): string {
+  return raw
+    .trim()
+    .split(/\s+/)
+    .map((tok) => (/^#-?\d+$/.test(tok) ? tok.slice(1) : tok))
+    .filter(Boolean)
+    .join(' ')
+    .toLowerCase();
+}
+
+/**
+ * Structural filter equality for comparing computed report snapshots against current header filters.
+ */
+const FILTER_SET_ARRAY_KEYS = new Set([
+  'rooms',
+  'game_types',
+  'game_formats',
+  'positions',
+  'board_texture_all',
+  'board_texture_any',
+  'board_texture_none',
+  'hand_flags_all',
+  'hand_flags_none',
+]);
+
+function normalizeFilterValue(val: unknown, key?: string): unknown {
+  if (val === undefined || val === null || val === false) return undefined;
+  if (Array.isArray(val)) {
+    const items: unknown[] = [];
+    for (const item of val) {
+      const norm = normalizeFilterValue(item);
+      if (norm !== undefined) items.push(norm);
+    }
+    if (items.length === 0) return undefined;
+    if (key && FILTER_SET_ARRAY_KEYS.has(key) && items.every((x) => typeof x === 'string')) {
+      return [...(items as string[])].sort((a, b) => a.localeCompare(b));
+    }
+    return items;
+  }
+  if (typeof val === 'object') {
+    const out: Record<string, unknown> = {};
+    const entries = Object.entries(val as Record<string, unknown>).sort(([a], [b]) =>
+      a.localeCompare(b)
+    );
+    for (const [k, v] of entries) {
+      const norm = normalizeFilterValue(v, k);
+      if (norm !== undefined) out[k] = norm;
+    }
+    if (key !== undefined && Object.keys(out).length === 0) return undefined;
+    return out;
+  }
+  return val;
+}
+
+export function canonicalFilterJson(f: unknown): string {
+  if (!f || typeof f !== 'object' || Array.isArray(f)) return '{}';
+  const norm = normalizeFilterValue(f);
+  return JSON.stringify(norm && typeof norm === 'object' ? norm : {});
+}
+
+export function filtersStructurallyEqual(a: unknown, b: unknown): boolean {
+  return canonicalFilterJson(a) === canonicalFilterJson(b);
+}
+
+/**
+ * Format raw engine quarantine reason (`chip conservation failed: imbalance=30000 units (bb=20000)`)
+ * into a human-readable summary while keeping exact raw text available separately.
+ */
+export function formatQuarantineReason(
+  reason: string,
+  lang: 'ru' | 'en',
+  rawSnippet?: string
+): { headline: string; technical: string | null } {
+  const m = reason.match(/chip conservation failed:\s*imbalance=(-?\d+)\s*units\s*\(bb=(\d+)\)/i);
+  if (m) {
+    const imbUnits = Number(m[1]);
+    const bbUnits = Number(m[2]);
+    const snippet = rawSnippet ?? '';
+    const currSym = snippet.includes('€')
+      ? '€'
+      : snippet.includes('£')
+        ? '£'
+        : snippet.includes('¥')
+          ? '¥'
+          : snippet.includes('$')
+            ? '$'
+            : '';
+    const imbVal = Math.abs(imbUnits) / 10_000;
+    const bbVal = bbUnits / 10_000;
+    const imbBb = bbUnits > 0 ? Math.abs(imbUnits) / bbUnits : null;
+    const imbMoneyStr = `${currSym}${fmtNum(imbVal, 2)}`;
+    const bbMoneyStr = `${currSym}${fmtNum(bbVal, 2)}`;
+    const headline =
+      lang === 'en'
+        ? imbBb !== null
+          ? `Pot imbalance of ${imbMoneyStr} (${fmtNum(imbBb, 2)} bb at BB ${bbMoneyStr})`
+          : `Pot imbalance of ${imbMoneyStr}`
+        : imbBb !== null
+          ? `Не сходится банк на ${imbMoneyStr} (${fmtNum(imbBb, 2)} bb при BB ${bbMoneyStr})`
+          : `Не сходится банк на ${imbMoneyStr}`;
+    return { headline, technical: reason };
+  }
+  return { headline: reason, technical: null };
 }

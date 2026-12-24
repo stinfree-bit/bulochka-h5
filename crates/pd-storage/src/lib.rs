@@ -6,9 +6,11 @@ pub mod meta;
 pub mod segment;
 
 pub use bulochka_cabinet::{
-    compute_global_eval_key, BulochkaCabinetAskRecord, BulochkaCabinetMistakeRecord,
-    BulochkaCabinetStore, BulochkaGlobalEvalRecord, BulochkaGlobalStudySetHandRecord,
-    CabinetMistakeBadgeRow, GlobalEvalBadgeRow,
+    compute_global_eval_key, compute_global_eval_key_for_room, extract_json_hero_nick,
+    normalize_room_hand_id_for_link, AskPresenceSet, BulochkaCabinetAskRecord,
+    BulochkaCabinetMistakeRecord, BulochkaCabinetStore, BulochkaGlobalEvalRecord,
+    BulochkaGlobalStudySetHandRecord, CabinetEvalFilterRow, CabinetMistakeBadgeRow,
+    GlobalEvalBadgeRow,
 };
 pub use config_store::{
     default_global_config_path, folder_ancestors, normalize_folder_path, parent_folder,
@@ -19,19 +21,25 @@ pub use config_store::{
     SETTING_HERO_NICK_PRESETS, SETTING_IMPORT_RENAME_HERO_ENABLED,
     SETTING_IMPORT_RENAME_HERO_NICK, SETTING_LAST_DB_PATH, SETTING_LAST_SUBJECT_BY_DB,
     SETTING_RECENT_DBS, SETTING_RESEARCH_PRESET_FOLDERS, SETTING_RESEARCH_SPOT_FOLDERS,
-    SETTING_SIZING_BUCKETS, SETTING_AUTO_IMPORT_CONFIG, SETTING_AUTO_IMPORT_SEEN,
+    SETTING_ALIAS_FOLDERS, SETTING_SIZING_BUCKETS, SETTING_AUTO_IMPORT_CONFIG, SETTING_AUTO_IMPORT_SEEN,
     SETTING_UI_LANGUAGE, SETTING_UI_PREFS, SETTING_UI_THEME,
 };
 pub use dedup::{
-    full_hole_card_count, seat_exposed_bit, CardOverlayRec, DedupEntry, DedupReadHandle,
-    DedupStore, HandLocation, UNKNOWN_EXPOSED_MASK,
+    full_hole_card_count, seat_exposed_bit, CardOverlayRec, CompactionPendingHashes, DedupEntry,
+    DedupReadHandle, DedupStore, EvOverlayRec, HandLocation, EV_OVERLAY_FLAG_CONFLICTING_POT,
+    EV_OVERLAY_FLAG_HAS_ALLIN_EQUITY, EV_OVERLAY_FLAG_HAS_EXPOSED_CARDS,
+    EV_OVERLAY_FLAG_TOO_MANY_PLAYERS, UNKNOWN_EXPOSED_MASK,
 };
+use dedup::ev_overlay_flags_from_u32;
 pub use error::{Result, StorageError};
 pub use meta::{
-    quarantine_fingerprint, read_legacy_study_data_from_inactive_db,
-    read_player_names_from_inactive_db, AliasRecord, BulochkaBadgeRecord, BulochkaHandAskRecord,
-    BulochkaHandEvalRecord, BulochkaStudySetHandRecord, BulochkaStudySetRecord,
-    BulochkaUploadRecord, CohortRecord, HandBookmarkFolderRecord, HandBookmarkRecord,
+    parse_alias_members_array, parse_room_str, quarantine_fingerprint,
+    read_legacy_asks_from_inactive_db, read_legacy_study_data_from_inactive_db,
+    read_player_names_from_inactive_db, resolve_alias_member_name, resolve_alias_member_room,
+    AliasRecord,
+    BulochkaBadgeRecord, BulochkaHandAskRecord,
+    BulochkaHandEvalRecord, BulochkaLocalBadgeRow, BulochkaStudySetHandRecord, BulochkaStudySetRecord,
+    BulochkaUploadRecord, CohortRecord, CohortSummaryRecord, HandBookmarkFolderRecord, HandBookmarkRecord,
     LegacyStudyDbPayload, MetaStore, PlayerInfo, PlayerMarkRecord, PlayerSummaryDelta,
     PlayerSummaryPage, PlayerSummaryQuery, PlayerSummaryRecord, PlayerSummaryRow, PopupRecord,
     QuarantineRecord, ResearchRunRecord, TournamentSummaryRecord, UploadRecord,
@@ -46,18 +54,19 @@ pub use segment::{
 
 use error::{atomic_write_file, now_unix_secs};
 use pd_model::{
-    compute_hand_dedup_key, compute_tournament_hash, hand_flags, pf_flags, CanonicalHand,
-    EventV2Rec, GameFormat, GameType, HandRec, PlayerHandRec, QuarantineReason, Room,
+    compute_hand_dedup_key, compute_tournament_hash, ev_flags, hand_flags, pf_flags, ActionKind,
+    CanonicalHand, CanonicalPlayer, EventV2Rec, GameFormat, GameType, HandAccounting,
+    HandRec, PlayerHandRec, QuarantineReason, Room, SegmentHeader, Street, Units,
 };
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::hash::{BuildHasherDefault, Hasher};
-use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 /// Identity hasher for already-hashed `u64` keys (e.g. `dedup_key` = XXH3-64).
 #[derive(Default)]
@@ -77,6 +86,71 @@ impl Hasher for IdentityU64Hasher {
     #[inline]
     fn write_u64(&mut self, i: u64) {
         self.0 = i;
+    }
+}
+
+const PLAYER_ROOM_ABSENT: u8 = u8::MAX;
+const PLAYER_ROOM_DENSE_MAX_PID: u64 = 4_000_000;
+
+#[derive(Debug)]
+enum PlayerRoomsLookup {
+    Dense {
+        rooms: Vec<u8>,
+        name_hashes: Vec<u64>,
+    },
+    Sparse(HashMap<u64, (u8, u64), BuildHasherDefault<IdentityU64Hasher>>),
+}
+
+impl PlayerRoomsLookup {
+    fn from_rows_with_names(rows: &[(u64, u8, u64)]) -> Self {
+        let max_pid = rows.iter().map(|&(pid, _, _)| pid).max().unwrap_or(0);
+        if max_pid <= PLAYER_ROOM_DENSE_MAX_PID {
+            let len = (max_pid as usize).saturating_add(1);
+            let mut rooms = vec![PLAYER_ROOM_ABSENT; len];
+            let mut name_hashes = vec![0u64; len];
+            for &(pid, rid, nh) in rows {
+                let i = pid as usize;
+                rooms[i] = rid;
+                name_hashes[i] = nh;
+            }
+            Self::Dense { rooms, name_hashes }
+        } else {
+            let mut map = HashMap::with_capacity_and_hasher(rows.len(), Default::default());
+            for &(pid, rid, nh) in rows {
+                map.insert(pid, (rid, nh));
+            }
+            Self::Sparse(map)
+        }
+    }
+
+    #[inline]
+    fn get(&self, pid: u64) -> Option<u8> {
+        if pid == 0 {
+            return None;
+        }
+        match self {
+            Self::Dense { rooms, .. } => rooms
+                .get(pid as usize)
+                .copied()
+                .filter(|&r| r != PLAYER_ROOM_ABSENT),
+            Self::Sparse(m) => m.get(&pid).map(|&(rid, _)| rid),
+        }
+    }
+
+    #[inline]
+    fn get_room_and_name_hash(&self, pid: u64) -> Option<(u8, u64)> {
+        if pid == 0 {
+            return None;
+        }
+        match self {
+            Self::Dense { rooms, name_hashes } => {
+                let i = pid as usize;
+                let rid = rooms.get(i).copied().filter(|&r| r != PLAYER_ROOM_ABSENT)?;
+                let nh = name_hashes.get(i).copied().unwrap_or(0);
+                Some((rid, nh))
+            }
+            Self::Sparse(m) => m.get(&pid).copied(),
+        }
     }
 }
 
@@ -144,6 +218,40 @@ const TOURNEY_FORMAT_MASK: u32 = (1u32 << (GameFormat::Mtt as u32))
     | (1u32 << (GameFormat::Flipout as u32))
     | (1u32 << (GameFormat::BattleRoyale as u32));
 
+/// Current header backfill version; bumped whenever tournament/format header backfill rules change
+/// so up-to-date or already-migrated DBs hide the legacy «Обновить форматы и бай-ины» button.
+pub const CURRENT_HEADER_BACKFILL_VERSION: u32 = 3;
+
+/// Single source of truth checking whether a segment's header flags/masks warrant tournament/AoF
+/// format & buy-in backfill inspection. Only GGPoker (`Room::GGPoker`) `AllInOrFold` segments are
+/// backfilled (non-GG AoF segments are excluded everywhere, including `read_lightweight_summary`
+/// and `needs_formats_buyins_backfill`, preventing false `needs_formats_backfill` badges).
+#[inline]
+fn segment_needs_header_backfill_mask(hdr: &SegmentHeader) -> bool {
+    if hdr.n_hands == 0 {
+        return false;
+    }
+    if hdr.format_mask == 0 || (hdr.format_mask & TOURNEY_FORMAT_MASK) != 0 {
+        return true;
+    }
+    let aof_bit = 1u32 << (GameFormat::AllInOrFold as u32);
+    let gg_bit = 1u32 << (Room::GGPoker as u32);
+    (hdr.format_mask & aof_bit) != 0 && (hdr.room_mask == 0 || (hdr.room_mask & gg_bit) != 0)
+}
+
+pub type HeaderBackfillDelta = (u32, u8, i32, i32, u8, u32);
+
+/// Staged header-backfill deltas produced under a shared read lock (`scan_header_backfill_deltas`)
+/// and committed under a brief write lock (`commit_header_backfill`).
+#[derive(Clone, Debug, Default)]
+pub struct PreparedHeaderBackfill {
+    pub expected_sig: String,
+    pub expected_segments_len: usize,
+    pub segments_scanned: usize,
+    pub hands_not_reclassifiable: u64,
+    pub pending: Vec<(usize, u32, Vec<HeaderBackfillDelta>)>,
+}
+
 /// Live atomic progress counter updated while opening a large multi-segment `.pddb` database.
 #[derive(Default, Debug)]
 pub struct DbOpenProgress {
@@ -166,6 +274,10 @@ pub struct HeaderBackfillReport {
     pub segments_scanned: usize,
     pub segments_written: usize,
     pub hands_updated: u64,
+    /// iPoker tournament hands whose stored raw block (the `<game>` element) lacks the session
+    /// header with `<tournamentcode>`/`<buyin>`, so they cannot be reclassified here.
+    #[serde(default)]
+    pub hands_not_reclassifiable: u64,
 }
 
 pub const DB_FORMAT_VERSION: u32 = 2;
@@ -212,10 +324,18 @@ pub struct StreamingUploadHandle {
     pub first_hand_uid: Option<u64>,
     pub last_hand_uid: Option<u64>,
     pub rooms: BTreeSet<String>,
-    /// Deferred in-memory `player_summary` deltas flushed periodically & on upload finish
+    /// Deferred in-memory `player_summary` deltas for newly inserted hands, flushed periodically & on upload finish
     /// (prevents O(N_players × 4 B-trees) SQLite thrashing every 50k chunk on multi-million MTT DBs).
     #[serde(skip)]
     pub pending_summary_deltas: HashMap<u64, PlayerSummaryDelta>,
+    /// Deferred pre-existing-hand EV adjustments `player_id -> (orig_upload_id, hand_uid) -> delta`,
+    /// kept strictly keyed by hand ownership so missing SQLite rows cannot be masked by new hands
+    /// or unrelated concurrent uploads.
+    #[serde(skip)]
+    pub pending_ev_deltas: HashMap<u64, HashMap<(u32, u64), PlayerSummaryDelta>>,
+    /// Earliest `hand_uid` inserted by this upload since its last successful SQLite summary flush.
+    #[serde(skip)]
+    pub unflushed_from_hand_uid: Option<u64>,
     /// Running count of quarantine rows written to SQLite for this upload (avoids `SELECT COUNT(*)`).
     #[serde(skip)]
     pub quarantine_logged_sqlite: u64,
@@ -247,6 +367,12 @@ pub struct DbManifest {
     pub next_hand_uid: u64,
     pub next_upload_id: u32,
     pub active_segments: Vec<u32>,
+    /// Globally unique identifier for this database instance (disambiguates structurally identical DBs).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub db_uuid: String,
+    /// Monotonically incremented on every structural manifest commit (`chunk` / `compaction`).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub manifest_generation: u64,
     /// Set `true` while deferred `player_summary` deltas exist in RAM; if the app crashes mid-import,
     /// `open_internal` detects `summary_dirty == true` and automatically rebuilds `player_summary`.
     #[serde(default)]
@@ -254,19 +380,597 @@ pub struct DbManifest {
     /// Committed entry count in `dedup.idx` / `dedup_masks.bin` for crash-tail truncation on open.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dedup_committed_count: Option<u64>,
+    /// Committed entry count in `card_overlay.log` for crash-tail truncation and RO visibility isolation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overlay_committed_count: Option<u64>,
+    /// Committed entry count in `ev_overlay.log` for crash-tail truncation and RO visibility isolation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ev_overlay_committed_count: Option<u64>,
+    /// Set `true` when opening a large legacy DB (>1M hands or >5,000 card overlays) that has
+    /// pre-existing `card_overlay.log` entries not yet backfilled into `ev_overlay.log`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ev_overlay_backfill_pending: bool,
     /// Set `true` while compacted `.tmp` dedup/overlay files are being promoted after `manifest.json` commit.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub compaction_dedup_pending: bool,
     /// Companion flag for `compaction_dedup_pending`: remove stale `dedup_masks.bin` when no compacted masks file was staged.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub compaction_remove_masks: bool,
-    /// Incremented whenever [`Database::backfill_hand_headers`] updates `.pddb` headers in place.
+    /// Expected generation and content hashes of replacement logs for `compaction_dedup_pending` recovery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compaction_pending_hashes: Option<CompactionPendingHashes>,
+    /// Monotonically incremented whenever [`Database::backfill_hand_headers`] updates `.pddb` headers in place.
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub header_migration_epoch: u64,
+    /// Schema/backfill epoch recorded once header format/buy-in backfill has run on this DB.
+    #[serde(default)]
+    pub header_backfill_version: u32,
+    /// Unique identifier stamped on every mutating manifest commit so even diverged copies with identical
+    /// segment counts/timestamps produce distinct `db_snapshot_sig()` values.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub write_revision: String,
+    /// Hash of the canonical `.pddb` root path recorded on creation/write; detects forked copies on disk.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub origin_root_hash: String,
+    /// Monotonically incremented on every upload-chunk commit that persists SQLite `uploads`/`quarantine_log` totals.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub upload_commit_seq: u64,
+    /// Recoverable publication record written atomically into `manifest.json` before SQLite `tx.commit()` so a
+    /// crash in that window is reconciled idempotently on reopen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_upload_commit: Option<PendingUploadCommit>,
+    /// Per-segment structural & dictionary identity bindings (omits `db_uuid` and root path
+    /// so full-database copies remain valid while foreign single-segment swaps fail immediately).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub segment_bindings: BTreeMap<u32, ManifestSegmentBinding>,
+}
+
+/// Recoverable SQLite upload & quarantine commitment record stored inside `manifest.json` during chunk commit.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PendingUploadCommit {
+    pub seq: u64,
+    pub upload_id: u32,
+    pub created_at: i64,
+    pub source_path: String,
+    pub rooms_json: String,
+    pub hands_parsed: u64,
+    pub hands_inserted: u64,
+    pub hands_deduped: u64,
+    pub cards_merged: u64,
+    pub hands_quarantined: u64,
+    pub quarantined_in_chunk: u64,
+    pub quarantine_jsonl_prev_bytes: u64,
+    pub quarantine_jsonl_committed_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quarantine_jsonl_slice_hash: Option<String>,
+    pub quarantine_prev_sqlite_count: u64,
+}
+
+/// Persistent per-segment integrity & dictionary binding entry stored in `manifest.json`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ManifestSegmentBinding {
+    pub header_hash: String,
+    pub csr_semantic_hash: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub dict_hash: String,
+    #[serde(alias = "hands_sample_hash")]
+    pub hands_hash: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub player_hands_logical_hash: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub events_logical_hash: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub player_blocks_digest: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub raw_logical_hash: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub events_zst_hash: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub accounting_ext_hash: String,
+}
+
+impl ManifestSegmentBinding {
+    fn from_segment_binding(b: &segment::SegmentBinding) -> Self {
+        let has_payload = (b.flags & segment::SEGMENT_BINDING_FLAG_HAS_PAYLOAD_HASHES) != 0;
+        let has_ev_zst = (b.flags & segment::SEGMENT_BINDING_FLAG_HAS_EVENTS_ZST_HASH) != 0;
+        Self {
+            header_hash: format!("{:016x}", b.header_hash),
+            csr_semantic_hash: format!("{:016x}", b.csr_semantic_hash),
+            dict_hash: if (b.flags & segment::SEGMENT_BINDING_FLAG_HAS_DICT) != 0 {
+                format!("{:016x}", b.dict_hash)
+            } else {
+                String::new()
+            },
+            hands_hash: format!("{:016x}", b.hands_hash),
+            player_hands_logical_hash: if has_payload {
+                format!("{:016x}", b.player_hands_logical_hash)
+            } else {
+                String::new()
+            },
+            events_logical_hash: if has_payload {
+                format!("{:016x}", b.events_logical_hash)
+            } else {
+                String::new()
+            },
+            player_blocks_digest: if has_payload {
+                format!("{:016x}", b.player_blocks_digest)
+            } else {
+                String::new()
+            },
+            raw_logical_hash: if has_payload {
+                format!("{:016x}", b.raw_logical_hash)
+            } else {
+                String::new()
+            },
+            events_zst_hash: if has_ev_zst {
+                format!("{:016x}", b.events_zst_hash)
+            } else {
+                String::new()
+            },
+            accounting_ext_hash: String::new(),
+        }
+    }
+
+    fn from_reader_with_expected_acct(
+        reader: &SegmentReader,
+        expected_acct_hash: Option<u64>,
+    ) -> Result<Self> {
+        let accounting_ext_hash = reader
+            .verify_accounting_ext_on_disk(expected_acct_hash)?
+            .map(|h| format!("{h:016x}"))
+            .unwrap_or_default();
+        if let Some(b) = reader.segment_binding() {
+            let mut out = Self::from_segment_binding(&b);
+            out.accounting_ext_hash = accounting_ext_hash;
+            return Ok(out);
+        }
+        let actual_hands = reader.compute_actual_hands_full_hash()?;
+        Ok(Self {
+            header_hash: format!("{:016x}", segment::compute_header_hash(reader.header())),
+            csr_semantic_hash: format!(
+                "{:016x}",
+                segment::compute_csr_semantic_hash(reader.player_csr())
+            ),
+            dict_hash: String::new(),
+            hands_hash: format!("{:016x}", actual_hands),
+            player_hands_logical_hash: String::new(),
+            events_logical_hash: String::new(),
+            player_blocks_digest: String::new(),
+            raw_logical_hash: String::new(),
+            events_zst_hash: String::new(),
+            accounting_ext_hash,
+        })
+    }
+
+    fn from_reader(reader: &SegmentReader) -> Result<Self> {
+        let accounting_ext_hash = reader
+            .accounting_ext_hash()?
+            .map(|h| format!("{h:016x}"))
+            .unwrap_or_default();
+        if let Some(b) = reader.segment_binding() {
+            let mut out = Self::from_segment_binding(&b);
+            out.accounting_ext_hash = accounting_ext_hash;
+            return Ok(out);
+        }
+        let actual_hands = reader.compute_actual_hands_full_hash()?;
+        Ok(Self {
+            header_hash: format!("{:016x}", segment::compute_header_hash(reader.header())),
+            csr_semantic_hash: format!(
+                "{:016x}",
+                segment::compute_csr_semantic_hash(reader.player_csr())
+            ),
+            dict_hash: String::new(),
+            hands_hash: format!("{:016x}", actual_hands),
+            player_hands_logical_hash: String::new(),
+            events_logical_hash: String::new(),
+            player_blocks_digest: String::new(),
+            raw_logical_hash: String::new(),
+            events_zst_hash: String::new(),
+            accounting_ext_hash,
+        })
+    }
+}
+
+#[inline]
+fn ensure_manifest_compaction_clean(manifest_path: &Path, manifest: &DbManifest) -> Result<()> {
+    if manifest.compaction_dedup_pending {
+        return Err(StorageError::Corrupt {
+            path: manifest_path.to_path_buf(),
+            detail: "interrupted compaction pending dedup recovery; open database read-write once to complete recovery".into(),
+        });
+    }
+    Ok(())
+}
+
+#[inline]
+fn ensure_pending_upload_reconciled(
+    manifest_path: &Path,
+    manifest: &DbManifest,
+    applied_upload_seq: u64,
+) -> Result<()> {
+    if manifest
+        .pending_upload_commit
+        .as_ref()
+        .is_some_and(|puc| puc.seq > applied_upload_seq)
+    {
+        return Err(StorageError::Corrupt {
+            path: manifest_path.to_path_buf(),
+            detail: "interrupted upload commit pending SQLite metadata reconciliation; open database read-write once to complete recovery".into(),
+        });
+    }
+    Ok(())
+}
+
+#[inline]
+fn compute_summary_dirty_state(
+    manifest: &DbManifest,
+    summary_gen: Option<u64>,
+    summary_count: u64,
+    sqlite_summary_dirty: bool,
+) -> bool {
+    let gen_mismatch = manifest.manifest_generation > 0
+        && summary_count > 0
+        && summary_gen != Some(manifest.manifest_generation);
+    manifest.summary_dirty || gen_mismatch || sqlite_summary_dirty
+}
+
+fn validate_active_segment_ids(active_segments: &[u32], manifest_path: &Path) -> Result<()> {
+    let mut seen = HashSet::with_capacity(active_segments.len());
+    for &seg_id in active_segments {
+        if seg_id == 0 {
+            return Err(StorageError::Corrupt {
+                path: manifest_path.to_path_buf(),
+                detail: "manifest active_segments contains invalid segment_id 0".into(),
+            });
+        }
+        if !seen.insert(seg_id) {
+            return Err(StorageError::Corrupt {
+                path: manifest_path.to_path_buf(),
+                detail: format!("manifest active_segments contains duplicate segment_id {seg_id}"),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn validate_manifest_next_segment_id(manifest: &DbManifest, manifest_path: &Path) -> Result<()> {
+    if let Some(&max_active) = manifest.active_segments.iter().max() {
+        if manifest.next_segment_id <= max_active {
+            return Err(StorageError::Corrupt {
+                path: manifest_path.to_path_buf(),
+                detail: format!(
+                    "manifest next_segment_id {} <= max active segment {}",
+                    manifest.next_segment_id, max_active
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn validate_segment_header_against_manifest(
+    seg_id: u32,
+    hdr: &SegmentHeader,
+    binding: Option<&ManifestSegmentBinding>,
+    dir: &Path,
+) -> Result<()> {
+    if hdr.segment_id != seg_id {
+        return Err(StorageError::Corrupt {
+            path: dir.join("header.bin"),
+            detail: format!(
+                "segment dir {} header.segment_id {} != manifest seg_id {seg_id}",
+                dir.display(),
+                hdr.segment_id
+            ),
+        });
+    }
+    if let Some(mb) = binding {
+        let actual = format!("{:016x}", segment::compute_header_hash(hdr));
+        if actual != mb.header_hash {
+            return Err(StorageError::Corrupt {
+                path: dir.join("header.bin"),
+                detail: format!("segment {seg_id} header_hash mismatch against manifest"),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn validate_segment_csr_against_manifest(
+    seg_id: u32,
+    reader: &SegmentReader,
+    binding: Option<&ManifestSegmentBinding>,
+) -> Result<()> {
+    if let Some(mb) = binding {
+        let actual_csr = format!(
+            "{:016x}",
+            segment::compute_csr_semantic_hash(reader.player_csr())
+        );
+        if actual_csr != mb.csr_semantic_hash {
+            return Err(StorageError::Corrupt {
+                path: reader.dir().join("player_csr.idx"),
+                detail: format!("segment {seg_id} csr_semantic_hash mismatch against manifest"),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn validate_segment_hands_binding(
+    seg_id: u32,
+    reader: &SegmentReader,
+    binding: Option<&ManifestSegmentBinding>,
+) -> Result<()> {
+    if reader.segment_binding().is_none() && binding.is_none() {
+        return Ok(());
+    }
+    reader.validate_hands_binding()?;
+    if let Some(mb) = binding {
+        let actual_hands = format!("{:016x}", reader.compute_actual_hands_full_hash()?);
+        if actual_hands != mb.hands_hash {
+            return Err(StorageError::Corrupt {
+                path: reader.dir().join("hands.bin"),
+                detail: format!("segment {seg_id} hands_hash mismatch against manifest"),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn validate_segment_reader_against_manifest(
+    seg_id: u32,
+    reader: &SegmentReader,
+    binding: Option<&ManifestSegmentBinding>,
+) -> Result<()> {
+    validate_segment_header_against_manifest(seg_id, reader.header(), binding, reader.dir())?;
+    if let Some(mb) = binding {
+        let manifest_requires_payload = !mb.player_hands_logical_hash.is_empty()
+            || !mb.events_logical_hash.is_empty()
+            || !mb.player_blocks_digest.is_empty()
+            || !mb.raw_logical_hash.is_empty()
+            || !mb.events_zst_hash.is_empty();
+        if let Some(sb) = reader.segment_binding() {
+            if format!("{:016x}", sb.header_hash) != mb.header_hash
+                || format!("{:016x}", sb.csr_semantic_hash) != mb.csr_semantic_hash
+                || format!("{:016x}", sb.hands_hash) != mb.hands_hash
+            {
+                return Err(StorageError::Corrupt {
+                    path: reader.dir().join("segment_binding.bin"),
+                    detail: format!("segment {seg_id} segment_binding.bin mismatch against manifest"),
+                });
+            }
+            if !mb.dict_hash.is_empty()
+                && ((sb.flags & segment::SEGMENT_BINDING_FLAG_HAS_DICT) == 0
+                    || format!("{:016x}", sb.dict_hash) != mb.dict_hash)
+            {
+                return Err(StorageError::Corrupt {
+                    path: reader.dir().join("segment_binding.bin"),
+                    detail: format!("segment {seg_id} dict_hash mismatch against manifest"),
+                });
+            }
+            if !mb.events_zst_hash.is_empty()
+                && ((sb.flags & segment::SEGMENT_BINDING_FLAG_HAS_EVENTS_ZST_HASH) == 0
+                    || format!("{:016x}", sb.events_zst_hash) != mb.events_zst_hash)
+            {
+                return Err(StorageError::Corrupt {
+                    path: reader.dir().join("segment_binding.bin"),
+                    detail: format!("segment {seg_id} events_zst_hash mismatch against manifest"),
+                });
+            }
+            if manifest_requires_payload {
+                if (sb.flags & segment::SEGMENT_BINDING_FLAG_HAS_PAYLOAD_HASHES) == 0
+                    || (!mb.player_hands_logical_hash.is_empty()
+                        && format!("{:016x}", sb.player_hands_logical_hash)
+                            != mb.player_hands_logical_hash)
+                    || (!mb.events_logical_hash.is_empty()
+                        && format!("{:016x}", sb.events_logical_hash) != mb.events_logical_hash)
+                    || (!mb.player_blocks_digest.is_empty()
+                        && format!("{:016x}", sb.player_blocks_digest) != mb.player_blocks_digest)
+                    || (!mb.raw_logical_hash.is_empty()
+                        && format!("{:016x}", sb.raw_logical_hash) != mb.raw_logical_hash)
+                {
+                    return Err(StorageError::Corrupt {
+                        path: reader.dir().join("segment_binding.bin"),
+                        detail: format!(
+                            "segment {seg_id} logical payload binding mismatch against manifest"
+                        ),
+                    });
+                }
+            }
+        } else {
+            if !mb.dict_hash.is_empty() || manifest_requires_payload {
+                return Err(StorageError::Corrupt {
+                    path: reader.dir().join("segment_binding.bin"),
+                    detail: format!(
+                        "segment {seg_id} missing segment_binding.bin required by manifest"
+                    ),
+                });
+            }
+            let actual_hands = format!("{:016x}", reader.compute_actual_hands_full_hash()?);
+            if actual_hands != mb.hands_hash {
+                return Err(StorageError::Corrupt {
+                    path: reader.dir().join("hands.bin"),
+                    detail: format!("segment {seg_id} hands_hash mismatch against manifest"),
+                });
+            }
+        }
+    }
+    let expected_acct_hash = binding
+        .filter(|mb| !mb.accounting_ext_hash.is_empty())
+        .map(|mb| mb.accounting_ext_hash.as_str());
+    if let Some(exp_hash) = expected_acct_hash {
+        let actual = reader.accounting_ext_hash()?.map(|h| format!("{h:016x}"));
+        if actual.as_deref() != Some(exp_hash) {
+            return Err(StorageError::Corrupt {
+                path: reader.dir().join("accounting_ext.bin"),
+                detail: format!("segment {seg_id} accounting_ext_hash mismatch against manifest"),
+            });
+        }
+    } else if reader.dir().join("accounting_ext.bin").exists() {
+        return Err(StorageError::Corrupt {
+            path: reader.dir().join("accounting_ext.bin"),
+            detail: format!("segment {seg_id} unexpected accounting_ext.bin not bound in manifest"),
+        });
+    }
+    Ok(())
+}
+
+fn check_segment_dict_against_lookup(
+    seg: &SegmentReader,
+    man_binding: Option<&ManifestSegmentBinding>,
+    lookup: &PlayerRoomsLookup,
+    root: &Path,
+) -> Result<()> {
+    let seg_id = seg.header().segment_id;
+    let sidecar_dict = seg
+        .segment_binding()
+        .filter(|b| (b.flags & segment::SEGMENT_BINDING_FLAG_HAS_DICT) != 0)
+        .map(|b| b.dict_hash);
+    let man_dict = man_binding
+        .filter(|b| !b.dict_hash.is_empty())
+        .map(|b| b.dict_hash.as_str());
+    if sidecar_dict.is_none() && man_dict.is_none() {
+        return Ok(());
+    }
+    let Some(actual_dict) =
+        segment::compute_segment_dict_hash(seg.player_csr(), |pid| lookup.get_room_and_name_hash(pid))
+    else {
+        return Err(StorageError::Corrupt {
+            path: seg.dir().to_path_buf(),
+            detail: format!("segment {seg_id} player_csr references player missing from meta.sqlite"),
+        });
+    };
+    if let Some(exp) = sidecar_dict {
+        if actual_dict != exp {
+            return Err(StorageError::Corrupt {
+                path: seg.dir().join("segment_binding.bin"),
+                detail: format!(
+                    "segment {seg_id} dictionary binding mismatch against meta.sqlite::players"
+                ),
+            });
+        }
+    }
+    if let Some(exp_hex) = man_dict {
+        if format!("{actual_dict:016x}") != exp_hex {
+            return Err(StorageError::Corrupt {
+                path: root.join("manifest.json"),
+                detail: format!(
+                    "segment {seg_id} manifest dictionary binding mismatch against meta.sqlite::players"
+                ),
+            });
+        }
+    }
+    Ok(())
 }
 
 fn is_zero_u64(v: &u64) -> bool {
     *v == 0
+}
+
+fn next_db_instance_id() -> u64 {
+    static NEXT_DB_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
+    NEXT_DB_INSTANCE_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+fn root_path_hash(root: &Path) -> String {
+    let canon = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let mut s = canon.to_string_lossy().into_owned();
+    if let Some(stripped) = s.strip_prefix(r"\\?\") {
+        s = stripped.to_string();
+    }
+    #[cfg(windows)]
+    let norm = s.replace('/', "\\").to_ascii_lowercase();
+    #[cfg(not(windows))]
+    let norm = s;
+    format!("{:032x}", xxhash_rust::xxh3::xxh3_128(norm.as_bytes()))
+}
+
+fn effective_ev_overlay_committed_count(
+    manifest: &DbManifest,
+    sqlite_ev_for_gen: Option<(u64, u64)>,
+) -> Option<u64> {
+    let m_cnt = manifest.ev_overlay_committed_count;
+    match (m_cnt, sqlite_ev_for_gen) {
+        (Some(mc), Some((sg, sc))) if sg == manifest.manifest_generation => Some(mc.max(sc)),
+        (None, Some((sg, sc))) if sg == manifest.manifest_generation => Some(sc),
+        _ => m_cnt,
+    }
+}
+
+#[inline]
+pub(crate) fn effective_ev_overlay_backfill_pending(
+    manifest_pending: bool,
+    live_card_overlays: u64,
+    effective_ev_committed_count: Option<u64>,
+) -> bool {
+    manifest_pending || (live_card_overlays > 0 && effective_ev_committed_count.is_none())
+}
+
+fn stamp_manifest_mutation(root: &Path, m: &mut DbManifest) {
+    m.write_revision = generate_db_uuid();
+    let cur_root_hash = root_path_hash(root);
+    if (m.origin_root_hash.is_empty() && !m.db_uuid.is_empty())
+        || (!m.origin_root_hash.is_empty() && m.origin_root_hash != cur_root_hash)
+    {
+        m.db_uuid = generate_db_uuid();
+    }
+    m.origin_root_hash = cur_root_hash;
+}
+
+fn generate_db_uuid() -> String {
+    static UUID_SEQ: AtomicU64 = AtomicU64::new(1);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let pid = std::process::id() as u64;
+    let seq = UUID_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut seed = [0u8; 40];
+    seed[0..16].copy_from_slice(&nanos.to_le_bytes());
+    seed[16..24].copy_from_slice(&pid.to_le_bytes());
+    seed[24..32].copy_from_slice(&seq.to_le_bytes());
+    let addr = (&seed as *const [u8; 40]) as usize as u64;
+    seed[32..40].copy_from_slice(&addr.to_le_bytes());
+    format!("{:032x}", xxhash_rust::xxh3::xxh3_128(&seed))
+}
+
+fn legacy_db_uuid(root: &Path, created_at: i64) -> String {
+    let canon = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let s = canon.to_string_lossy();
+    let mut buf = Vec::with_capacity(s.len() + 8);
+    buf.extend_from_slice(s.as_bytes());
+    buf.extend_from_slice(&created_at.to_le_bytes());
+    format!("legacy-{:032x}", xxhash_rust::xxh3::xxh3_128(&buf))
+}
+
+fn hash_snapshot_sig_header(
+    db_uuid: &str,
+    manifest: &DbManifest,
+    seg_count: usize,
+) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(112 + seg_count * 48);
+    buf.extend_from_slice(&(db_uuid.len() as u32).to_le_bytes());
+    buf.extend_from_slice(db_uuid.as_bytes());
+    buf.extend_from_slice(&manifest.manifest_generation.to_le_bytes());
+    buf.extend_from_slice(&manifest.format_version.to_le_bytes());
+    buf.extend_from_slice(&manifest.created_at.to_le_bytes());
+    buf.extend_from_slice(&(seg_count as u64).to_le_bytes());
+    buf.extend_from_slice(&manifest.header_migration_epoch.to_le_bytes());
+    buf.extend_from_slice(&(manifest.write_revision.len() as u32).to_le_bytes());
+    buf.extend_from_slice(manifest.write_revision.as_bytes());
+    buf
+}
+
+fn push_snapshot_seg_header(buf: &mut Vec<u8>, h: &SegmentHeader) {
+    buf.extend_from_slice(&h.segment_id.to_le_bytes());
+    buf.extend_from_slice(&h.n_hands.to_le_bytes());
+    buf.extend_from_slice(&h.n_events.to_le_bytes());
+    buf.extend_from_slice(&h.n_player_hands.to_le_bytes());
+    buf.extend_from_slice(&h.upload_id.to_le_bytes());
+    buf.extend_from_slice(&h.min_timestamp_utc.to_le_bytes());
+    buf.extend_from_slice(&h.max_timestamp_utc.to_le_bytes());
+    buf.extend_from_slice(&h.game_mask.to_le_bytes());
+    buf.extend_from_slice(&h.format_mask.to_le_bytes());
 }
 
 impl DbManifest {
@@ -280,19 +984,38 @@ impl DbManifest {
             next_hand_uid: 1,
             next_upload_id: 1,
             active_segments: Vec::new(),
+            db_uuid: generate_db_uuid(),
+            manifest_generation: 1,
             summary_dirty: false,
             dedup_committed_count: Some(0),
+            overlay_committed_count: Some(0),
+            ev_overlay_committed_count: Some(0),
+            ev_overlay_backfill_pending: false,
             compaction_dedup_pending: false,
             compaction_remove_masks: false,
+            compaction_pending_hashes: None,
             header_migration_epoch: 0,
+            header_backfill_version: CURRENT_HEADER_BACKFILL_VERSION,
+            write_revision: generate_db_uuid(),
+            origin_root_hash: String::new(),
+            upload_commit_seq: 0,
+            pending_upload_commit: None,
+            segment_bindings: BTreeMap::new(),
         }
     }
 }
 
-/// Prepared segment payload returned by [`Database::prepare_upload_chunk`] so the heavy
-/// parallel sort + Zstd compression + disk write can execute **off `db_arc.write()`** without
-/// stalling concurrent UI readers.
-pub struct PreparedChunkWork {
+    /// Prepared segment payload returned by [`Database::prepare_upload_chunk`] so the heavy
+    /// parallel sort + Zstd compression + disk write can execute **off `db_arc.write()`** without
+    /// stalling concurrent UI readers.
+    pub struct PreparedChunkWork {
+        writer_lock: Arc<File>,
+        prepared_overlay_count: u64,
+        prepared_ev_overlay_count: u64,
+        prepared_ev_backfill_pending: bool,
+        prepared_tombstoned_count: usize,
+        pending_mask_updates: Vec<(u64, u64)>,
+    pending_fingerprints: HashSet<u64>,
     upload_id: u32,
     source_str: String,
     created_at: i64,
@@ -309,14 +1032,24 @@ pub struct PreparedChunkWork {
     segment_dir: Option<PathBuf>,
     writer: Option<SegmentWriter>,
     new_dedup_entries: Vec<DedupEntry>,
-    new_dedup_masks: Vec<u16>,
+    new_dedup_masks: Vec<u64>,
     new_overlays: Vec<CardOverlayRec>,
+    new_ev_overlays: Vec<EvOverlayRec>,
+    same_upload_unflushed_ev_deltas: Vec<(u64, PlayerSummaryDelta)>,
+    preexisting_ev_deltas: Vec<(u32, u64, u64, PlayerSummaryDelta)>,
     quarantined: Vec<(String, String, QuarantineReason)>,
     chunk_rooms: BTreeSet<String>,
 }
 
 /// Finished segment ready to be registered in [`Database::commit_prepared_chunk`] under a brief write lock.
 pub struct BuiltChunkWork {
+    writer_lock: Arc<File>,
+    prepared_overlay_count: u64,
+    prepared_ev_overlay_count: u64,
+    prepared_ev_backfill_pending: bool,
+    prepared_tombstoned_count: usize,
+    pending_mask_updates: Vec<(u64, u64)>,
+    pending_fingerprints: HashSet<u64>,
     upload_id: u32,
     source_str: String,
     created_at: i64,
@@ -330,11 +1063,15 @@ pub struct BuiltChunkWork {
     next_hand_uid: u64,
     next_segment_id: u32,
     segment_id: Option<u32>,
+    segment_dir: Option<PathBuf>,
     reader: Option<SegmentReader>,
+    expected_accounting_ext_hash: Option<u64>,
     new_dedup_entries: Vec<DedupEntry>,
-    new_dedup_masks: Vec<u16>,
+    new_dedup_masks: Vec<u64>,
     new_overlays: Vec<CardOverlayRec>,
+    new_ev_overlays: Vec<EvOverlayRec>,
     summary_deltas: Vec<(u64, PlayerSummaryDelta)>,
+    preexisting_ev_deltas: Vec<(u32, u64, u64, PlayerSummaryDelta)>,
     quarantined: Vec<(String, String, QuarantineReason)>,
     chunk_rooms: BTreeSet<String>,
 }
@@ -344,21 +1081,38 @@ impl PreparedChunkWork {
     /// disk writes, and mmap open completely lock-free. Cleans up the partial segment directory on error.
     pub fn build_segment(mut self) -> Result<BuiltChunkWork> {
         let mut summary_deltas: Vec<(u64, PlayerSummaryDelta)> = Vec::new();
-        let reader = if let (Some(writer), Some(seg_dir)) =
+        let (reader, expected_accounting_ext_hash) = if let (Some(writer), Some(seg_dir)) =
             (self.writer.take(), self.segment_dir.as_ref())
         {
             summary_deltas = writer.compute_player_summaries();
-            match writer.finish().and_then(|_| SegmentReader::open(seg_dir)) {
-                Ok(r) => Some(r),
+            match writer
+                .finish_with_accounting_hash()
+                .and_then(|(_, acct_h)| Ok((SegmentReader::open(seg_dir)?, acct_h)))
+            {
+                Ok((r, acct_h)) => (Some(r), acct_h),
                 Err(e) => {
                     let _ = fs::remove_dir_all(seg_dir);
                     return Err(e);
                 }
             }
         } else {
-            None
+            (None, None)
         };
+        if !self.same_upload_unflushed_ev_deltas.is_empty() {
+            let mut map: HashMap<u64, PlayerSummaryDelta> = summary_deltas.into_iter().collect();
+            for (pid, d) in self.same_upload_unflushed_ev_deltas {
+                map.entry(pid).or_default().merge(d);
+            }
+            summary_deltas = map.into_iter().collect();
+        }
         Ok(BuiltChunkWork {
+            writer_lock: self.writer_lock,
+            prepared_overlay_count: self.prepared_overlay_count,
+            prepared_ev_overlay_count: self.prepared_ev_overlay_count,
+            prepared_ev_backfill_pending: self.prepared_ev_backfill_pending,
+            prepared_tombstoned_count: self.prepared_tombstoned_count,
+            pending_mask_updates: self.pending_mask_updates,
+            pending_fingerprints: self.pending_fingerprints,
             upload_id: self.upload_id,
             source_str: self.source_str,
             created_at: self.created_at,
@@ -372,14 +1126,28 @@ impl PreparedChunkWork {
             next_hand_uid: self.next_hand_uid,
             next_segment_id: self.next_segment_id,
             segment_id: self.segment_id,
+            segment_dir: self.segment_dir.take(),
             reader,
+            expected_accounting_ext_hash,
             new_dedup_entries: self.new_dedup_entries,
             new_dedup_masks: self.new_dedup_masks,
             new_overlays: self.new_overlays,
+            new_ev_overlays: self.new_ev_overlays,
             summary_deltas,
+            preexisting_ev_deltas: self.preexisting_ev_deltas,
             quarantined: self.quarantined,
             chunk_rooms: self.chunk_rooms,
         })
+    }
+}
+
+impl BuiltChunkWork {
+    /// Drops opened segment mmap/files before deleting the uncommitted segment directory.
+    pub fn discard(mut self) {
+        drop(self.reader.take());
+        if let Some(dir) = self.segment_dir.take() {
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 }
 
@@ -461,6 +1229,7 @@ pub struct CompactionBatch {
     pub new_seg_ids: Vec<u32>,
     new_seg_dirs: Vec<PathBuf>,
     new_readers: Vec<SegmentReader>,
+    new_expected_accounting_ext_hashes: Vec<Option<u64>>,
     db_root: PathBuf,
     dedup_writer: Option<dedup::StreamingDedupTmpWriter>,
     dedup_entries_written: u64,
@@ -469,6 +1238,7 @@ pub struct CompactionBatch {
     pub hands_done: u64,
     pub hands_kept: u64,
     pub hands_purged: u64,
+    writer_lock: Option<Arc<File>>,
 }
 
 impl CompactionBatch {
@@ -478,6 +1248,7 @@ impl CompactionBatch {
             new_seg_ids: Vec::new(),
             new_seg_dirs: Vec::new(),
             new_readers: Vec::new(),
+            new_expected_accounting_ext_hashes: Vec::new(),
             db_root: plan.db_root.clone(),
             dedup_writer: None,
             dedup_entries_written: 0,
@@ -490,10 +1261,11 @@ impl CompactionBatch {
             hands_done: 0,
             hands_kept: 0,
             hands_purged: 0,
+            writer_lock: None,
         }
     }
 
-    fn push_dedup_entry(&mut self, entry: &DedupEntry, mask: u16) -> Result<()> {
+    fn push_dedup_entry(&mut self, entry: &DedupEntry, mask: u64) -> Result<()> {
         if self.dedup_writer.is_none() {
             self.dedup_writer = Some(dedup::StreamingDedupTmpWriter::create(&self.db_root)?);
         }
@@ -503,7 +1275,7 @@ impl CompactionBatch {
         Ok(())
     }
 
-    fn finish_dedup_writer(&mut self) -> Result<(PathBuf, PathBuf, u64)> {
+    fn finish_dedup_writer(&mut self) -> Result<(PathBuf, PathBuf, u64, u64, u64)> {
         if let Some(w) = self.dedup_writer.take() {
             w.finish()
         } else {
@@ -527,11 +1299,17 @@ impl CompactionBatch {
 
     /// Run heavy sort + zstd compression + `SegmentReader::open` OFF the database lock.
     pub fn finish_ready_writer(&mut self, ready: ReadyCompactionWriter) -> Result<()> {
+        if !matches!((&self.writer_lock, &ready.writer.writer_lock),
+            (Some(a), Some(b)) if Arc::ptr_eq(a, b))
+        {
+            return Err(StorageError::Busy("writer belongs to another compaction".into()));
+        }
         self.new_seg_dirs.push(ready.seg_dir.clone());
-        ready.writer.finish()?;
+        let (_, expected_acct_hash) = ready.writer.finish_with_accounting_hash()?;
         let reader = SegmentReader::open(&ready.seg_dir)?;
         self.new_seg_ids.push(ready.seg_id);
         self.new_readers.push(reader);
+        self.new_expected_accounting_ext_hashes.push(expected_acct_hash);
         Ok(())
     }
 
@@ -541,7 +1319,7 @@ impl CompactionBatch {
         self.new_readers.clear();
         if let Some(w) = self.dedup_writer.take() {
             w.abort();
-        } else {
+        } else if self.writer_lock.is_some() {
             let _ = fs::remove_file(self.db_root.join("dedup.idx.tmp"));
             let _ = fs::remove_file(self.db_root.join("dedup_masks.bin.tmp"));
         }
@@ -551,6 +1329,20 @@ impl CompactionBatch {
             }
         }
     }
+}
+
+/// Result of running [`Database::verify_restore_integrity`] on a `.pddb` database.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RestoreVerifyReport {
+    pub ok: bool,
+    pub segments_checked: usize,
+    pub bound_segments: usize,
+    pub legacy_unbound_segments: usize,
+    pub raw_samples_checked: usize,
+    pub raw_name_mismatches: Vec<String>,
+    pub errors: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// High-level honest database statistics returned by [`Database::stats_summary`].
@@ -573,12 +1365,24 @@ pub struct DbStatsSummary {
     pub disk_bytes: u64,
 }
 
+/// Ultra-fast manifest-only metadata peek (< 0.2 ms even on 500M+ hand / 5,000+ segment DBs).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ManifestQuickMeta {
+    pub format_version: u32,
+    pub active_segments: usize,
+    pub summary_dirty: bool,
+    pub ev_overlay_backfill_pending: bool,
+    pub header_backfill_version: u32,
+}
+
 /// Fast zero-mmap database summary for inactive DB listings (reads ONLY `manifest.json`,
 /// 128-byte segment `header.bin` files, and 3 `COUNT(*)` SQLite queries — never opens
 /// `dedup.idx`, never loads `players` into RAM, and never mmaps segment payloads).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct LightweightDbSummary {
     pub stats: DbStatsSummary,
+    #[serde(default)]
+    pub db_uuid: String,
     pub db_snapshot_sig: String,
     /// Pairs of `(GameType as u8, hand_count)` sorted descending by count.
     pub game_type_counts: Vec<(u8, u64)>,
@@ -586,6 +1390,10 @@ pub struct LightweightDbSummary {
     pub game_format_counts: Vec<(u8, u64)>,
     #[serde(default)]
     pub summary_dirty: bool,
+    #[serde(default)]
+    pub ev_overlay_backfill_pending: bool,
+    #[serde(default)]
+    pub needs_formats_backfill: bool,
 }
 
 /// Zero-copy borrowed view of one player's participation in a live hand,
@@ -622,11 +1430,23 @@ pub struct CardOverlayView<'a> {
 impl<'a> CardOverlayView<'a> {
     #[inline]
     pub fn apply(&self, rec: &mut PlayerHandRec) -> bool {
-        self.dedup.apply_overlay(rec, self.tombstoned)
+        let a = self.dedup.apply_overlay(rec, self.tombstoned);
+        let b = self.dedup.apply_ev_overlay(rec, None, self.tombstoned);
+        a || b
+    }
+
+    #[inline]
+    pub fn apply_hand(&self, hand: &mut HandRec, rec: &mut PlayerHandRec) -> bool {
+        self.dedup.apply_hand_and_player_overlays(hand, rec, self.tombstoned)
+    }
+
+    #[inline]
+    pub fn apply_ev_to_hand_flags(&self, hand: &mut HandRec) -> bool {
+        self.dedup.apply_ev_to_hand_flags(hand, self.tombstoned)
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 struct CachedLiveCounts {
     live_hands: u64,
     tombstoned_hands: u64,
@@ -640,6 +1460,7 @@ struct CachedLiveCounts {
 
 /// Main facade over a local `.pddb` database directory (segmented `mmap` MergeTree + SQLite WAL metadata).
 pub struct Database {
+    instance_id: u64,
     root: PathBuf,
     read_only: bool,
     manifest: DbManifest,
@@ -647,6 +1468,8 @@ pub struct Database {
     dedup: DedupStore,
     segments: Vec<SegmentReader>,
     segment_idx_by_id: HashMap<u32, usize>,
+    /// Last UID of each segment in manifest order. Absent if ranges overlap or are unordered.
+    segment_uid_ends: Option<Vec<u64>>,
     tombstoned_uploads: HashSet<u32>,
     /// Lazy per-room cache (`room_id -> (player_name -> player_id)`), populated on first write chunk.
     player_cache: Option<HashMap<u8, FastStrMap<u64>>>,
@@ -654,16 +1477,42 @@ pub struct Database {
     player_by_id: OnceLock<HashMap<u64, (u8, String)>>,
     /// Bounded point-lookup cache (`player_id -> Option<(room_id, name)>`) populated lazily by `player_name_owned` / `player_names_batch` without ever loading all players.
     player_point_cache: RwLock<HashMap<u64, Option<(u8, String)>>>,
+    /// Lazy compact `(player_id -> room_id)` table populated on demand for CSR/peer room verification without populating `player_by_id`.
+    player_rooms_cache: OnceLock<PlayerRoomsLookup>,
+    player_rooms_init: Mutex<()>,
+    /// Segment IDs whose CSR & peer `room_id` invariants against `players` have been verified cleanly (sharded by `seg_id & 15`).
+    verified_csr_room_segs: [RwLock<HashSet<u32>>; 16],
+    /// Segment IDs whose scan-level full `hands_hash` & L1/L0 payload bindings have been verified (sharded by `seg_id & 15`).
+    verified_scan_hands_segs: [RwLock<HashSet<u32>>; 16],
+    /// Verified `(segment_id, player_id)` slices including all seated peers & room parity (sharded by `seg_id & 15`).
+    validated_pid_hands: [RwLock<HashSet<(u32, u64)>>; 16],
+    /// Segments verified across all `PlayerHandRec` records and multi-room player/hand parity.
+    validated_full_room_segs: RwLock<HashSet<u32>>,
     /// In-progress streaming chunked uploads keyed by `upload_id`.
     active_uploads: HashMap<u32, StreamingUploadHandle>,
+    /// Closed uploads whose final SQLite flush failed. Their committed chunks remain visible.
+    pending_finishes: HashMap<u32, StreamingUploadHandle>,
     /// Lazy cache of live quarantine entry fingerprints to avoid duplicating already-logged broken hands on re-import.
     quarantine_seen: Option<HashSet<u64>>,
     /// Cached database byte size on disk (`DISK_BYTES_UNSET` when uncomputed or invalidated after mutations).
     cached_disk_bytes: AtomicU64,
-    /// Cached live hand/event/timestamp totals across active segments (invalidated on commit/rollback/compaction).
-    live_counts: RwLock<Option<CachedLiveCounts>>,
-    /// Preserves `manifest.summary_dirty` across incremental uploads on >1M-hand DBs until full rebuild.
+    /// Cached live hand/event/timestamp totals across active segments (updated O(1) on segment append; invalidated on rollback/compaction).
+    live_counts: OnceLock<CachedLiveCounts>,
+    /// Latches any unresolved structural summary discrepancy (on open, unrouted EV deltas, failed
+    /// ingest cleanup, or partial rebuild before full scan) until `rebuild_player_summary_cancellable`
+    /// completes cleanly.
     summary_dirty_on_open: bool,
+    /// Latches if `commit_prepared_chunk` fails after publishing `next_manifest` AND manifest
+    /// restoration also fails, requiring reopen reconciliation before any further mutations.
+    pending_commit_recovery_required: bool,
+    #[cfg(test)]
+    fail_manifest_restore_once: bool,
+    #[cfg(test)]
+    fail_log_rollback_once: bool,
+    #[cfg(test)]
+    fail_ev_overlay_commit_once: bool,
+    /// Off-lock builds retain the OS lock and reserve the next output directory until consumed.
+    writer_lock: Option<Mutex<Arc<File>>>,
 }
 
 // Compile-time guarantee that `Database` can live inside `Arc<RwLock<Database>>` for 100% concurrent reads!
@@ -691,39 +1540,66 @@ impl Database {
         Self::open_internal_with_progress(path.as_ref(), true, None)
     }
 
-    /// Ultra-fast summary for inactive databases on disk (< 5 ms even on 500M-hand / 200+ segment DBs).
-    /// Reads ONLY `manifest.json`, 128-byte `header.bin` of each active segment, and 3 `COUNT(*)` SQL
-    /// queries from `meta.sqlite` (strictly read-only). NEVER opens `dedup.idx`, NEVER calls
-    /// `load_all_players()`, and NEVER `mmap`s `events.zst` / `player_hands.zst` / `raw_blocks.zst`.
+    /// Reads lightweight manifest metadata (`manifest.json` only on modern DBs; reconciles SQLite
+    /// + live `card_overlay.log` tombstones when `ev_overlay_committed_count` is absent on legacy DBs).
+    pub fn peek_manifest_meta(path: impl AsRef<Path>) -> Result<ManifestQuickMeta> {
+        let root = path.as_ref();
+        let manifest = read_validated_manifest(root)?;
+        let ev_overlay_backfill_pending = if manifest.ev_overlay_backfill_pending {
+            true
+        } else if manifest.ev_overlay_committed_count.is_none()
+            && manifest.overlay_committed_count != Some(0)
+            && fs::metadata(root.join("card_overlay.log")).is_ok_and(|m| m.len() > 0)
+        {
+            let meta = MetaStore::open_or_create(&root.join("meta.sqlite"), true)?;
+            let tombstoned = meta.load_tombstoned_uploads()?;
+            let sqlite_ev_for_gen = meta.get_ev_overlay_committed_for_gen()?;
+            drop(meta);
+            let (_, card_overlays_live) = DedupStore::live_overlay_checksum_and_count_from_path_bounded(
+                &root.join("card_overlay.log"),
+                &tombstoned,
+                manifest.overlay_committed_count,
+            )?;
+            let eff_ev_ov = effective_ev_overlay_committed_count(&manifest, sqlite_ev_for_gen);
+            effective_ev_overlay_backfill_pending(
+                manifest.ev_overlay_backfill_pending,
+                card_overlays_live,
+                eff_ev_ov,
+            )
+        } else {
+            false
+        };
+        Ok(ManifestQuickMeta {
+            format_version: manifest.format_version,
+            active_segments: manifest.active_segments.len(),
+            summary_dirty: manifest.summary_dirty,
+            ev_overlay_backfill_pending,
+            header_backfill_version: manifest.header_backfill_version,
+        })
+    }
+
+    /// Ultra-fast summary for inactive databases on disk (reads `manifest.json`, 128-byte
+    /// segment `header.bin` files, and 3 `COUNT(*)` SQLite queries; NEVER opens `dedup.idx`,
+    /// NEVER calls `load_all_players()`, and estimates disk size without walking >64 segments).
     pub fn read_lightweight_summary(path: impl AsRef<Path>) -> Result<LightweightDbSummary> {
         let root = path.as_ref();
         let manifest_path = root.join("manifest.json");
-        if !manifest_path.is_file() {
-            return Err(StorageError::NotFound(format!(
-                "database manifest not found at {}",
-                manifest_path.display()
-            )));
-        }
-        let text = fs::read_to_string(&manifest_path)?;
-        let manifest: DbManifest = serde_json::from_str(&text)?;
-        if manifest.format_version < MIN_SUPPORTED_DB_FORMAT_VERSION
-            || manifest.format_version > DB_FORMAT_VERSION
-        {
-            return Err(StorageError::UnsupportedVersion {
-                path: manifest_path,
-                found: manifest.format_version,
-                expected: DB_FORMAT_VERSION,
-            });
-        }
+        let manifest = read_validated_manifest(root)?;
+        ensure_manifest_compaction_clean(&manifest_path, &manifest)?;
+        validate_active_segment_ids(&manifest.active_segments, &manifest_path)?;
 
         let meta_path = root.join("meta.sqlite");
         let meta = MetaStore::open_or_create(&meta_path, true)?;
+        let applied_seq = meta.get_last_applied_upload_commit_seq()?;
+        ensure_pending_upload_reconciled(&manifest_path, &manifest, applied_seq)?;
         let tombstoned = meta.load_tombstoned_uploads()?;
         let (uploads_count, tombstoned_uploads_count) = meta.count_uploads()?;
         let quarantined_hands = meta.count_quarantine()?;
 
         let segments_dir = root.join("segments");
         let has_tombstones = !tombstoned.is_empty();
+        let check_backfill = manifest.header_backfill_version < CURRENT_HEADER_BACKFILL_VERSION;
+        let mut needs_formats_backfill = false;
         let mut total_hands = 0u64;
         let mut tombstoned_hands = 0u64;
         let mut total_events = 0u64;
@@ -732,26 +1608,46 @@ impl Database {
         let mut max_ts: Option<i64> = None;
         let mut gt_counts = [0u64; 5];
         let mut fmt_counts = [0u64; 11];
+        let mut all_seg_hands: Vec<(u32, u64)> = Vec::with_capacity(manifest.active_segments.len());
 
-        let mut sig_buf = Vec::with_capacity(80 + manifest.active_segments.len() * 32);
-        sig_buf.extend_from_slice(&manifest.format_version.to_le_bytes());
-        sig_buf.extend_from_slice(&manifest.created_at.to_le_bytes());
-        sig_buf.extend_from_slice(&(manifest.active_segments.len() as u64).to_le_bytes());
-        if manifest.header_migration_epoch != 0 {
-            sig_buf.extend_from_slice(&manifest.header_migration_epoch.to_le_bytes());
-        }
+        let cur_root_hash = root_path_hash(root);
+        let db_uuid = if manifest.db_uuid.is_empty() {
+            legacy_db_uuid(root, manifest.created_at)
+        } else if manifest.origin_root_hash.is_empty() || manifest.origin_root_hash != cur_root_hash
+        {
+            format!(
+                "{:032x}",
+                xxhash_rust::xxh3::xxh3_128(
+                    format!("{}:{}", manifest.db_uuid, cur_root_hash).as_bytes()
+                )
+            )
+        } else {
+            manifest.db_uuid.clone()
+        };
+        let mut sig_buf = hash_snapshot_sig_header(&db_uuid, &manifest, manifest.active_segments.len());
 
         for &seg_id in &manifest.active_segments {
             let dir = segments_dir.join(segment_dir_name(seg_id));
             let hdr = read_segment_header(&dir)?;
-            sig_buf.extend_from_slice(&hdr.segment_id.to_le_bytes());
-            sig_buf.extend_from_slice(&hdr.n_hands.to_le_bytes());
-            sig_buf.extend_from_slice(&hdr.n_events.to_le_bytes());
-            sig_buf.extend_from_slice(&hdr.upload_id.to_le_bytes());
+            validate_segment_header_against_manifest(
+                seg_id,
+                &hdr,
+                manifest.segment_bindings.get(&seg_id),
+                &dir,
+            )?;
+            all_seg_hands.push((seg_id, hdr.n_hands));
+            push_snapshot_seg_header(&mut sig_buf, &hdr);
 
             if has_tombstones && hdr.upload_id != 0 && tombstoned.contains(&hdr.upload_id) {
                 tombstoned_hands += hdr.n_hands;
                 continue;
+            }
+            if check_backfill
+                && !needs_formats_backfill
+                && segment_needs_header_backfill_mask(&hdr)
+                && dir.join("raw_blocks.zst").is_file()
+            {
+                needs_formats_backfill = true;
             }
             // Fast O(1) header path whenever the segment is intact (zero file scans!).
             // Even when a compacted segment (`upload_id == 0`) has mixed game/format bits,
@@ -799,6 +1695,10 @@ impl Database {
             }
         }
         let unique_players = meta.count_live_players(total_hands > 0)?;
+        let sqlite_ev_for_gen = meta.get_ev_overlay_committed_for_gen()?;
+        let summary_gen = meta.get_summary_generation()?;
+        let summary_count = meta.count_player_summaries()?;
+        let sqlite_summary_dirty = meta.get_summary_dirty_flag()?;
         drop(meta);
 
         let mut tomb: Vec<u32> = tombstoned.iter().copied().collect();
@@ -807,14 +1707,26 @@ impl Database {
         for id in tomb {
             sig_buf.extend_from_slice(&id.to_le_bytes());
         }
-        let ov_len = fs::metadata(root.join("card_overlay.log"))
-            .map(|m| m.len())
-            .unwrap_or(0);
-        sig_buf.extend_from_slice(&ov_len.to_le_bytes());
+        let ov_path = root.join("card_overlay.log");
+        let (ov_checksum, card_overlays_live) =
+            DedupStore::live_overlay_checksum_and_count_from_path_bounded(
+                &ov_path,
+                &tombstoned,
+                manifest.overlay_committed_count,
+            )?;
+        sig_buf.extend_from_slice(&ov_checksum.to_le_bytes());
+        let eff_ev_ov = effective_ev_overlay_committed_count(&manifest, sqlite_ev_for_gen);
+        let ev_ov_checksum = DedupStore::live_ev_overlay_checksum_from_path_bounded(
+            &root.join("ev_overlay.log"),
+            &tombstoned,
+            eff_ev_ov,
+        )?;
+        if ev_ov_checksum != 0 {
+            sig_buf.extend_from_slice(&ev_ov_checksum.to_le_bytes());
+        }
         let db_snapshot_sig = format!("{:016x}", xxhash_rust::xxh3::xxh3_64(&sig_buf));
-
-        let card_overlays_live = ov_len / std::mem::size_of::<CardOverlayRec>().max(1) as u64;
-        let disk_bytes = dir_disk_bytes(root).unwrap_or(0);
+        let disk_bytes =
+            estimate_dir_disk_bytes_fast_weighted(root, &manifest.active_segments, Some(&all_seg_hands));
 
         let mut game_type_counts: Vec<(u8, u64)> = gt_counts
             .iter()
@@ -850,10 +1762,22 @@ impl Database {
                 max_timestamp_utc: max_ts,
                 disk_bytes,
             },
+            db_uuid,
             db_snapshot_sig,
             game_type_counts,
             game_format_counts,
-            summary_dirty: manifest.summary_dirty,
+            summary_dirty: compute_summary_dirty_state(
+                &manifest,
+                summary_gen,
+                summary_count,
+                sqlite_summary_dirty,
+            ),
+            ev_overlay_backfill_pending: effective_ev_overlay_backfill_pending(
+                manifest.ev_overlay_backfill_pending,
+                card_overlays_live,
+                eff_ev_ov,
+            ),
+            needs_formats_backfill,
         })
     }
 
@@ -869,67 +1793,279 @@ impl Database {
         let dedup_path = root.join("dedup.idx");
         let overlay_path = root.join("card_overlay.log");
 
-        if !read_only {
+        let _write_lock = if !read_only {
             fs::create_dir_all(&segments_dir)?;
             fs::create_dir_all(&quarantine_dir)?;
-        } else if !manifest_path.exists() {
-            return Err(StorageError::NotFound(format!(
-                "database manifest not found at {}",
-                manifest_path.display()
-            )));
-        }
+            let lock_path = root.join(".write.lock");
+            let lock_file = fs::OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .open(&lock_path)?;
+            match lock_file.try_lock() {
+                Ok(()) => Some(lock_file),
+                Err(fs::TryLockError::WouldBlock) => {
+                    return Err(StorageError::Busy(format!(
+                        "database '{}' is already open for writing by another process — close Bulochka-h5 or switch active DB before writing",
+                        root.display()
+                    )));
+                }
+                Err(fs::TryLockError::Error(err)) => return Err(StorageError::Io(err)),
+            }
+        } else {
+            if !manifest_path.exists() {
+                return Err(StorageError::NotFound(format!(
+                    "database manifest not found at {}",
+                    manifest_path.display()
+                )));
+            }
+            None
+        };
 
         let mut manifest = if manifest_path.exists() {
-            let text = fs::read_to_string(&manifest_path)?;
-            let m: DbManifest = serde_json::from_str(&text)?;
-            if m.format_version < MIN_SUPPORTED_DB_FORMAT_VERSION
-                || m.format_version > DB_FORMAT_VERSION
-            {
-                return Err(StorageError::UnsupportedVersion {
-                    path: manifest_path,
-                    found: m.format_version,
-                    expected: DB_FORMAT_VERSION,
-                });
-            }
-            m
+            read_validated_manifest(root)?
         } else {
-            let m = DbManifest::new();
+            let mut m = DbManifest::new();
+            m.origin_root_hash = root_path_hash(root);
             let json = serde_json::to_vec_pretty(&m)?;
             atomic_write_file(&manifest_path, &json)?;
             m
         };
+        let cur_root_hash = root_path_hash(root);
+        if !read_only {
+            let mut changed = false;
+            if manifest.db_uuid.is_empty() {
+                manifest.db_uuid = generate_db_uuid();
+                manifest.write_revision = generate_db_uuid();
+                manifest.origin_root_hash = cur_root_hash;
+                changed = true;
+            } else if manifest.origin_root_hash.is_empty() {
+                // Legacy unanchored manifest with pre-existing UUID: re-mint DB UUID & revision so forked copies never share identity.
+                manifest.db_uuid = generate_db_uuid();
+                manifest.write_revision = generate_db_uuid();
+                manifest.origin_root_hash = cur_root_hash;
+                changed = true;
+            } else if manifest.origin_root_hash != cur_root_hash {
+                manifest.db_uuid = generate_db_uuid();
+                manifest.write_revision = generate_db_uuid();
+                manifest.origin_root_hash = cur_root_hash;
+                changed = true;
+            } else if manifest.write_revision.is_empty() {
+                manifest.write_revision = generate_db_uuid();
+                changed = true;
+            }
+            if changed {
+                let json = serde_json::to_vec_pretty(&manifest)?;
+                atomic_write_file(&manifest_path, &json)?;
+            }
+        } else if manifest.db_uuid.is_empty() {
+            manifest.db_uuid = legacy_db_uuid(root, manifest.created_at);
+        } else if manifest.origin_root_hash.is_empty() || manifest.origin_root_hash != cur_root_hash {
+            // Unanchored or copied read-only DB: bind effective UUID to canonical root path so copied files cannot collide with the original.
+            manifest.db_uuid = format!(
+                "{:032x}",
+                xxhash_rust::xxh3::xxh3_128(
+                    format!("{}:{}", manifest.db_uuid, cur_root_hash).as_bytes()
+                )
+            );
+        }
 
-        if manifest.compaction_dedup_pending {
+        let was_compaction_pending = manifest.compaction_dedup_pending;
+        if was_compaction_pending {
             if read_only {
-                return Err(StorageError::Corrupt {
-                    path: manifest_path,
-                    detail: "interrupted compaction pending dedup recovery; open database read-write once to complete recovery".into(),
-                });
+                ensure_manifest_compaction_clean(&manifest_path, &manifest)?;
             }
             dedup::promote_compacted_tmp_files(
                 &dedup_path,
                 &overlay_path,
                 manifest.compaction_remove_masks,
+                manifest.compaction_pending_hashes.as_ref(),
+                manifest.manifest_generation,
             )?;
-            manifest.compaction_dedup_pending = false;
-            manifest.compaction_remove_masks = false;
-            manifest.updated_at = now_unix_secs();
-            let json = serde_json::to_vec_pretty(&manifest)?;
-            atomic_write_file(&manifest_path, &json)?;
         } else if !read_only {
             dedup::cleanup_orphan_compacted_tmp_files(&dedup_path, &overlay_path);
         }
 
+        validate_active_segment_ids(&manifest.active_segments, &manifest_path)?;
+        validate_manifest_next_segment_id(&manifest, &manifest_path)?;
+
         let cancel_ref = progress.as_ref().map(|p| &p.cancel);
-        let meta = MetaStore::open_or_create(&meta_path, read_only)?;
-        let mut dedup = DedupStore::open_or_create_cancellable(
-            dedup_path,
+        let mut meta = MetaStore::open_or_create(&meta_path, read_only)?;
+        let mut pending_upload_cleared = false;
+        if let Some(ref puc) = manifest.pending_upload_commit.clone() {
+            let applied_seq = meta.get_last_applied_upload_commit_seq()?;
+            if puc.seq > applied_seq {
+                if read_only {
+                    ensure_pending_upload_reconciled(&manifest_path, &manifest, applied_seq)?;
+                }
+                let mut q_rows: Vec<(String, String, String)> =
+                    Vec::with_capacity(puc.quarantined_in_chunk as usize);
+                if puc.quarantined_in_chunk > 0
+                    || puc.quarantine_jsonl_committed_bytes > puc.quarantine_jsonl_prev_bytes
+                {
+                    let q_file_path = quarantine_dir.join(format!("upload_{:06}.jsonl", puc.upload_id));
+                    if !q_file_path.exists() {
+                        return Err(StorageError::Corrupt {
+                            path: q_file_path,
+                            detail: "missing quarantine JSONL required by pending_upload_commit".into(),
+                        });
+                    }
+                    let mut qf = File::open(&q_file_path)?;
+                    let file_len = qf.metadata()?.len();
+                    if puc.quarantine_jsonl_committed_bytes < puc.quarantine_jsonl_prev_bytes
+                        || file_len < puc.quarantine_jsonl_committed_bytes
+                    {
+                        return Err(StorageError::Corrupt {
+                            path: q_file_path,
+                            detail: format!(
+                                "truncated quarantine JSONL: file len {file_len} < committed byte offset {}",
+                                puc.quarantine_jsonl_committed_bytes
+                            ),
+                        });
+                    }
+                    let slice_len =
+                        (puc.quarantine_jsonl_committed_bytes - puc.quarantine_jsonl_prev_bytes) as usize;
+                    let mut raw_slice = vec![0u8; slice_len];
+                    use std::io::{Read as _, Seek as _, SeekFrom};
+                    qf.seek(SeekFrom::Start(puc.quarantine_jsonl_prev_bytes))?;
+                    qf.read_exact(&mut raw_slice)?;
+                    if let Some(ref expected_slice_hash) = puc.quarantine_jsonl_slice_hash {
+                        let actual_slice_hash =
+                            format!("{:016x}", xxhash_rust::xxh3::xxh3_64(&raw_slice));
+                        if actual_slice_hash != *expected_slice_hash {
+                            return Err(StorageError::Corrupt {
+                                path: q_file_path.clone(),
+                                detail: format!(
+                                    "pending quarantine JSONL slice hash mismatch ({actual_slice_hash} != expected {expected_slice_hash})"
+                                ),
+                            });
+                        }
+                    }
+                    let slice_str = std::str::from_utf8(&raw_slice).map_err(|e| StorageError::Corrupt {
+                        path: q_file_path.clone(),
+                        detail: format!("invalid UTF-8 in pending quarantine JSONL slice: {e}"),
+                    })?;
+                    for line in slice_str.lines().filter(|l| !l.trim().is_empty()) {
+                        let v: serde_json::Value =
+                            serde_json::from_str(line).map_err(|e| StorageError::Corrupt {
+                                path: q_file_path.clone(),
+                                detail: format!("malformed pending quarantine JSONL record: {e}"),
+                            })?;
+                        let rec_upload_id = v
+                            .get("upload_id")
+                            .and_then(|x| x.as_u64())
+                            .ok_or_else(|| StorageError::Corrupt {
+                                path: q_file_path.clone(),
+                                detail: "pending quarantine JSONL missing upload_id".into(),
+                            })?;
+                        if rec_upload_id != u64::from(puc.upload_id) {
+                            return Err(StorageError::Corrupt {
+                                path: q_file_path.clone(),
+                                detail: format!(
+                                    "pending quarantine JSONL upload_id {rec_upload_id} != expected {}",
+                                    puc.upload_id
+                                ),
+                            });
+                        }
+                        let rec_source_path = v
+                            .get("source_path")
+                            .and_then(|s| s.as_str())
+                            .ok_or_else(|| StorageError::Corrupt {
+                                path: q_file_path.clone(),
+                                detail: "pending quarantine JSONL missing source_path".into(),
+                            })?;
+                        if rec_source_path != puc.source_path {
+                            return Err(StorageError::Corrupt {
+                                path: q_file_path.clone(),
+                                detail: format!(
+                                    "pending quarantine JSONL source_path {:?} != expected {:?}",
+                                    rec_source_path, puc.source_path
+                                ),
+                            });
+                        }
+                        let room_hint = v
+                            .get("room_hint")
+                            .and_then(|s| s.as_str())
+                            .ok_or_else(|| StorageError::Corrupt {
+                                path: q_file_path.clone(),
+                                detail: "pending quarantine JSONL missing room_hint".into(),
+                            })?
+                            .to_string();
+                        let reason_str = v
+                            .get("reason")
+                            .and_then(|s| s.as_str())
+                            .ok_or_else(|| StorageError::Corrupt {
+                                path: q_file_path.clone(),
+                                detail: "pending quarantine JSONL missing reason".into(),
+                            })?
+                            .to_string();
+                        let raw_snippet = v
+                            .get("raw_snippet")
+                            .and_then(|s| s.as_str())
+                            .ok_or_else(|| StorageError::Corrupt {
+                                path: q_file_path.clone(),
+                                detail: "pending quarantine JSONL missing raw_snippet".into(),
+                            })?
+                            .to_string();
+                        q_rows.push((room_hint, reason_str, raw_snippet));
+                    }
+                    if q_rows.len() as u64 != puc.quarantined_in_chunk {
+                        return Err(StorageError::Corrupt {
+                            path: q_file_path,
+                            detail: format!(
+                                "pending quarantine JSONL row count {} != expected {}",
+                                q_rows.len(),
+                                puc.quarantined_in_chunk
+                            ),
+                        });
+                    }
+                }
+                let rec = UploadRecord {
+                    upload_id: puc.upload_id,
+                    created_at: puc.created_at,
+                    source_path: puc.source_path.clone(),
+                    rooms_json: puc.rooms_json.clone(),
+                    hands_parsed: puc.hands_parsed,
+                    hands_inserted: puc.hands_inserted,
+                    hands_deduped: puc.hands_deduped,
+                    cards_merged: puc.cards_merged,
+                    hands_quarantined: puc.hands_quarantined,
+                    tombstoned: false,
+                };
+                meta.reconcile_pending_upload_commit(
+                    &rec,
+                    &q_rows,
+                    puc.quarantine_prev_sqlite_count,
+                    puc.seq,
+                )?;
+            }
+            if !read_only {
+                manifest.pending_upload_commit = None;
+                pending_upload_cleared = true;
+            }
+        }
+        let sqlite_ev_for_gen = meta.get_ev_overlay_committed_for_gen()?;
+        let eff_ev_ov_limit = effective_ev_overlay_committed_count(&manifest, sqlite_ev_for_gen);
+        let (ov_limit, ev_ov_limit) = (manifest.overlay_committed_count, eff_ev_ov_limit);
+        let mut dedup = DedupStore::open_or_create_cancellable_with_limits(
+            dedup_path.clone(),
             overlay_path,
             read_only,
+            ov_limit,
+            ev_ov_limit,
             cancel_ref,
         )?;
-        if !read_only {
-            if let Some(committed_cnt) = manifest.dedup_committed_count {
+        if let Some(committed_cnt) = manifest.dedup_committed_count {
+            let on_disk_dedup = dedup.on_disk_entry_count();
+            if on_disk_dedup < committed_cnt {
+                return Err(StorageError::Corrupt {
+                    path: dedup_path,
+                    detail: format!(
+                        "dedup.idx truncated: {on_disk_dedup} entries on disk < manifest dedup_committed_count {committed_cnt}"
+                    ),
+                });
+            }
+            if !read_only {
                 dedup.truncate_to_committed(committed_cnt)?;
             }
         }
@@ -948,6 +2084,40 @@ impl Database {
         }
 
         let tombstoned_uploads = meta.load_tombstoned_uploads()?;
+        if was_compaction_pending && !read_only {
+            if !tombstoned_uploads.is_empty() {
+                let purged_ids: Vec<u32> = tombstoned_uploads.iter().copied().collect();
+                meta.delete_hand_accounting_ext_for_uploads(&purged_ids)?;
+            }
+            let ov_cnt = dedup.on_disk_overlay_count();
+            let ev_cnt = dedup.on_disk_ev_overlay_count();
+            meta.set_ev_overlay_committed_for_gen(manifest.manifest_generation, ev_cnt)?;
+            if !manifest.summary_dirty
+                && !meta.get_summary_dirty_flag()?
+                && !manifest.ev_overlay_backfill_pending
+            {
+                let prev_sum_gen = meta.get_summary_generation()?;
+                if prev_sum_gen == Some(manifest.manifest_generation.saturating_sub(1))
+                    || prev_sum_gen == Some(manifest.manifest_generation)
+                {
+                    meta.set_summary_generation(manifest.manifest_generation)?;
+                }
+            }
+            manifest.overlay_committed_count = Some(ov_cnt);
+            manifest.ev_overlay_committed_count = Some(ev_cnt);
+            manifest.compaction_dedup_pending = false;
+            manifest.compaction_remove_masks = false;
+            manifest.compaction_pending_hashes = None;
+            manifest.updated_at = now_unix_secs();
+            stamp_manifest_mutation(root, &mut manifest);
+            let json = serde_json::to_vec_pretty(&manifest)?;
+            atomic_write_file(&manifest_path, &json)?;
+        } else if pending_upload_cleared && !read_only {
+            manifest.updated_at = now_unix_secs();
+            stamp_manifest_mutation(root, &mut manifest);
+            let json = serde_json::to_vec_pretty(&manifest)?;
+            atomic_write_file(&manifest_path, &json)?;
+        }
 
         let seg_count = manifest.active_segments.len();
         if let Some(ref p) = progress {
@@ -958,88 +2128,199 @@ impl Database {
         // Open large multi-segment databases (100M–500M hands, thousands of segments) in parallel
         // using a bounded pool (up to 8 threads) while preserving exact manifest segment order
         // and short-circuiting cooperatively on `progress.cancel`!
-        let segments: Vec<SegmentReader> = if seg_count >= 16 {
-            let n_threads = std::thread::available_parallelism()
-                .map(|n| (n.get() / 2).clamp(2, 8))
-                .unwrap_or(4);
-            let pool = rayon::ThreadPoolBuilder::new()
-                .num_threads(n_threads)
-                .build()
-                .ok();
-            let open_one = |&seg_id: &u32| -> Result<SegmentReader> {
-                if progress
-                    .as_ref()
-                    .is_some_and(|p| p.cancel.load(Ordering::Relaxed))
-                {
-                    return Err(StorageError::Cancelled);
-                }
-                let dir = segments_dir.join(segment_dir_name(seg_id));
-                let reader = SegmentReader::open(dir)?;
-                if let Some(ref p) = progress {
-                    p.segments_done.fetch_add(1, Ordering::Relaxed);
-                }
-                Ok(reader)
-            };
-            let opened: Result<Vec<SegmentReader>> = if let Some(pool) = pool {
-                pool.install(|| manifest.active_segments.par_iter().map(open_one).collect())
+        let (segments, prewarmed_rooms): (Vec<SegmentReader>, Option<PlayerRoomsLookup>) =
+            if seg_count >= 16 {
+                let n_threads = std::thread::available_parallelism()
+                    .map(|n| (n.get() / 2).clamp(2, 8))
+                    .unwrap_or(4);
+                let pool = rayon::ThreadPoolBuilder::new()
+                    .num_threads(n_threads)
+                    .build()
+                    .ok();
+                let open_one = |&seg_id: &u32| -> Result<SegmentReader> {
+                    if progress
+                        .as_ref()
+                        .is_some_and(|p| p.cancel.load(Ordering::Relaxed))
+                    {
+                        return Err(StorageError::Cancelled);
+                    }
+                    let dir = segments_dir.join(segment_dir_name(seg_id));
+                    let reader = SegmentReader::open(dir)?;
+                    validate_segment_reader_against_manifest(
+                        seg_id,
+                        &reader,
+                        manifest.segment_bindings.get(&seg_id),
+                    )?;
+                    if let Some(ref p) = progress {
+                        p.segments_done.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Ok(reader)
+                };
+                std::thread::scope(|s| -> Result<(Vec<SegmentReader>, Option<PlayerRoomsLookup>)> {
+                    let rooms_handle = s.spawn(|| {
+                        meta.list_player_rooms_and_name_hashes()
+                            .ok()
+                            .map(|rows| PlayerRoomsLookup::from_rows_with_names(&rows))
+                    });
+                    let opened: Result<Vec<SegmentReader>> = if let Some(pool) = pool {
+                        pool.install(|| manifest.active_segments.par_iter().map(open_one).collect())
+                    } else {
+                        manifest.active_segments.iter().map(open_one).collect()
+                    };
+                    let pre = rooms_handle.join().ok().flatten();
+                    Ok((opened?, pre))
+                })?
             } else {
-                manifest.active_segments.iter().map(open_one).collect()
+                let mut opened = Vec::with_capacity(seg_count);
+                for &seg_id in &manifest.active_segments {
+                    if progress
+                        .as_ref()
+                        .is_some_and(|p| p.cancel.load(Ordering::Relaxed))
+                    {
+                        return Err(StorageError::Cancelled);
+                    }
+                    let dir = segments_dir.join(segment_dir_name(seg_id));
+                    let reader = SegmentReader::open(dir)?;
+                    validate_segment_reader_against_manifest(
+                        seg_id,
+                        &reader,
+                        manifest.segment_bindings.get(&seg_id),
+                    )?;
+                    if let Some(ref p) = progress {
+                        p.segments_done.fetch_add(1, Ordering::Relaxed);
+                    }
+                    opened.push(reader);
+                }
+                (opened, None)
             };
-            opened?
-        } else {
-            let mut opened = Vec::with_capacity(seg_count);
-            for &seg_id in &manifest.active_segments {
-                if progress
-                    .as_ref()
-                    .is_some_and(|p| p.cancel.load(Ordering::Relaxed))
-                {
-                    return Err(StorageError::Cancelled);
-                }
-                let dir = segments_dir.join(segment_dir_name(seg_id));
-                let reader = SegmentReader::open(dir)?;
-                if let Some(ref p) = progress {
-                    p.segments_done.fetch_add(1, Ordering::Relaxed);
-                }
-                opened.push(reader);
-            }
-            opened
-        };
 
-        let mut segment_idx_by_id = HashMap::with_capacity(segments.len());
-        for (idx, seg) in segments.iter().enumerate() {
-            segment_idx_by_id.insert(seg.segment_id(), idx);
+        let summary_gen = meta.get_summary_generation()?;
+        let max_segment_hand_uid = segments
+            .iter()
+            .filter_map(|s| s.hand_uid_range().map(|(_, hi)| hi))
+            .max()
+            .unwrap_or(0);
+        if max_segment_hand_uid > 0 && manifest.next_hand_uid <= max_segment_hand_uid {
+            return Err(StorageError::Corrupt {
+                path: manifest_path,
+                detail: format!(
+                    "manifest next_hand_uid {} <= max segment hand_uid {max_segment_hand_uid}",
+                    manifest.next_hand_uid
+                ),
+            });
         }
-
-        let summary_dirty_on_open = manifest.summary_dirty;
+        let summary_count = meta.count_player_summaries()?;
+        let sqlite_summary_dirty = meta.get_summary_dirty_flag()?;
+        let summary_dirty_on_open =
+            compute_summary_dirty_state(&manifest, summary_gen, summary_count, sqlite_summary_dirty);
+        let player_rooms_cache = OnceLock::new();
+        if let Some(lk) = prewarmed_rooms {
+            let _ = player_rooms_cache.set(lk);
+        }
         let mut db = Self {
+            instance_id: next_db_instance_id(),
             root: root.to_path_buf(),
             read_only,
             manifest,
             meta,
             dedup,
             segments,
-            segment_idx_by_id,
+            segment_idx_by_id: HashMap::new(),
+            segment_uid_ends: None,
             tombstoned_uploads,
             player_cache: None,
             player_by_id: OnceLock::new(),
             player_point_cache: RwLock::new(HashMap::new()),
+            player_rooms_cache,
+            player_rooms_init: Mutex::new(()),
+            verified_csr_room_segs: std::array::from_fn(|_| RwLock::new(HashSet::new())),
+            verified_scan_hands_segs: std::array::from_fn(|_| RwLock::new(HashSet::new())),
+            validated_pid_hands: std::array::from_fn(|_| RwLock::new(HashSet::new())),
+            validated_full_room_segs: RwLock::new(HashSet::new()),
             active_uploads: HashMap::new(),
+            pending_finishes: HashMap::new(),
             quarantine_seen: None,
             cached_disk_bytes: AtomicU64::new(DISK_BYTES_UNSET),
-            live_counts: RwLock::new(None),
+            live_counts: OnceLock::new(),
             summary_dirty_on_open,
+            pending_commit_recovery_required: false,
+            #[cfg(test)]
+            fail_manifest_restore_once: false,
+            #[cfg(test)]
+            fail_log_rollback_once: false,
+            #[cfg(test)]
+            fail_ev_overlay_commit_once: false,
+            writer_lock: _write_lock.map(|file| Mutex::new(Arc::new(file))),
         };
+        db.rebuild_segment_idx_map();
+
+        const SYNC_EV_BACKFILL_MAX_HANDS: u64 = 1_000_000;
+        const SYNC_EV_BACKFILL_MAX_OVERLAYS: u64 = 5_000;
+
+        let live_ov_cnt = db.dedup.live_overlay_count(&db.tombstoned_uploads);
+        let eff_ev_pending = effective_ev_overlay_backfill_pending(
+            db.manifest.ev_overlay_backfill_pending,
+            live_ov_cnt,
+            eff_ev_ov_limit,
+        );
+        let needs_ev_backfill = live_ov_cnt > 0 && eff_ev_pending;
+
+        let will_rebuild_summaries;
+        if !read_only {
+            let defer_ev_backfill = needs_ev_backfill
+                && (db.fast_live_hand_count() > SYNC_EV_BACKFILL_MAX_HANDS
+                    || live_ov_cnt > SYNC_EV_BACKFILL_MAX_OVERLAYS);
+
+            will_rebuild_summaries = db.fast_live_hand_count() <= 1_000_000
+                && !defer_ev_backfill
+                && (db.manifest.summary_dirty
+                    || db.summary_dirty_on_open
+                    || (db.meta.count_player_summaries()? == 0 && db.has_any_live_hands()));
+
+            // Always anchor committed overlay bounds and `ev_overlay_backfill_pending` BEFORE running
+            // backfill so a mid-backfill crash truncates the uncommitted log tail and retries cleanly.
+            let on_disk_ov = db.dedup.on_disk_overlay_count();
+            let on_disk_ev = db.dedup.on_disk_ev_overlay_count();
+            let mut anchor_dirty = false;
+            if db.manifest.overlay_committed_count.is_none() {
+                db.manifest.overlay_committed_count = Some(on_disk_ov);
+                anchor_dirty = true;
+            }
+            if db.manifest.ev_overlay_committed_count.is_none()
+                || db.manifest.ev_overlay_committed_count.is_some_and(|mc| on_disk_ev > mc)
+            {
+                db.manifest.ev_overlay_committed_count = Some(on_disk_ev);
+                anchor_dirty = true;
+            }
+            if needs_ev_backfill && !db.manifest.ev_overlay_backfill_pending {
+                db.manifest.ev_overlay_backfill_pending = true;
+                anchor_dirty = true;
+            } else if live_ov_cnt == 0 && db.manifest.ev_overlay_backfill_pending {
+                db.manifest.ev_overlay_backfill_pending = false;
+                anchor_dirty = true;
+            }
+            if anchor_dirty {
+                db.save_manifest()?;
+            }
+
+            if needs_ev_backfill && !defer_ev_backfill {
+                db.backfill_missing_ev_overlays_cancellable(!will_rebuild_summaries, cancel_ref)?;
+            }
+        } else {
+            // Read-only opens must never mutate manifest.json on disk, yet must still reflect the
+            // effective pending EV backfill state in memory for legacy manifests missing EV counts.
+            if eff_ev_pending {
+                db.manifest.ev_overlay_backfill_pending = true;
+            }
+            will_rebuild_summaries = false;
+        }
 
         // Auto-backfill `player_summary` when opening an older v1 DB or recovering from an interrupted import.
         // NEVER run a synchronous full-DB rebuild inside `open` for databases > 1M hands (a 270M-hand DB
         // would stall startup for hours).
-        if !read_only
-            && db.fast_live_hand_count() <= 1_000_000
-            && (db.manifest.summary_dirty
-                || (db.meta.count_player_summaries()? == 0 && db.has_any_live_hands()))
-        {
+        if will_rebuild_summaries {
             db.rebuild_player_summary_cancellable(cancel_ref)?;
-            if db.manifest.summary_dirty {
+            if db.manifest.summary_dirty || db.summary_dirty_on_open {
                 db.manifest.summary_dirty = false;
                 db.summary_dirty_on_open = false;
                 db.save_manifest()?;
@@ -1049,12 +2330,11 @@ impl Database {
         Ok(db)
     }
 
-    fn live_counts_snapshot(&self) -> CachedLiveCounts {
-        if let Ok(guard) = self.live_counts.read() {
-            if let Some(ref cached) = *guard {
-                return cached.clone();
-            }
-        }
+    fn live_counts_snapshot(&self) -> &CachedLiveCounts {
+        self.live_counts.get_or_init(|| self.compute_live_counts())
+    }
+
+    fn compute_live_counts(&self) -> CachedLiveCounts {
         let has_tombstones = !self.tombstoned_uploads.is_empty();
         let all_segments_live = !has_tombstones;
         let mut live_hands = 0u64;
@@ -1103,7 +2383,7 @@ impl Database {
             }
         }
 
-        let snapshot = CachedLiveCounts {
+        CachedLiveCounts {
             live_hands,
             tombstoned_hands,
             live_events,
@@ -1112,16 +2392,17 @@ impl Database {
             max_ts,
             all_segments_live,
             guaranteed_live_segments,
-        };
-        if let Ok(mut guard) = self.live_counts.write() {
-            *guard = Some(snapshot.clone());
         }
-        snapshot
     }
 
     /// Cached O(1) live hand count from segment headers (recomputed only on commit/rollback/compaction).
     pub fn fast_live_hand_count(&self) -> u64 {
         self.live_counts_snapshot().live_hands
+    }
+
+    /// Cached O(1) live player-hand count (total dealt seats across live hands, matching `HANDS`).
+    pub fn fast_live_player_hand_count(&self) -> u64 {
+        self.live_counts_snapshot().live_player_hands
     }
 
     /// Ensures the dedup index is loaded AND `dedup_masks.bin` is backfilled for legacy pre-v5.0.7
@@ -1134,9 +2415,25 @@ impl Database {
             self.backfill_dedup_masks()?;
         }
         let counts = self.live_counts_snapshot();
+        let mut segment_hands = HashMap::with_capacity(self.segments.len());
+        for seg in &self.segments {
+            if let Some(mmap) = seg.hands_mmap_arc() {
+                segment_hands.insert(seg.segment_id(), mmap);
+            }
+        }
+        let ev_backfill_pending_uids = if self.manifest.ev_overlay_backfill_pending {
+            let pending = self
+                .dedup
+                .unbackfilled_card_overlay_hand_uids(&self.tombstoned_uploads);
+            (!pending.is_empty()).then(|| Arc::new(pending))
+        } else {
+            None
+        };
         Ok(self.dedup.read_handle(
             counts.all_segments_live,
-            counts.guaranteed_live_segments,
+            counts.guaranteed_live_segments.clone(),
+            segment_hands,
+            ev_backfill_pending_uids,
         ))
     }
 
@@ -1151,14 +2448,14 @@ impl Database {
             .build()
             .expect("failed to build backfill pool");
 
-        let has_overlays = self.dedup.has_overlays();
+        let has_overlays = self.dedup.has_overlays() || self.dedup.has_ev_overlays();
         let ov_view = self.card_overlay_view();
-        let seg_masks: Result<Vec<(u32, Vec<u16>)>> = pool.install(|| {
+        let seg_masks: Result<Vec<(u32, Vec<u64>)>> = pool.install(|| {
             self.segments
                 .par_iter()
-                .map(|seg| -> Result<(u32, Vec<u16>)> {
+                .map(|seg| -> Result<(u32, Vec<u64>)> {
                     let hands = seg.hands();
-                    let mut masks = vec![0u16; hands.len()];
+                    let mut masks = vec![0u64; hands.len()];
                     seg.for_each_player_block_serial(|blk| {
                         for raw_rec in blk {
                             let h_idx = raw_rec.hand_local_idx as usize;
@@ -1179,7 +2476,7 @@ impl Database {
                 .collect()
         });
         let seg_masks = seg_masks?;
-        let by_seg: HashMap<u32, Vec<u16>> = seg_masks.into_iter().collect();
+        let by_seg: HashMap<u32, Vec<u64>> = seg_masks.into_iter().collect();
         self.dedup.backfill_masks_from_segments(|seg_id, local_idx| {
             by_seg
                 .get(&seg_id)
@@ -1228,10 +2525,24 @@ impl Database {
         self.read_only
     }
 
-    /// Returns `true` if `player_summary` was deferred/interrupted (e.g. after a crash on >1M DB)
-    /// and has not yet been rebuilt. Popups/stats still compute accurately directly from segments.
+    /// Returns `true` if `player_summary` counts/flags are structurally stale (e.g. after an
+    /// interrupted import or generation mismatch) and must not be trusted for O(1) hand/VPIP/PFR
+    /// lookups. Legacy `ev_overlay_backfill_pending` is tracked separately via
+    /// [`Self::has_ev_overlay_backfill_pending`] so O(1) seat stats stay enabled on large DBs.
     pub fn is_summary_dirty(&self) -> bool {
         self.manifest.summary_dirty || self.summary_dirty_on_open
+    }
+
+    pub fn has_ev_overlay_backfill_pending(&self) -> bool {
+        self.manifest.ev_overlay_backfill_pending
+    }
+
+    pub fn has_compaction_dedup_pending(&self) -> bool {
+        self.manifest.compaction_dedup_pending
+    }
+
+    pub fn needs_summary_or_ev_refresh(&self) -> bool {
+        self.is_summary_dirty() || self.manifest.ev_overlay_backfill_pending
     }
 
     #[doc(hidden)]
@@ -1243,12 +2554,64 @@ impl Database {
                 ..Default::default()
             },
         )])?;
+        self.summary_dirty_on_open = true;
         self.manifest.summary_dirty = true;
         Ok(())
     }
 
+    #[doc(hidden)]
+    pub fn debug_drop_player_summary_table(&mut self) -> Result<()> {
+        self.meta.debug_drop_player_summary_for_test()
+    }
+
+    #[doc(hidden)]
+    pub fn debug_drop_players_table(&mut self) -> Result<()> {
+        self.meta.debug_drop_players_for_test()?;
+        self.player_cache = None;
+        self.player_by_id = OnceLock::new();
+        if let Ok(mut guard) = self.player_point_cache.write() {
+            guard.clear();
+        }
+        self.player_rooms_cache = OnceLock::new();
+        Ok(())
+    }
+
+    pub fn instance_id(&self) -> u64 {
+        self.instance_id
+    }
+
+    pub fn db_uuid(&self) -> &str {
+        &self.manifest.db_uuid
+    }
+
+    pub fn manifest_generation(&self) -> u64 {
+        self.manifest.manifest_generation
+    }
+
     pub fn manifest(&self) -> &DbManifest {
         &self.manifest
+    }
+
+    /// Returns `true` only when an older DB has live tournament/AoF segments with raw histories
+    /// created before `CURRENT_HEADER_BACKFILL_VERSION` and has not yet run header backfill.
+    pub fn needs_formats_buyins_backfill(&self) -> bool {
+        if self.manifest.header_backfill_version >= CURRENT_HEADER_BACKFILL_VERSION {
+            return false;
+        }
+        let has_tombstones = !self.tombstoned_uploads.is_empty();
+        self.segments.iter().any(|seg| {
+            let hdr = seg.header();
+            if !segment_needs_header_backfill_mask(hdr) {
+                return false;
+            }
+            if has_tombstones
+                && hdr.upload_id != 0
+                && self.tombstoned_uploads.contains(&hdr.upload_id)
+            {
+                return false;
+            }
+            seg.has_raw_text()
+        })
     }
 
     pub fn segments(&self) -> &[SegmentReader] {
@@ -1288,32 +2651,33 @@ impl Database {
     /// Uses `player_by_id` if already materialized, otherwise hits a bounded SQLite primary-key cache
     /// (`meta.get_player(player_id)`) without EVER loading millions of rows into memory.
     #[inline]
-    pub fn player_name_owned(&self, player_id: u64) -> Option<(Room, String)> {
+    pub fn try_player_name_owned(&self, player_id: u64) -> Result<Option<(Room, String)>> {
         if let Some(map) = self.player_by_id.get() {
-            return map
+            return Ok(map
                 .get(&player_id)
-                .map(|(rid, name)| (Room::from_u8(*rid), name.clone()));
+                .map(|(rid, name)| (Room::from_u8(*rid), name.clone())));
         }
         if let Ok(guard) = self.player_point_cache.read() {
             if let Some(cached) = guard.get(&player_id) {
-                return cached
+                return Ok(cached
                     .as_ref()
-                    .map(|(rid, name)| (Room::from_u8(*rid), name.clone()));
+                    .map(|(rid, name)| (Room::from_u8(*rid), name.clone())));
             }
         }
-        let fetched = self
-            .meta
-            .get_player(player_id)
-            .ok()
-            .flatten()
-            .map(|p| (p.room_id, p.name));
+        // A failed read is not a missing player. Allow a later lookup to retry.
+        let fetched = self.meta.get_player(player_id)?.map(|p| (p.room_id, p.name));
         if let Ok(mut guard) = self.player_point_cache.write() {
             if guard.len() >= 65_536 {
                 guard.clear();
             }
             guard.insert(player_id, fetched.clone());
         }
-        fetched.map(|(rid, name)| (Room::from_u8(rid), name))
+        Ok(fetched.map(|(rid, name)| (Room::from_u8(rid), name)))
+    }
+
+    #[inline]
+    pub fn player_name_owned(&self, player_id: u64) -> Option<(Room, String)> {
+        self.try_player_name_owned(player_id).ok().flatten()
     }
 
     /// Batch O(K) lookup of `(Room, String)` for a slice of `player_id`s without loading the full `players` table.
@@ -1352,7 +2716,15 @@ impl Database {
         if misses.is_empty() {
             return out;
         }
-        let fetched = self.meta.get_players_batch(&misses).unwrap_or_default();
+        let Ok(fetched) = self.meta.get_players_batch(&misses) else {
+            // A single malformed row must not negative-cache all the other names.
+            for pid in misses {
+                if let Some(label) = self.player_name_owned(pid) {
+                    out.insert(pid, label);
+                }
+            }
+            return out;
+        };
         let mut fetched_map: HashMap<u64, (u8, String)> = HashMap::with_capacity(fetched.len());
         for p in fetched {
             out.insert(p.player_id, (Room::from_u8(p.room_id), p.name.clone()));
@@ -1367,6 +2739,620 @@ impl Database {
             }
         }
         out
+    }
+
+    /// Fast O(1) lookup of raw `room_id` for `player_id` (propagates SQLite errors instead of masking).
+    #[inline]
+    pub fn player_room_id(&self, player_id: u64) -> Result<Option<u8>> {
+        if player_id == 0 {
+            return Ok(None);
+        }
+        if let Some(map) = self.player_by_id.get() {
+            return Ok(map.get(&player_id).map(|&(rid, _)| rid));
+        }
+        if let Ok(guard) = self.player_point_cache.read() {
+            if let Some(cached) = guard.get(&player_id) {
+                return Ok(cached.as_ref().map(|(rid, _)| *rid));
+            }
+        }
+        let fetched = self.meta.get_player(player_id)?.map(|p| (p.room_id, p.name));
+        let rid = fetched.as_ref().map(|(r, _)| *r);
+        if let Ok(mut guard) = self.player_point_cache.write() {
+            if guard.len() >= 65_536 {
+                guard.clear();
+            }
+            guard.insert(player_id, fetched);
+        }
+        Ok(rid)
+    }
+
+    /// Batch O(K) resolution of `player_id -> room_id` without materializing the full `players` table.
+    pub fn resolve_player_rooms_batch(&self, player_ids: &[u64]) -> Result<HashMap<u64, u8>> {
+        let mut out = HashMap::new();
+        if player_ids.is_empty() {
+            return Ok(out);
+        }
+        if let Some(map) = self.player_by_id.get() {
+            for &pid in player_ids {
+                if let Some(&(rid, _)) = map.get(&pid) {
+                    out.insert(pid, rid);
+                }
+            }
+            return Ok(out);
+        }
+        let mut misses = Vec::new();
+        if let Ok(guard) = self.player_point_cache.read() {
+            for &pid in player_ids {
+                if pid == 0 {
+                    continue;
+                }
+                match guard.get(&pid) {
+                    Some(Some((rid, _))) => {
+                        out.insert(pid, *rid);
+                    }
+                    Some(None) => {}
+                    None => misses.push(pid),
+                }
+            }
+        } else {
+            misses.extend(player_ids.iter().copied().filter(|&p| p > 0));
+        }
+        misses.sort_unstable();
+        misses.dedup();
+        if misses.is_empty() {
+            return Ok(out);
+        }
+        let fetched = self.meta.get_players_batch(&misses)?;
+        let mut fetched_map: HashMap<u64, (u8, String)> = HashMap::with_capacity(fetched.len());
+        for p in fetched {
+            out.insert(p.player_id, p.room_id);
+            fetched_map.insert(p.player_id, (p.room_id, p.name));
+        }
+        if let Ok(mut guard) = self.player_point_cache.write() {
+            if guard.len() + misses.len() >= 65_536 {
+                guard.clear();
+            }
+            for pid in misses {
+                guard.insert(pid, fetched_map.get(&pid).cloned());
+            }
+        }
+        Ok(out)
+    }
+
+    /// Verifies that `player_id` exists in `meta.sqlite::players` and belongs to `hand_room_id`.
+    #[inline]
+    pub fn validate_player_room(
+        &self,
+        player_id: u64,
+        hand_room_id: u8,
+        context: &str,
+    ) -> Result<()> {
+        let Some(rid) = self.player_room_id(player_id)? else {
+            return Err(StorageError::Corrupt {
+                path: self.root.clone(),
+                detail: format!("{context}: unknown player_id {player_id}"),
+            });
+        };
+        if rid != hand_room_id {
+            return Err(StorageError::Corrupt {
+                path: self.root.clone(),
+                detail: format!(
+                    "{context}: player_id {player_id} belongs to room {rid} ({}), but hand is room {hand_room_id} ({})",
+                    Room::from_u8(rid).as_str(),
+                    Room::from_u8(hand_room_id).as_str()
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    /// Cached variant of [`Database::validate_player_room`] for tight multi-row loops.
+    #[inline]
+    pub fn validate_player_room_cached(
+        &self,
+        cache: &mut HashMap<u64, u8>,
+        player_id: u64,
+        hand_room_id: u8,
+        context: &str,
+    ) -> Result<()> {
+        if self.player_by_id.get().is_some() {
+            return self.validate_player_room(player_id, hand_room_id, context);
+        }
+        let rid = if let Some(&cached) = cache.get(&player_id) {
+            cached
+        } else {
+            let fetched = self.player_room_id(player_id)?.ok_or_else(|| StorageError::Corrupt {
+                path: self.root.clone(),
+                detail: format!("{context}: unknown player_id {player_id}"),
+            })?;
+            if cache.len() >= 65_536 {
+                cache.clear();
+            }
+            cache.insert(player_id, fetched);
+            fetched
+        };
+        if rid != hand_room_id {
+            return Err(StorageError::Corrupt {
+                path: self.root.clone(),
+                detail: format!(
+                    "{context}: player_id {player_id} belongs to room {rid} ({}), but hand is room {hand_room_id} ({})",
+                    Room::from_u8(rid).as_str(),
+                    Room::from_u8(hand_room_id).as_str()
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    fn invalidate_player_room_caches(&mut self) {
+        self.player_rooms_cache = OnceLock::new();
+        for shard in &self.verified_csr_room_segs {
+            if let Ok(mut guard) = shard.write() {
+                guard.clear();
+            }
+        }
+        for shard in &self.verified_scan_hands_segs {
+            if let Ok(mut guard) = shard.write() {
+                guard.clear();
+            }
+        }
+        for shard in &self.validated_pid_hands {
+            if let Ok(mut guard) = shard.write() {
+                guard.clear();
+            }
+        }
+        if let Ok(mut guard) = self.validated_full_room_segs.write() {
+            guard.clear();
+        }
+    }
+
+    fn player_rooms_lookup(&self) -> Result<&PlayerRoomsLookup> {
+        if let Some(lookup) = self.player_rooms_cache.get() {
+            return Ok(lookup);
+        }
+        let _init_guard = self.player_rooms_init.lock().map_err(|_| StorageError::Corrupt {
+            path: self.root.clone(),
+            detail: "player_rooms_init lock poisoned".into(),
+        })?;
+        if let Some(lookup) = self.player_rooms_cache.get() {
+            return Ok(lookup);
+        }
+        let rows = self.meta.list_player_rooms_and_name_hashes()?;
+        let built = PlayerRoomsLookup::from_rows_with_names(&rows);
+        let _ = self.player_rooms_cache.set(built);
+        Ok(self
+            .player_rooms_cache
+            .get()
+            .expect("player_rooms_cache populated"))
+    }
+
+    /// Pre-warms the immutable player-to-room lookup table before parallel segment scans.
+    #[inline]
+    pub fn warm_player_rooms_lookup(&self) -> Result<()> {
+        let _ = self.player_rooms_lookup()?;
+        Ok(())
+    }
+
+    #[inline]
+    fn verify_own_segment(&self, seg: &SegmentReader) -> Result<u32> {
+        let seg_id = seg.header().segment_id;
+        let Some(&idx) = self.segment_idx_by_id.get(&seg_id) else {
+            return Err(StorageError::Corrupt {
+                path: seg.dir().to_path_buf(),
+                detail: format!("segment {seg_id} does not belong to this database snapshot"),
+            });
+        };
+        let expected = &self.segments[idx];
+        if !std::ptr::eq(seg, expected) {
+            return Err(StorageError::Corrupt {
+                path: seg.dir().to_path_buf(),
+                detail: format!(
+                    "segment {} at {} does not match active database segment instance",
+                    seg_id,
+                    expected.dir().display()
+                ),
+            });
+        }
+        Ok(seg_id)
+    }
+
+    /// Core CSR & dictionary parity verification without full `hands.bin` hash (for single-hand UID point lookups).
+    pub fn validate_segment_csr_rooms_core(&self, seg: &SegmentReader) -> Result<()> {
+        let seg_id = self.verify_own_segment(seg)?;
+        let hdr = seg.header();
+        let csr_room_shard = &self.verified_csr_room_segs[(seg_id as usize) & 15];
+        if let Ok(guard) = csr_room_shard.read() {
+            if guard.contains(&seg_id) {
+                return Ok(());
+            }
+        }
+        seg.ensure_csr_valid()?;
+        let seg_binding = seg.segment_binding();
+        let man_binding = self.manifest.segment_bindings.get(&seg_id);
+        validate_segment_csr_against_manifest(seg_id, seg, man_binding)?;
+        let sidecar_dict = seg_binding
+            .filter(|b| (b.flags & segment::SEGMENT_BINDING_FLAG_HAS_DICT) != 0)
+            .map(|b| b.dict_hash);
+        let man_dict = man_binding
+            .filter(|b| !b.dict_hash.is_empty())
+            .map(|b| b.dict_hash.as_str());
+        if hdr.n_hands == 0 {
+            if let Ok(mut guard) = csr_room_shard.write() {
+                guard.insert(seg_id);
+            }
+            return Ok(());
+        }
+        let room_mask = hdr.room_mask;
+        if room_mask == 0 {
+            return Err(StorageError::Corrupt {
+                path: self.root.clone(),
+                detail: format!(
+                    "segment {seg_id} header has room_mask=0 with {} hands",
+                    hdr.n_hands
+                ),
+            });
+        }
+        let lookup = self.player_rooms_lookup()?;
+        let check_dict = sidecar_dict.is_some() || man_dict.is_some();
+        let mut dict_hasher = check_dict.then(|| {
+            let mut h = xxhash_rust::xxh3::Xxh3::new();
+            h.update(&(seg.player_csr().len() as u64).to_le_bytes());
+            h
+        });
+        let mut has_untagged_csr = false;
+        for e in seg.player_csr() {
+            let (rid, name_hash) = if check_dict {
+                let Some(pair) = lookup.get_room_and_name_hash(e.player_id) else {
+                    return Err(StorageError::Corrupt {
+                        path: self.root.clone(),
+                        detail: format!(
+                            "segment {seg_id} player_csr references unknown player_id {}",
+                            e.player_id
+                        ),
+                    });
+                };
+                pair
+            } else {
+                let Some(rid) = lookup.get(e.player_id) else {
+                    return Err(StorageError::Corrupt {
+                        path: self.root.clone(),
+                        detail: format!(
+                            "segment {seg_id} player_csr references unknown player_id {}",
+                            e.player_id
+                        ),
+                    });
+                };
+                (rid, 0)
+            };
+            if let Some(ref mut h) = dict_hasher {
+                h.update(&e.player_id.to_le_bytes());
+                h.update(&[rid]);
+                h.update(&name_hash.to_le_bytes());
+            }
+            if rid >= 32 || (room_mask & (1u32 << (rid as u32))) == 0 {
+                return Err(StorageError::Corrupt {
+                    path: self.root.clone(),
+                    detail: format!(
+                        "segment {seg_id} cross-room player_id {} belongs to room {rid} ({}), absent from segment room_mask 0x{room_mask:x}",
+                        e.player_id,
+                        Room::from_u8(rid).as_str()
+                    ),
+                });
+            }
+            if (e._pad & 0x8000_0000) != 0 {
+                let expected_rid = (e._pad & 0xFF) as u8;
+                if rid != expected_rid {
+                    return Err(StorageError::Corrupt {
+                        path: self.root.clone(),
+                        detail: format!(
+                            "segment {seg_id} cross-room player_id {} has meta room {rid} != CSR tag room {expected_rid}",
+                            e.player_id
+                        ),
+                    });
+                }
+            } else {
+                has_untagged_csr = true;
+            }
+        }
+        if let Some(h) = dict_hasher {
+            let actual_dict = h.digest();
+            if let Some(exp) = sidecar_dict {
+                if actual_dict != exp {
+                    return Err(StorageError::Corrupt {
+                        path: seg.dir().join("segment_binding.bin"),
+                        detail: format!(
+                            "segment {seg_id} dictionary binding mismatch against meta.sqlite::players"
+                        ),
+                    });
+                }
+            }
+            if let Some(exp_hex) = man_dict {
+                if format!("{actual_dict:016x}") != exp_hex {
+                    return Err(StorageError::Corrupt {
+                        path: self.root.join("manifest.json"),
+                        detail: format!(
+                            "segment {seg_id} manifest dictionary binding mismatch against meta.sqlite::players"
+                        ),
+                    });
+                }
+            }
+        }
+        if room_mask.count_ones() > 1
+            && !seg.has_hand_players_idx()
+            && (has_untagged_csr || !seg.has_full_zst_integrity()?)
+        {
+            let hands = seg.hands();
+            let mut err_msg: Option<String> = None;
+            seg.try_for_each_all_player_hands(|rec| {
+                if err_msg.is_some() {
+                    return;
+                }
+                let Some(hand) = hands.get(rec.hand_local_idx as usize) else {
+                    err_msg = Some(format!(
+                        "segment {seg_id} PlayerHandRec hand_local_idx {} out of bounds",
+                        rec.hand_local_idx
+                    ));
+                    return;
+                };
+                if lookup.get(rec.player_id) != Some(hand.room_id) {
+                    err_msg = Some(format!(
+                        "segment {seg_id} cross-room player_id {} in hand {} (hand.room_id={})",
+                        rec.player_id, rec.hand_local_idx, hand.room_id
+                    ));
+                }
+            })?;
+            if let Some(detail) = err_msg {
+                return Err(StorageError::Corrupt {
+                    path: seg.dir().to_path_buf(),
+                    detail,
+                });
+            }
+        }
+        if let Ok(mut guard) = self.verified_csr_room_segs[(seg_id as usize) & 15].write() {
+            guard.insert(seg_id);
+        }
+        Ok(())
+    }
+
+    fn validate_segment_scan_binding(&self, seg: &SegmentReader) -> Result<()> {
+        let seg_id = seg.header().segment_id;
+        let shard = &self.verified_scan_hands_segs[(seg_id as usize) & 15];
+        if let Ok(guard) = shard.read() {
+            if guard.contains(&seg_id) {
+                return Ok(());
+            }
+        }
+        let man_binding = self.manifest.segment_bindings.get(&seg_id);
+        if seg.segment_binding().is_none() && man_binding.is_none() {
+            if let Ok(mut guard) = shard.write() {
+                guard.insert(seg_id);
+            }
+            return Ok(());
+        }
+        validate_segment_hands_binding(seg_id, seg, man_binding)?;
+        let has_payload_binding = seg.has_payload_binding()
+            || man_binding.is_some_and(|mb| !mb.player_hands_logical_hash.is_empty());
+        if has_payload_binding && !seg.has_full_zst_integrity()? {
+            self.validate_segment_all_player_rooms_and_recs(seg)?;
+        }
+        if let Ok(mut guard) = shard.write() {
+            guard.insert(seg_id);
+        }
+        Ok(())
+    }
+
+    /// Verifies that every player referenced by `seg`'s CSR exists in `meta.sqlite::players`
+    /// with a valid `room_id`, full `hands_hash`, and L1/L0 logical payload integrity (cached per segment).
+    pub fn validate_segment_csr_rooms(&self, seg: &SegmentReader) -> Result<()> {
+        self.validate_segment_csr_rooms_core(seg)?;
+        self.validate_segment_scan_binding(seg)
+    }
+
+    /// Verifies CSR rooms, full `PlayerHandRec`/index consistency, and (for multi-room segments)
+    /// per-record `(player_id -> room_id == hand.room_id)`. Cached per immutable segment.
+    pub fn validate_segment_all_player_rooms_and_recs(&self, seg: &SegmentReader) -> Result<()> {
+        let seg_id = self.verify_own_segment(seg)?;
+        if let Ok(guard) = self.validated_full_room_segs.read() {
+            if guard.contains(&seg_id) {
+                return Ok(());
+            }
+        }
+        self.validate_segment_csr_rooms_core(seg)?;
+        validate_segment_hands_binding(seg_id, seg, self.manifest.segment_bindings.get(&seg_id))?;
+        seg.ensure_all_player_hands_valid_streaming()?;
+        let hdr = seg.header();
+        let all_tagged = seg.all_csr_have_room_tags();
+        let checked_in_csr_rooms = !all_tagged && !seg.has_hand_players_idx();
+        if hdr.n_hands > 0
+            && hdr.room_mask.count_ones() > 1
+            && !all_tagged
+            && !checked_in_csr_rooms
+        {
+            let lookup = self.player_rooms_lookup()?;
+            let hands = seg.hands();
+            let mut err_msg: Option<String> = None;
+            seg.try_for_each_all_player_hands(|rec| {
+                if err_msg.is_some() {
+                    return;
+                }
+                let Some(hand) = hands.get(rec.hand_local_idx as usize) else {
+                    err_msg = Some(format!(
+                        "segment {seg_id} PlayerHandRec hand_local_idx {} out of bounds",
+                        rec.hand_local_idx
+                    ));
+                    return;
+                };
+                if lookup.get(rec.player_id) != Some(hand.room_id) {
+                    err_msg = Some(format!(
+                        "segment {seg_id} cross-room player_id {} in hand {} (hand.room_id={})",
+                        rec.player_id, rec.hand_local_idx, hand.room_id
+                    ));
+                }
+            })?;
+            if let Some(detail) = err_msg {
+                return Err(StorageError::Corrupt {
+                    path: seg.dir().to_path_buf(),
+                    detail,
+                });
+            }
+        }
+        if let Ok(mut guard) = self.validated_full_room_segs.write() {
+            guard.insert(seg_id);
+        }
+        Ok(())
+    }
+
+    /// Validates all hands played by `player_id` and all seated peers in `seg` (with room
+    /// parity), sharing `block_cache` to keep multi-segment/multi-PID scans fast.
+    pub fn validate_pid_hands_in_segment(
+        &self,
+        seg: &SegmentReader,
+        player_id: u64,
+        block_cache: &mut HashMap<(u32, usize), Vec<PlayerHandRec>>,
+    ) -> Result<()> {
+        let seg_id = self.verify_own_segment(seg)?;
+        if let Ok(guard) = self.validated_full_room_segs.read() {
+            if guard.contains(&seg_id) {
+                return Ok(());
+            }
+        }
+        if let Ok(guard) = self.validated_pid_hands[(seg_id as usize) & 15].read() {
+            if guard.contains(&(seg_id, player_id)) {
+                return Ok(());
+            }
+        }
+        self.validate_segment_csr_rooms(seg)?;
+        let lookup = self.player_rooms_lookup()?;
+        let checked_with_hp = seg.validate_pid_hands_with_room_check(
+            player_id,
+            block_cache,
+            |pid, hand_room_id| lookup.get(pid) == Some(hand_room_id),
+        )?;
+        if !checked_with_hp {
+            self.validate_segment_all_player_rooms_and_recs(seg)?;
+        }
+        if let Ok(mut guard) = self.validated_pid_hands[(seg_id as usize) & 15].write() {
+            if guard.len() >= 4_096 {
+                guard.clear();
+            }
+            guard.insert((seg_id, player_id));
+        }
+        Ok(())
+    }
+
+    fn check_member_rooms_in_segment(
+        &self,
+        seg: &SegmentReader,
+        lookup: &PlayerRoomsLookup,
+        pids: &[u64],
+        query_csr_on_mismatch: bool,
+    ) -> Result<()> {
+        let hdr = seg.header();
+        let seg_id = hdr.segment_id;
+        if hdr.n_hands > 0 && hdr.room_mask == 0 {
+            return Err(StorageError::Corrupt {
+                path: self.root.clone(),
+                detail: format!(
+                    "segment {seg_id} header has room_mask=0 with {} hands",
+                    hdr.n_hands
+                ),
+            });
+        }
+        for &pid in pids {
+            let room_bad = lookup.get(pid).is_none_or(|rid| {
+                rid >= 32 || (hdr.room_mask & (1u32 << (rid as u32))) == 0
+            });
+            if room_bad
+                && (!query_csr_on_mismatch || seg.checked_player_csr_entry_fast(pid)?.is_some())
+            {
+                return Err(StorageError::Corrupt {
+                    path: self.root.clone(),
+                    detail: format!(
+                        "segment {seg_id} unknown or cross-room player_id {pid} for room_mask 0x{:x}",
+                        hdr.room_mask
+                    ),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Fast target-scoped read of `PlayerHandRec` for `members` in `seg`.
+    /// Checks target member rooms and per-record invariants inline without hashing payloads,
+    /// walking unrelated CSR entries, opening `hand_players.idx`, or decompressing peers.
+    pub fn read_multi_player_hands_checked<F>(
+        &self,
+        seg: &SegmentReader,
+        members: &[(u64, Option<i64>, Option<i64>)],
+        req_pf_flags: u64,
+        parallel_blocks: bool,
+        cancel: Option<&AtomicBool>,
+        accept: F,
+    ) -> Result<Vec<PlayerHandRec>>
+    where
+        F: Fn(&PlayerHandRec, Option<i64>, Option<i64>) -> bool + Sync,
+    {
+        let seg_id = self.verify_own_segment(seg)?;
+        if members.is_empty() {
+            return Ok(Vec::new());
+        }
+        let hdr = seg.header();
+        let lookup = self.player_rooms_lookup()?;
+        let multi_room = hdr.room_mask.count_ones() > 1;
+        let single_room =
+            (hdr.room_mask.count_ones() == 1).then(|| hdr.room_mask.trailing_zeros() as u8);
+        let pids: Vec<u64> = members.iter().map(|&(pid, _, _)| pid).collect();
+        self.check_member_rooms_in_segment(seg, lookup, &pids, true)?;
+        let hands = seg.hands();
+        let corrupt_room = AtomicBool::new(false);
+        let out = seg.read_multi_player_hands_ephemeral_cancellable(
+            members,
+            req_pf_flags,
+            parallel_blocks,
+            cancel,
+            |rec, min_ts, max_ts| {
+                let Some(hand) = hands.get(rec.hand_local_idx as usize) else {
+                    corrupt_room.store(true, Ordering::Relaxed);
+                    return false;
+                };
+                if let Some(sr) = single_room {
+                    if hand.room_id != sr {
+                        corrupt_room.store(true, Ordering::Relaxed);
+                        return false;
+                    }
+                } else if multi_room && lookup.get(rec.player_id) != Some(hand.room_id) {
+                    corrupt_room.store(true, Ordering::Relaxed);
+                    return false;
+                }
+                accept(rec, min_ts, max_ts)
+            },
+        )?;
+        if corrupt_room.load(Ordering::Relaxed) {
+            return Err(StorageError::Corrupt {
+                path: seg.dir().to_path_buf(),
+                detail: format!(
+                    "segment {seg_id} cross-room or unknown player_id encountered during scan"
+                ),
+            });
+        }
+        Ok(out)
+    }
+
+    /// Reads all `PlayerHandRec` for a single `player_id` in `seg` using
+    /// [`Database::read_multi_player_hands_checked`].
+    pub fn read_player_hands_checked(
+        &self,
+        seg: &SegmentReader,
+        player_id: u64,
+    ) -> Result<Vec<PlayerHandRec>> {
+        self.read_multi_player_hands_checked(
+            seg,
+            &[(player_id, None, None)],
+            0,
+            false,
+            None,
+            |_, _, _| true,
+        )
     }
 
     fn ensure_player_cache_loaded(&mut self) -> Result<()> {
@@ -1395,19 +3381,14 @@ impl Database {
     /// Deterministic 64-bit hex signature of the current live database state (active segments,
     /// tombstoned uploads, and live card overlays) for `research_runs` / cache invalidation.
     pub fn db_snapshot_sig(&self) -> String {
-        let mut buf = Vec::with_capacity(72 + self.segments.len() * 32);
-        buf.extend_from_slice(&self.manifest.format_version.to_le_bytes());
-        buf.extend_from_slice(&self.manifest.created_at.to_le_bytes());
-        buf.extend_from_slice(&(self.segments.len() as u64).to_le_bytes());
-        if self.manifest.header_migration_epoch != 0 {
-            buf.extend_from_slice(&self.manifest.header_migration_epoch.to_le_bytes());
-        }
+        let uuid = if self.manifest.db_uuid.is_empty() {
+            legacy_db_uuid(&self.root, self.manifest.created_at)
+        } else {
+            self.manifest.db_uuid.clone()
+        };
+        let mut buf = hash_snapshot_sig_header(&uuid, &self.manifest, self.segments.len());
         for seg in &self.segments {
-            let h = seg.header();
-            buf.extend_from_slice(&h.segment_id.to_le_bytes());
-            buf.extend_from_slice(&h.n_hands.to_le_bytes());
-            buf.extend_from_slice(&h.n_events.to_le_bytes());
-            buf.extend_from_slice(&h.upload_id.to_le_bytes());
+            push_snapshot_seg_header(&mut buf, seg.header());
         }
         let mut tomb: Vec<u32> = self.tombstoned_uploads.iter().copied().collect();
         tomb.sort_unstable();
@@ -1417,6 +3398,10 @@ impl Database {
         }
         let ov_sig = self.dedup.live_overlay_checksum(&self.tombstoned_uploads);
         buf.extend_from_slice(&ov_sig.to_le_bytes());
+        let ev_ov_sig = self.dedup.live_ev_overlay_checksum(&self.tombstoned_uploads);
+        if ev_ov_sig != 0 {
+            buf.extend_from_slice(&ev_ov_sig.to_le_bytes());
+        }
         format!("{:016x}", xxhash_rust::xxh3::xxh3_64(&buf))
     }
 
@@ -1442,6 +3427,11 @@ impl Database {
         self.meta.foreign_keys_enabled()
     }
 
+    /// Run passive SQLite WAL checkpoint on `meta.sqlite`.
+    pub fn checkpoint_meta_passive(&self) -> Result<()> {
+        self.meta.checkpoint_passive()
+    }
+
     #[inline]
     pub fn is_upload_tombstoned(&self, upload_id: u32) -> bool {
         self.tombstoned_uploads.contains(&upload_id)
@@ -1458,8 +3448,31 @@ impl Database {
     }
 
     #[inline]
+    pub fn has_live_ev_overlays(&self) -> bool {
+        self.dedup.has_live_ev_overlays(&self.tombstoned_uploads)
+    }
+
+    #[inline]
     pub fn apply_card_overlay(&self, rec: &mut PlayerHandRec) -> bool {
-        self.dedup.apply_overlay(rec, &self.tombstoned_uploads)
+        let a = self.dedup.apply_overlay(rec, &self.tombstoned_uploads);
+        let b = self.dedup.apply_ev_overlay(rec, None, &self.tombstoned_uploads);
+        a || b
+    }
+
+    #[inline]
+    pub fn apply_hand_and_player_overlays(
+        &self,
+        hand: &mut HandRec,
+        rec: &mut PlayerHandRec,
+    ) -> bool {
+        self.dedup
+            .apply_hand_and_player_overlays(hand, rec, &self.tombstoned_uploads)
+    }
+
+    #[inline]
+    pub fn apply_ev_to_hand_flags(&self, hand: &mut HandRec) -> bool {
+        self.dedup
+            .apply_ev_to_hand_flags(hand, &self.tombstoned_uploads)
     }
 
     /// Lightweight `Sync` read-only view for applying card overlays inside parallel Rayon scans
@@ -1475,17 +3488,84 @@ impl Database {
     fn require_writable(&self) -> Result<()> {
         if self.read_only {
             Err(StorageError::ReadOnly)
+        } else if self.pending_commit_recovery_required {
+            Err(StorageError::Busy(
+                "upload commit failed after manifest publication; reopen database to reconcile pending_upload_commit".into(),
+            ))
+        } else if self.manifest.compaction_dedup_pending {
+            Err(StorageError::Busy(
+                "compaction dedup/overlay promotion is pending recovery; finish recovery or reopen database before writing".into(),
+            ))
         } else {
             Ok(())
         }
     }
 
-    /// O(log S + log H) binary search for a live hand's location by monotonic `hand_uid`,
-    /// eliminating the duplicate `by_hand_uid` HashMap (~50% RAM reduction on 10M–100M+ hand DBs).
+    #[inline]
+    fn test_fail_manifest_restore(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.fail_manifest_restore_once
+        }
+        #[cfg(not(test))]
+        {
+            false
+        }
+    }
+
+    #[inline]
+    fn test_fail_log_rollback(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.fail_log_rollback_once
+        }
+        #[cfg(not(test))]
+        {
+            false
+        }
+    }
+
+    #[inline]
+    fn take_test_fail_ev_overlay_commit(&mut self) -> bool {
+        #[cfg(test)]
+        {
+            std::mem::take(&mut self.fail_ev_overlay_commit_once)
+        }
+        #[cfg(not(test))]
+        {
+            false
+        }
+    }
+
+    /// An import and a compaction would otherwise target the same next segment directory.
+    /// Serialize the check and clone even when two compactions start under shared read locks.
+    fn reserve_segment_output(&self) -> Result<Arc<File>> {
+        self.require_writable()?;
+        let lock = self.writer_lock.as_ref().ok_or(StorageError::ReadOnly)?;
+        let owner = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if Arc::strong_count(&owner) != 1 {
+            return Err(StorageError::Busy("another segment is being prepared".into()));
+        }
+        Ok(Arc::clone(&owner))
+    }
+
+    fn owns_segment_output(&self, reservation: &Arc<File>) -> bool {
+        self.writer_lock.as_ref().is_some_and(|lock| {
+            Arc::ptr_eq(&lock.lock().unwrap_or_else(|e| e.into_inner()), reservation)
+        })
+    }
+
+    /// Locate a UID in O(log S) for ordered segments, plus O(log H) for sparse, compacted hands.
+    /// Callers check tombstones after the lookup, preserving the last matching segment's priority.
     fn find_hand_location_by_uid(&self, hand_uid: u64) -> Option<HandLocation> {
-        // Segments are usually appended with monotonically increasing hand_uids; check cached RAM range
-        // first without touching any `hands.bin` mmap page across non-matching segments.
-        for seg in self.segments.iter().rev() {
+        let candidates = if let Some(ends) = &self.segment_uid_ends {
+            let idx = ends.partition_point(|&end| end < hand_uid);
+            std::slice::from_ref(self.segments.get(idx)?)
+        } else {
+            // Keep reverse manifest order for legacy, unordered or overlapping ranges.
+            self.segments.as_slice()
+        };
+        for seg in candidates.iter().rev() {
             let Some((first_uid, last_uid)) = seg.hand_uid_range() else {
                 continue;
             };
@@ -1493,21 +3573,47 @@ impl Database {
                 continue;
             }
             let hands = seg.hands();
-            if let Ok(local_idx) = hands.binary_search_by_key(&hand_uid, |h| h.hand_uid) {
-                return Some(HandLocation {
-                    hand_uid,
-                    segment_id: seg.segment_id(),
-                    local_idx: local_idx as u32,
-                    exposed_mask: UNKNOWN_EXPOSED_MASK,
-                });
-            }
+            // Fresh uploads have consecutive UIDs. Verify the candidate before trusting the offset.
+            let dense_idx = (hand_uid - first_uid) as usize;
+            let local_idx = if last_uid - first_uid == (hands.len() - 1) as u64
+                && hands.get(dense_idx).is_some_and(|h| h.hand_uid == hand_uid)
+            {
+                dense_idx
+            } else if let Ok(idx) = hands.binary_search_by_key(&hand_uid, |h| h.hand_uid) {
+                idx
+            } else {
+                continue;
+            };
+            return Some(HandLocation {
+                hand_uid,
+                segment_id: seg.segment_id(),
+                local_idx: local_idx as u32,
+                exposed_mask: UNKNOWN_EXPOSED_MASK,
+            });
         }
         None
     }
 
+    fn write_manifest_at(root: &Path, snapshot: &DbManifest) -> Result<()> {
+        let json = serde_json::to_vec_pretty(snapshot)?;
+        atomic_write_file(&root.join("manifest.json"), &json)
+    }
+
+    /// Save an arbitrary staged manifest snapshot atomically before mutating `self.manifest` in memory.
+    fn write_manifest_snapshot(&self, snapshot: &DbManifest) -> Result<()> {
+        Self::write_manifest_at(&self.root, snapshot)
+    }
+
     fn save_manifest(&self) -> Result<()> {
-        let json = serde_json::to_vec_pretty(&self.manifest)?;
-        atomic_write_file(&self.root.join("manifest.json"), &json)
+        self.write_manifest_snapshot(&self.manifest)
+    }
+
+    pub fn has_pending_finishes(&self) -> bool {
+        !self.pending_finishes.is_empty()
+    }
+
+    pub fn has_active_uploads(&self) -> bool {
+        !self.active_uploads.is_empty()
     }
 
     /// Start a streaming chunked upload that flushes one immutable v2 segment per chunk
@@ -1520,7 +3626,8 @@ impl Database {
         source: impl AsRef<str>,
         opts: IngestOptions,
     ) -> Result<u32> {
-        self.require_writable()?;
+        let _writer = self.reserve_segment_output()?;
+        self.retry_pending_finishes()?;
         let upload_id = self.manifest.next_upload_id;
         let now = now_unix_secs();
         let source_path = source.as_ref().to_string();
@@ -1541,6 +3648,7 @@ impl Database {
 
         self.manifest.next_upload_id = upload_id.saturating_add(1);
         self.manifest.updated_at = now;
+        stamp_manifest_mutation(&self.root, &mut self.manifest);
         self.save_manifest()?;
 
         self.active_uploads.insert(
@@ -1561,6 +3669,8 @@ impl Database {
                 last_hand_uid: None,
                 rooms: BTreeSet::new(),
                 pending_summary_deltas: HashMap::new(),
+                pending_ev_deltas: HashMap::new(),
+                unflushed_from_hand_uid: None,
                 quarantine_logged_sqlite: 0,
             },
         );
@@ -1570,6 +3680,132 @@ impl Database {
     /// Inspect metadata & running totals for an active streaming upload.
     pub fn streaming_upload_handle(&self, upload_id: u32) -> Option<&StreamingUploadHandle> {
         self.active_uploads.get(&upload_id)
+    }
+
+    fn summary_uploads(&self) -> impl Iterator<Item = &StreamingUploadHandle> {
+        self.active_uploads.values().chain(self.pending_finishes.values())
+    }
+
+    #[inline]
+    fn is_hand_in_any_unflushed_ram(&self, orig_uid: u32, hand_uid: u64) -> bool {
+        self.active_uploads
+            .get(&orig_uid)
+            .or_else(|| self.pending_finishes.get(&orig_uid))
+            .and_then(|h| h.unflushed_from_hand_uid)
+            .is_some_and(|lo| hand_uid >= lo)
+    }
+
+    /// Sum unflushed in-memory hand counts for `pid` across active & pending-finish uploads
+    /// (optionally excluding `exclude_upload_id` when its flushing deltas are passed separately).
+    fn ram_unflushed_hands_for_pid(&self, pid: u64, exclude_upload_id: Option<u32>) -> u64 {
+        let mut sum = 0u64;
+        for h in self.summary_uploads() {
+            if Some(h.upload_id) == exclude_upload_id {
+                continue;
+            }
+            if let Some(d) = h.pending_summary_deltas.get(&pid) {
+                if d.hands > 0 {
+                    sum = sum.saturating_add(d.hands as u64);
+                }
+            }
+        }
+        sum
+    }
+
+    /// Derive the minimum expected `player_summary.hands` currently persisted in SQLite for `pid`
+    /// independently of upload completion or EV-delta arrival order: live segment hands minus all
+    /// unflushed in-memory hands across uploads.
+    fn expected_sqlite_hands_for_pid(
+        &self,
+        pid: u64,
+        exclude_upload_id: Option<u32>,
+        current_unflushed_hands: u64,
+    ) -> Result<u64> {
+        let total_live = self.try_player_hand_count(pid)?;
+        let total_ram = self
+            .ram_unflushed_hands_for_pid(pid, exclude_upload_id)
+            .saturating_add(current_unflushed_hands);
+        Ok(total_live.saturating_sub(total_ram))
+    }
+
+    /// Partition `ev_map` (`player_id -> (orig_upload_id, hand_uid) -> delta`) into:
+    /// 1) `sql_ev_checks`: pre-existing-hand deltas belonging to hands ALREADY flushed to SQLite;
+    /// 2) `owner_ram_routes`: deltas belonging strictly to ANOTHER still-unflushed upload whose
+    ///    `unflushed_from_hand_uid <= hand_uid` (`(orig_upload_id, player_id, delta)`).
+    fn partition_ev_deltas_for_flush(
+        &self,
+        flushing_upload_id: u32,
+        flushing_deltas: &[(u64, PlayerSummaryDelta)],
+        ev_map: &HashMap<u64, HashMap<(u32, u64), PlayerSummaryDelta>>,
+    ) -> Result<(Vec<(u64, PlayerSummaryDelta, u64)>, Vec<(u32, u64, PlayerSummaryDelta)>)> {
+        let mut cur_hands_by_pid: HashMap<u64, u64> = HashMap::with_capacity(ev_map.len());
+        if !ev_map.is_empty() {
+            for &(pid, d) in flushing_deltas {
+                if ev_map.contains_key(&pid) && d.hands > 0 {
+                    cur_hands_by_pid
+                        .entry(pid)
+                        .and_modify(|h| *h = h.saturating_add(d.hands as u64))
+                        .or_insert(d.hands as u64);
+                }
+            }
+        }
+        let mut sql_ev_checks = Vec::new();
+        let mut owner_ram_routes = Vec::new();
+        for (&pid, by_hand) in ev_map {
+            let mut sql_delta = PlayerSummaryDelta::default();
+            let mut sql_cnt = 0u64;
+            for (&(orig_uid, hand_uid), &d) in by_hand {
+                let in_other_unflushed_ram =
+                    orig_uid != flushing_upload_id && self.is_hand_in_any_unflushed_ram(orig_uid, hand_uid);
+                if in_other_unflushed_ram {
+                    owner_ram_routes.push((orig_uid, pid, d));
+                } else {
+                    sql_delta.merge(d);
+                    sql_cnt += 1;
+                }
+            }
+            if sql_cnt > 0 {
+                let cur_hands = cur_hands_by_pid.get(&pid).copied().unwrap_or(0);
+                let expected_sql =
+                    self.expected_sqlite_hands_for_pid(pid, Some(flushing_upload_id), cur_hands)?;
+                let needed = sql_cnt.max(expected_sql);
+                sql_ev_checks.push((pid, sql_delta, needed));
+            }
+        }
+        Ok((sql_ev_checks, owner_ram_routes))
+    }
+
+    /// Merge EV adjustments ONLY into their true owning unflushed upload's pending summary buffer.
+    /// Returns `false` if any owner upload lacks an active positive hand entry for that player.
+    fn apply_owner_ram_ev_routes(
+        &mut self,
+        routes: Vec<(u32, u64, PlayerSummaryDelta)>,
+    ) -> bool {
+        let mut all_routed = true;
+        for (orig_uid, pid, d) in routes {
+            let target = self
+                .active_uploads
+                .get_mut(&orig_uid)
+                .or_else(|| self.pending_finishes.get_mut(&orig_uid))
+                .and_then(|h| h.pending_summary_deltas.get_mut(&pid).filter(|cur| cur.hands > 0));
+            if let Some(entry) = target {
+                if d.net_bb_sum != 0.0 || d.ev_bb_sum != 0.0 {
+                    entry.merge(d);
+                }
+            } else {
+                all_routed = false;
+            }
+        }
+        all_routed
+    }
+
+    // Server jobs end on a failed finish. Recover before the next import or maintenance
+    // operation even if nobody retries the old upload ID. Stop on the first persistent error.
+    pub fn retry_pending_finishes(&mut self) -> Result<()> {
+        while let Some(id) = self.pending_finishes.keys().next().copied() {
+            self.finish_streaming_upload(id)?;
+        }
+        Ok(())
     }
 
     /// Record hands that were fast-skipped as guaranteed live duplicates directly inside worker threads
@@ -1584,34 +3820,429 @@ impl Database {
             return Ok(());
         }
         self.require_writable()?;
-        let upload_rec = {
+        {
             let handle = self.active_uploads.get_mut(&upload_id).ok_or_else(|| {
                 StorageError::NotFound(format!("active streaming upload {upload_id} not found"))
             })?;
-            handle.hands_parsed = handle.hands_parsed.saturating_add(deduped_count);
-            handle.hands_deduped = handle.hands_deduped.saturating_add(deduped_count);
+            let mut next_rooms = handle.rooms.clone();
             for r in rooms {
                 if !r.trim().is_empty() {
-                    handle.rooms.insert(r.trim().to_string());
+                    next_rooms.insert(r.trim().to_string());
                 }
             }
-            let all_rooms: Vec<String> = handle.rooms.iter().cloned().collect();
-            let rooms_json = serde_json::to_string(&all_rooms)?;
-            UploadRecord {
+            let rec = UploadRecord {
                 upload_id,
                 created_at: handle.created_at,
                 source_path: handle.source_path.clone(),
-                rooms_json,
-                hands_parsed: handle.hands_parsed,
+                rooms_json: serde_json::to_string(&next_rooms)?,
+                hands_parsed: handle.hands_parsed.saturating_add(deduped_count),
                 hands_inserted: handle.hands_inserted,
-                hands_deduped: handle.hands_deduped,
+                hands_deduped: handle.hands_deduped.saturating_add(deduped_count),
                 cards_merged: handle.cards_merged,
                 hands_quarantined: handle.hands_quarantined,
                 tombstoned: false,
-            }
-        };
-        self.meta.update_upload_totals(&upload_rec)
+            };
+            self.meta.update_upload_totals(&rec)?;
+            handle.rooms = next_rooms;
+            handle.hands_parsed = rec.hands_parsed;
+            handle.hands_deduped = rec.hands_deduped;
+        }
+        Ok(())
     }
+
+#[inline]
+fn board_cards_mask(hand: &HandRec) -> u64 {
+    let mut mask = 0u64;
+    let nb = (hand.num_boards as usize).min(3);
+    for b in 0..nb {
+        let len = (hand.board_lens[b] as usize).min(5);
+        for c_idx in 0..len {
+            let c = hand.boards[b * 5 + c_idx];
+            if c < 52 {
+                mask |= 1u64 << c;
+            }
+        }
+    }
+    mask
+}
+
+/// Validates that revealing `incoming` hole cards onto `existing` introduces zero duplicate
+/// or conflicting cards against already-known cards on `existing`, other seats, or boards.
+fn hole_cards_compatible_for_merge(
+    existing_len: u8,
+    existing_cards: &[u8; 6],
+    inc_len: u8,
+    inc_cards: &[u8; 6],
+    other_seats_and_boards_mask: u64,
+) -> bool {
+    let il = inc_len as usize;
+    let el = (existing_len as usize).min(6);
+    if il == 0 || il > 6 || il <= el {
+        return false;
+    }
+    let mut inc_mask = 0u64;
+    for &c in &inc_cards[..il] {
+        if c >= 52 {
+            return false;
+        }
+        let bit = 1u64 << c;
+        if (inc_mask & bit) != 0 || (other_seats_and_boards_mask & bit) != 0 {
+            return false;
+        }
+        inc_mask |= bit;
+    }
+    for &ec in &existing_cards[..el] {
+        if ec >= 52 || (inc_mask & (1u64 << ec)) == 0 {
+            return false;
+        }
+    }
+    true
+}
+
+fn summarize_events_accounting_inputs(
+    hand_rec: &HandRec,
+    events: &[EventV2Rec],
+) -> (Units, Units, Units, bool, Units, Units) {
+    let mut put_in: Units = 0;
+    let mut returned: Units = 0;
+    let mut collected: Units = 0;
+    let mut has_cashout = (hand_rec.flags & hand_flags::HAS_CASHOUT) != 0;
+    let mut splash_ev_sum: Units = 0;
+    for ev in events {
+        match ActionKind::from_u8(ev.action) {
+            ActionKind::SplashDrop => {
+                splash_ev_sum += ev.amount.max(0);
+            }
+            ActionKind::PostAnte
+            | ActionKind::PostSb
+            | ActionKind::PostBb
+            | ActionKind::PostDead
+            | ActionKind::PostStraddle
+            | ActionKind::PostAutoAllin
+            | ActionKind::Call
+            | ActionKind::Bet
+            | ActionKind::Raise
+            | ActionKind::AllIn => {
+                put_in += ev.amount.max(0);
+            }
+            ActionKind::UncalledReturn => {
+                returned += ev.amount.max(0);
+            }
+            ActionKind::Collect => {
+                collected += ev.amount.max(0);
+            }
+            ActionKind::CashOut => {
+                has_cashout = true;
+                collected += ev.amount.max(0);
+            }
+            _ => {}
+        }
+    }
+    let initial_pot = if !events.is_empty() {
+        events[0].pot_before.max(0)
+    } else {
+        0
+    };
+    (
+        put_in,
+        returned,
+        collected,
+        has_cashout,
+        initial_pot,
+        splash_ev_sum,
+    )
+}
+
+fn default_reconstructed_accounting(
+    hand_rec: &HandRec,
+    total_put: Units,
+    total_ret: Units,
+    total_col: Units,
+    has_cashout: bool,
+    initial_pot: Units,
+    splash_ev_sum: Units,
+    has_events: bool,
+) -> (meta::HandAccountingExt, bool) {
+    let splash_dropped_units = initial_pot.max(hand_rec.splash_units.max(0));
+    let splash_fee_units = (splash_dropped_units - hand_rec.splash_units).max(0);
+    let residual =
+        total_put - total_ret - total_col - hand_rec.rake_units + splash_dropped_units - splash_fee_units;
+    let (jackpot_units, cashout_fee_units) = if has_cashout {
+        (0, residual)
+    } else {
+        let jp = residual.max(0);
+        (jp, residual - jp)
+    };
+    let splash_ev_conflict =
+        has_events && splash_ev_sum > 0 && initial_pot > 0 && splash_ev_sum != initial_pot;
+    let ambiguous = (hand_rec.splash_units != 0 && !has_events)
+        || (has_events && initial_pot < hand_rec.splash_units)
+        || splash_ev_conflict
+        || has_cashout
+        || (!has_cashout && residual < 0);
+    (
+        meta::HandAccountingExt {
+            splash_fee_units,
+            splash_dropped_units,
+            jackpot_units,
+            cashout_fee_units,
+            declared_net_layers: Vec::new(),
+        },
+        ambiguous,
+    )
+}
+
+fn hand_accounting_ext_if_needed(hand: &CanonicalHand) -> Option<meta::HandAccountingExt> {
+    let actual = meta::HandAccountingExt {
+        splash_fee_units: hand.accounting.splash_fee_units,
+        splash_dropped_units: hand.accounting.splash_dropped_units,
+        jackpot_units: hand.accounting.jackpot_units,
+        cashout_fee_units: hand.accounting.cashout_fee_units,
+        declared_net_layers: hand.accounting.declared_net_layers.clone(),
+    };
+    let (ev_put, ev_ret, ev_col, has_cashout, initial_pot, splash_ev_sum) =
+        Self::summarize_events_accounting_inputs(&hand.hand_rec, &hand.events);
+    let (def, ambiguous) = Self::default_reconstructed_accounting(
+        &hand.hand_rec,
+        ev_put,
+        ev_ret,
+        ev_col,
+        has_cashout,
+        initial_pot,
+        splash_ev_sum,
+        !hand.events.is_empty(),
+    );
+    if ambiguous || actual != def || !actual.declared_net_layers.is_empty() {
+        Some(actual)
+    } else {
+        None
+    }
+}
+
+fn rebuild_canonical_hand_from_stored(
+    hand_rec: HandRec,
+    events: Vec<EventV2Rec>,
+    mut players: Vec<PlayerHandRec>,
+    raw_text: String,
+    ext_accounting: Option<meta::HandAccountingExt>,
+) -> (CanonicalHand, bool) {
+    players.sort_unstable_by_key(|p| p.seat_idx);
+    let n = players.len();
+    let mut put_in = vec![0 as Units; n];
+    let mut ret = vec![0 as Units; n];
+    let mut col = vec![0 as Units; n];
+    let mut folded_street: Vec<Option<Street>> = vec![None; n];
+    let mut is_allin = vec![false; n];
+    let mut allin_street: Vec<Option<Street>> = vec![None; n];
+    let mut has_active_event = vec![false; n];
+    let mut has_cashout = (hand_rec.flags & hand_flags::HAS_CASHOUT) != 0;
+    let mut splash_ev_sum: Units = 0;
+
+    for ev in &events {
+        let act = ActionKind::from_u8(ev.action);
+        if act == ActionKind::SplashDrop {
+            splash_ev_sum += ev.amount.max(0);
+            continue;
+        }
+        let s = ev.actor_seat as usize;
+        if s >= n {
+            continue;
+        }
+        let st = Street::from_u8(ev.street);
+        match act {
+            ActionKind::PostAnte
+            | ActionKind::PostSb
+            | ActionKind::PostBb
+            | ActionKind::PostDead
+            | ActionKind::PostStraddle
+            | ActionKind::PostAutoAllin
+            | ActionKind::Call
+            | ActionKind::Bet
+            | ActionKind::Raise
+            | ActionKind::AllIn => {
+                if matches!(
+                    act,
+                    ActionKind::Call | ActionKind::Bet | ActionKind::Raise | ActionKind::AllIn
+                ) {
+                    has_active_event[s] = true;
+                }
+                put_in[s] += ev.amount.max(0);
+                if (ev.flags & (ev_flags::STRICT_ALLIN | ev_flags::H2N_ALLIN_15BB)) != 0
+                    || act == ActionKind::AllIn
+                    || act == ActionKind::PostAutoAllin
+                {
+                    is_allin[s] = true;
+                    allin_street[s].get_or_insert(st);
+                }
+            }
+            ActionKind::UncalledReturn => {
+                ret[s] += ev.amount.max(0);
+            }
+            ActionKind::Collect => {
+                has_active_event[s] = true;
+                col[s] += ev.amount.max(0);
+            }
+            ActionKind::CashOut => {
+                has_cashout = true;
+                has_active_event[s] = true;
+                col[s] += ev.amount.max(0);
+            }
+            ActionKind::Fold => {
+                has_active_event[s] = true;
+                folded_street[s].get_or_insert(st);
+            }
+            ActionKind::Check | ActionKind::Show | ActionKind::Muck => {
+                has_active_event[s] = true;
+            }
+            _ => {}
+        }
+    }
+
+    let has_full_board = hand_rec.board_lens[0]
+        .max(hand_rec.board_lens[1])
+        .max(hand_rec.board_lens[2])
+        >= 5;
+    let total_put: Units = put_in.iter().sum();
+    let total_ret: Units = ret.iter().sum();
+    let total_col: Units = col.iter().sum();
+    let initial_pot = if !events.is_empty() {
+        events[0].pot_before.max(0)
+    } else {
+        0
+    };
+    let (recovered, accounting_ambiguous) = if let Some(ext) = ext_accounting {
+        (ext, false)
+    } else if !raw_text.is_empty() {
+        if let Some(sp) = pd_model::pot_layers::parse_declared_pots_from_raw_text(&raw_text)
+            .filter(|sp| sp.first_error().is_none())
+        {
+            let has_events = !events.is_empty();
+            let mut raw_ambiguous = false;
+            let (splash_dropped_units, splash_fee_units) = if sp.splash_fee > 0 {
+                let from_raw = hand_rec.splash_units + sp.splash_fee;
+                if from_raw < 0 || (has_events && from_raw != initial_pot) {
+                    raw_ambiguous = true;
+                }
+                let sd = from_raw.max(0);
+                (sd, sp.splash_fee)
+            } else {
+                if has_events
+                    && (initial_pot < hand_rec.splash_units
+                        || (splash_ev_sum > 0 && initial_pot > 0 && splash_ev_sum != initial_pot))
+                {
+                    raw_ambiguous = true;
+                }
+                let sd = initial_pot.max(hand_rec.splash_units.max(0));
+                (sd, (sd - hand_rec.splash_units).max(0))
+            };
+            let residual = total_put - total_ret - total_col - hand_rec.rake_units
+                + splash_dropped_units
+                - splash_fee_units;
+            let (jackpot_units, cashout_fee_units) = if sp.jackpot > 0 {
+                (sp.jackpot, residual - sp.jackpot)
+            } else if has_cashout {
+                (0, residual)
+            } else {
+                let jp = residual.max(0);
+                (jp, residual - jp)
+            };
+            (
+                meta::HandAccountingExt {
+                    splash_fee_units,
+                    splash_dropped_units,
+                    jackpot_units,
+                    cashout_fee_units,
+                    declared_net_layers: Vec::new(),
+                },
+                raw_ambiguous || (!has_cashout && residual < 0),
+            )
+        } else {
+            Self::default_reconstructed_accounting(
+                &hand_rec,
+                total_put,
+                total_ret,
+                total_col,
+                has_cashout,
+                initial_pot,
+                splash_ev_sum,
+                !events.is_empty(),
+            )
+        }
+    } else {
+        Self::default_reconstructed_accounting(
+            &hand_rec,
+            total_put,
+            total_ret,
+            total_col,
+            has_cashout,
+            initial_pot,
+            splash_ev_sum,
+            !events.is_empty(),
+        )
+    };
+    let splash_dropped_units = recovered.splash_dropped_units;
+    let splash_fee_units = recovered.splash_fee_units;
+    let jackpot_units = recovered.jackpot_units;
+    let cashout_fee_units = recovered.cashout_fee_units;
+    let declared_net_layers = recovered.declared_net_layers;
+
+    let canonical_players: Vec<CanonicalPlayer> = players
+        .into_iter()
+        .enumerate()
+        .map(|(i, rec)| {
+            let has_active_flag = (rec.preflop_flags
+                & (pf_flags::SAW_FLOP
+                    | pf_flags::SAW_TURN
+                    | pf_flags::SAW_RIVER
+                    | pf_flags::WENT_TO_SD
+                    | pf_flags::WON_ANY_POT
+                    | pf_flags::BB_WALK))
+                != 0;
+            let eff_folded_street = if folded_street[i].is_some() {
+                folded_street[i]
+            } else if !has_active_event[i] && !has_active_flag && (has_full_board || !is_allin[i]) {
+                Some(Street::Preflop)
+            } else {
+                None
+            };
+            CanonicalPlayer {
+                player_name: String::new(),
+                rec,
+                total_put_in: put_in[i],
+                total_returned: ret[i],
+                total_collected: col[i],
+                folded_street: eff_folded_street,
+                is_allin: is_allin[i],
+                allin_street: allin_street[i],
+            }
+        })
+        .collect();
+
+    (
+        CanonicalHand {
+            hand_rec,
+            events,
+            players: canonical_players,
+            accounting: HandAccounting {
+                total_put_in: total_put,
+                total_returned: total_ret,
+                total_collected: total_col,
+                rake_units: hand_rec.rake_units,
+                splash_fee_units,
+                splash_dropped_units,
+                jackpot_units,
+                cashout_fee_units,
+                declared_net_layers,
+                imbalance_units: 0,
+            },
+            room_hand_id: String::new(),
+            tournament_id: None,
+            table_name: String::new(),
+            raw_text,
+        },
+        accounting_ambiguous,
+    )
+}
 
     /// Phase 1 (brief write lock) of lock-free streaming chunk ingest: deduplicates against
     /// `dedup.idx`, resolves players in SQLite, reserves segment/hand UIDs, and builds an
@@ -1623,8 +4254,12 @@ impl Database {
         hands: Vec<CanonicalHand>,
         quarantined_in: Vec<(String, String, QuarantineReason)>,
     ) -> Result<PreparedChunkWork> {
-        self.require_writable()?;
+        let writer_lock = self.reserve_segment_output()?;
         self.dedup.ensure_dedup_loaded()?;
+        let prepared_overlay_count = self.dedup.on_disk_overlay_count();
+        let prepared_ev_overlay_count = self.dedup.on_disk_ev_overlay_count();
+        let prepared_ev_backfill_pending = self.manifest.ev_overlay_backfill_pending;
+        let prepared_tombstoned_count = self.tombstoned_uploads.len();
 
         let (source_str, opts, created_at) = {
             let handle = self.active_uploads.get(&upload_id).ok_or_else(|| {
@@ -1637,18 +4272,19 @@ impl Database {
 
         // Deduplicate repeated quarantine entries against live quarantine_log so re-importing
         // the exact same pack never doubles Quarantine counts.
+        let mut pending_fingerprints = HashSet::new();
         let quarantined: Vec<(String, String, QuarantineReason)> = if quarantined_in.is_empty() {
             Vec::new()
         } else {
             if self.quarantine_seen.is_none() {
                 self.quarantine_seen = Some(self.meta.load_live_quarantine_fingerprints()?);
             }
-            let seen = self.quarantine_seen.as_mut().unwrap();
+            let seen = self.quarantine_seen.as_ref().unwrap();
             let mut unique_q = Vec::with_capacity(quarantined_in.len());
             for (room_hint, raw_snippet, reason) in quarantined_in {
                 let reason_s = reason.to_string();
                 let fp = quarantine_fingerprint(&room_hint, &reason_s, &raw_snippet);
-                if seen.insert(fp) {
+                if !seen.contains(&fp) && pending_fingerprints.insert(fp) {
                     unique_q.push((room_hint, raw_snippet, reason));
                 }
             }
@@ -1669,10 +4305,22 @@ impl Database {
         let mut batch_seen: HashMap<u64, usize, BuildHasherDefault<IdentityU64Hasher>> =
             HashMap::default();
         let mut new_overlays: Vec<CardOverlayRec> = Vec::new();
-        let mut known_seat_lens: HashMap<(u64, u8), u8> = HashMap::new();
+        let mut new_ev_overlays: Vec<EvOverlayRec> = Vec::new();
+        let mut same_upload_unflushed_ev_deltas: Vec<(u64, PlayerSummaryDelta)> = Vec::new();
+        let mut preexisting_ev_deltas: Vec<(u32, u64, u64, PlayerSummaryDelta)> = Vec::new();
+        let mut known_seat_cards: HashMap<(u64, u8), (u8, [u8; 6])> = HashMap::new();
+        struct TouchedCommittedEvHand {
+            seg_id: u32,
+            local_idx: u32,
+            ev_upload_id: u32,
+            orig_hand: HandRec,
+            orig_players: Vec<PlayerHandRec>,
+            cur_players: Vec<PlayerHandRec>,
+        }
+        let mut touched_ev_hands: HashMap<u64, TouchedCommittedEvHand> = HashMap::new();
         // Chunk-local bounded cache (<=64 blocks, dropped on return) for duplicate card-merge lookups.
         let mut dup_block_cache: HashMap<(u32, usize), Vec<PlayerHandRec>> = HashMap::new();
-        let mut pending_mask_updates: Vec<(u64, u16)> = Vec::new();
+        let mut pending_mask_updates: Vec<(u64, u64)> = Vec::new();
 
         let mut hands_deduped = 0u64;
         let mut cards_merged = 0u64;
@@ -1690,24 +4338,45 @@ impl Database {
             if let Some(&prev_idx) = batch_seen.get(&dkey) {
                 hands_deduped += 1;
                 let existing = &mut accepted[prev_idx];
-                let mut exposed_cnt = 0usize;
+                let board_mask = Self::board_cards_mask(&existing.hand_rec);
+                let mut merged_any_in_hand = false;
                 for inc_p in &hand.players {
                     if inc_p.rec.hole_len == 0 {
                         continue;
+                    }
+                    let mut other_mask = board_mask;
+                    for op in &existing.players {
+                        if op.rec.seat_no == inc_p.rec.seat_no {
+                            continue;
+                        }
+                        let ol = (op.rec.hole_len as usize).min(6);
+                        for &c in &op.rec.hole_cards[..ol] {
+                            if c < 52 {
+                                other_mask |= 1u64 << c;
+                            }
+                        }
                     }
                     if let Some(ex_p) = existing
                         .players
                         .iter_mut()
                         .find(|p| p.rec.seat_no == inc_p.rec.seat_no)
                     {
-                        if inc_p.rec.hole_len > ex_p.rec.hole_len {
+                        if Self::hole_cards_compatible_for_merge(
+                            ex_p.rec.hole_len,
+                            &ex_p.rec.hole_cards,
+                            inc_p.rec.hole_len,
+                            &inc_p.rec.hole_cards,
+                            other_mask,
+                        ) {
                             ex_p.rec.hole_len = inc_p.rec.hole_len;
                             ex_p.rec.hole_cards = inc_p.rec.hole_cards;
                             ex_p.rec.preflop_flags |= pf_flags::HAS_HOLE_CARDS;
+                            merged_any_in_hand = true;
                             cards_merged += 1;
                         }
                     }
                 }
+                let mut exposed_cnt = 0usize;
                 for p in &existing.players {
                     if p.rec.hole_len > 0 {
                         exposed_cnt += 1;
@@ -1716,101 +4385,220 @@ impl Database {
                 if exposed_cnt >= 2 {
                     existing.hand_rec.flags |= hand_flags::HAS_EXPOSED_CARDS;
                 }
+                if merged_any_in_hand {
+                    pd_equity::enrich_hand(existing);
+                    let _ = pd_equity::compute_allin_ev_in_place(existing);
+                }
                 continue;
             }
 
             // 2. Check existing committed live hand in dedup.idx
             if let Some(loc) = self.dedup.get_by_dedup_key(dkey) {
-                if let Some(seg) = self.segment_by_id(loc.segment_id) {
-                    if let Some(existing_hand) = seg.hand(loc.local_idx) {
-                        if !self.tombstoned_uploads.contains(&existing_hand.upload_id) {
-                            hands_deduped += 1;
-                            let mut incoming_mask: u16 = 0;
-                            for p in &hand.players {
-                                if p.rec.hole_len > 0 {
-                                    incoming_mask |= seat_exposed_bit(p.rec.seat_no);
-                                }
-                            }
-                            // Fast-path O(1) skip: `loc.exposed_mask` bit is set ONLY when stored
-                            // seat already holds FULL hole cards (`>= full_hole_card_count`), so
-                            // `(incoming_mask & !loc.exposed_mask) == 0` guarantees zero possible merge!
-                            if incoming_mask == 0
-                                || (loc.exposed_mask != UNKNOWN_EXPOSED_MASK
-                                    && (incoming_mask & !loc.exposed_mask) == 0)
-                            {
-                                continue;
-                            }
-
-                            let full_len = full_hole_card_count(existing_hand.game_type);
-                            let base_players =
-                                seg.hand_players_ephemeral_cached(loc.local_idx, &mut dup_block_cache);
-                            let mut resolved_mask: u16 = if loc.exposed_mask != UNKNOWN_EXPOSED_MASK {
-                                loc.exposed_mask
-                            } else {
-                                0
-                            };
-                            for bp in &base_players {
-                                if bp.hole_len >= full_len {
-                                    resolved_mask |= seat_exposed_bit(bp.seat_no);
-                                }
-                            }
-                            for inc_p in &hand.players {
-                                if inc_p.rec.hole_len == 0 {
-                                    continue;
-                                }
-                                let seat_bit = seat_exposed_bit(inc_p.rec.seat_no);
-                                if (resolved_mask & seat_bit) != 0 && inc_p.rec.hole_len <= full_len {
-                                    continue;
-                                }
-                                let key = (loc.hand_uid, inc_p.rec.seat_no);
-                                let current_len = if let Some(&cached) = known_seat_lens.get(&key) {
-                                    cached
-                                } else {
-                                    let base_len = base_players
-                                        .iter()
-                                        .find(|bp| bp.seat_no == inc_p.rec.seat_no)
-                                        .map(|bp| bp.hole_len)
-                                        .unwrap_or(0);
-                                    let ov_len = self
-                                        .dedup
-                                        .best_overlay(
-                                            loc.hand_uid,
-                                            inc_p.rec.seat_no,
-                                            base_len,
-                                            &self.tombstoned_uploads,
-                                        )
-                                        .map(|o| o.hole_len)
-                                        .unwrap_or(base_len);
-                                    known_seat_lens.insert(key, ov_len);
-                                    ov_len
-                                };
-                                if current_len >= full_len {
-                                    resolved_mask |= seat_exposed_bit(inc_p.rec.seat_no);
-                                }
-
-                                if inc_p.rec.hole_len > current_len {
-                                    new_overlays.push(CardOverlayRec {
-                                        hand_uid: loc.hand_uid,
-                                        upload_id,
-                                        seat_no: inc_p.rec.seat_no,
-                                        hole_len: inc_p.rec.hole_len,
-                                        hole_cards: inc_p.rec.hole_cards,
-                                        _pad: [0; 4],
-                                    });
-                                    known_seat_lens.insert(key, inc_p.rec.hole_len);
-                                    if inc_p.rec.hole_len >= full_len {
-                                        resolved_mask |= seat_exposed_bit(inc_p.rec.seat_no);
-                                    }
-                                    cards_merged += 1;
-                                }
-                            }
-                            let clean_mask = resolved_mask & !UNKNOWN_EXPOSED_MASK;
-                            if loc.exposed_mask != clean_mask {
-                                pending_mask_updates.push((dkey, clean_mask));
-                            }
-                            continue;
+                let seg = self.segment_by_id(loc.segment_id).ok_or_else(|| StorageError::Corrupt {
+                    path: self.root.join("dedup.idx"),
+                    detail: format!(
+                        "dedup entry references missing segment {} for hand_uid {}",
+                        loc.segment_id, loc.hand_uid
+                    ),
+                })?;
+                let existing_hand = seg.hand(loc.local_idx).ok_or_else(|| StorageError::Corrupt {
+                    path: seg.dir().join("hands.bin"),
+                    detail: format!(
+                        "dedup entry points to invalid local_idx {} in segment {}",
+                        loc.local_idx, loc.segment_id
+                    ),
+                })?;
+                if existing_hand.dedup_key != dkey || existing_hand.hand_uid != loc.hand_uid {
+                    return Err(StorageError::Corrupt {
+                        path: self.root.join("dedup.idx"),
+                        detail: format!(
+                            "dedup key/UID mismatch: idx=({dkey}, {}) != segment=({}, {})",
+                            loc.hand_uid, existing_hand.dedup_key, existing_hand.hand_uid
+                        ),
+                    });
+                }
+                if !self.tombstoned_uploads.contains(&existing_hand.upload_id) {
+                    hands_deduped += 1;
+                    let mut incoming_mask: u64 = 0;
+                    for p in &hand.players {
+                        if p.rec.hole_len > 0 {
+                            incoming_mask |= seat_exposed_bit(p.rec.seat_no);
                         }
                     }
+                    // Fast-path O(1) skip: `loc.exposed_mask` bit is set ONLY when stored
+                    // seat already holds FULL hole cards (`>= full_hole_card_count`), so
+                    // `(incoming_mask & !loc.exposed_mask) == 0` guarantees zero possible merge,
+                    // UNLESS this legacy DB still has unbackfilled card overlays needing EV heal.
+                    let needs_legacy_ev_heal = self.manifest.ev_overlay_backfill_pending
+                        && self
+                            .dedup
+                            .has_live_card_overlay_for_hand(loc.hand_uid, &self.tombstoned_uploads)
+                        && !self
+                            .dedup
+                            .has_live_ev_overlay_for_hand(loc.hand_uid, &self.tombstoned_uploads);
+                    if !needs_legacy_ev_heal
+                        && (incoming_mask == 0
+                            || ((incoming_mask
+                                & (UNKNOWN_EXPOSED_MASK | dedup::OVERFLOW_EXPOSED_BIT))
+                                == 0
+                                && loc.exposed_mask != UNKNOWN_EXPOSED_MASK
+                                && (incoming_mask & !loc.exposed_mask) == 0))
+                    {
+                        continue;
+                    }
+
+                    let full_len = full_hole_card_count(existing_hand.game_type);
+                    let base_players = seg.try_hand_players_ephemeral_cached(
+                        loc.local_idx,
+                        &mut dup_block_cache,
+                    )?;
+                    let mut resolved_mask: u64 = if loc.exposed_mask != UNKNOWN_EXPOSED_MASK {
+                        loc.exposed_mask
+                    } else {
+                        0
+                    };
+                    for bp in &base_players {
+                        if bp.hole_len >= full_len {
+                            resolved_mask |= seat_exposed_bit(bp.seat_no);
+                        }
+                    }
+
+                    // Ensure we know current cards across every seat (base + committed overlays + chunk overlays)
+                    let mut seat_cards: Vec<(u8, u8, [u8; 6])> = Vec::with_capacity(base_players.len());
+                    for bp in &base_players {
+                        let key = (loc.hand_uid, bp.seat_no);
+                        let cur = if let Some(&cached) = known_seat_cards.get(&key) {
+                            cached
+                        } else if let Some(ov) = self.dedup.best_overlay(
+                            loc.hand_uid,
+                            bp.seat_no,
+                            bp.hole_len,
+                            &self.tombstoned_uploads,
+                        ) {
+                            let val = (ov.hole_len, ov.hole_cards);
+                            known_seat_cards.insert(key, val);
+                            val
+                        } else {
+                            let val = (bp.hole_len, bp.hole_cards);
+                            known_seat_cards.insert(key, val);
+                            val
+                        };
+                        if cur.0 >= full_len {
+                            resolved_mask |= seat_exposed_bit(bp.seat_no);
+                        }
+                        seat_cards.push((bp.seat_no, cur.0, cur.1));
+                    }
+
+                    let board_mask = Self::board_cards_mask(existing_hand);
+                    let mut merged_any_for_hand = false;
+                    for inc_p in &hand.players {
+                        if inc_p.rec.hole_len == 0 {
+                            continue;
+                        }
+                        let seat_bit = seat_exposed_bit(inc_p.rec.seat_no);
+                        if seat_bit != dedup::OVERFLOW_EXPOSED_BIT
+                            && resolved_mask != UNKNOWN_EXPOSED_MASK
+                            && (resolved_mask & seat_bit) != 0
+                            && inc_p.rec.hole_len <= full_len
+                        {
+                            continue;
+                        }
+                        let Some(sc_idx) = seat_cards.iter().position(|(sn, _, _)| *sn == inc_p.rec.seat_no) else {
+                            continue;
+                        };
+                        let mut other_mask = board_mask;
+                        for (i, &(_, ol, oc)) in seat_cards.iter().enumerate() {
+                            if i == sc_idx {
+                                continue;
+                            }
+                            let cl = (ol as usize).min(6);
+                            for &c in &oc[..cl] {
+                                if c < 52 {
+                                    other_mask |= 1u64 << c;
+                                }
+                            }
+                        }
+                        let (_, cur_len, cur_cards) = seat_cards[sc_idx];
+                        if cur_len >= full_len {
+                            resolved_mask |= seat_bit;
+                        }
+                        if Self::hole_cards_compatible_for_merge(
+                            cur_len,
+                            &cur_cards,
+                            inc_p.rec.hole_len,
+                            &inc_p.rec.hole_cards,
+                            other_mask,
+                        ) {
+                            new_overlays.push(CardOverlayRec {
+                                hand_uid: loc.hand_uid,
+                                upload_id,
+                                seat_no: inc_p.rec.seat_no,
+                                hole_len: inc_p.rec.hole_len,
+                                hole_cards: inc_p.rec.hole_cards,
+                                _pad: [0; 4],
+                            });
+                            known_seat_cards.insert(
+                                (loc.hand_uid, inc_p.rec.seat_no),
+                                (inc_p.rec.hole_len, inc_p.rec.hole_cards),
+                            );
+                            seat_cards[sc_idx].1 = inc_p.rec.hole_len;
+                            seat_cards[sc_idx].2 = inc_p.rec.hole_cards;
+                            if inc_p.rec.hole_len >= full_len {
+                                resolved_mask |= seat_bit;
+                            }
+                            merged_any_for_hand = true;
+                            cards_merged += 1;
+                        }
+                    }
+
+                    if merged_any_for_hand || needs_legacy_ev_heal {
+                        let legacy_uid = if merged_any_for_hand {
+                            upload_id
+                        } else {
+                            let u = self
+                                .dedup
+                                .max_live_card_overlay_upload_id(loc.hand_uid, &self.tombstoned_uploads);
+                            if u != 0 { u } else { upload_id }
+                        };
+                        let entry = touched_ev_hands.entry(loc.hand_uid).or_insert_with(|| {
+                            let mut orig_hand = *existing_hand;
+                            let mut orig_players = base_players.clone();
+                            for p in &mut orig_players {
+                                self.dedup.apply_hand_and_player_overlays(
+                                    &mut orig_hand,
+                                    p,
+                                    &self.tombstoned_uploads,
+                                );
+                            }
+                            let cur_players = orig_players.clone();
+                            TouchedCommittedEvHand {
+                                seg_id: loc.segment_id,
+                                local_idx: loc.local_idx,
+                                ev_upload_id: legacy_uid,
+                                orig_hand,
+                                orig_players,
+                                cur_players,
+                            }
+                        });
+                        if merged_any_for_hand {
+                            entry.ev_upload_id = upload_id;
+                        }
+                        for cp in &mut entry.cur_players {
+                            if let Some(&(_, cl, cc)) = seat_cards.iter().find(|&&(sn, _, _)| sn == cp.seat_no) {
+                                cp.hole_len = cl;
+                                cp.hole_cards = cc;
+                                if cl > 0 {
+                                    cp.preflop_flags |= pf_flags::HAS_HOLE_CARDS;
+                                }
+                            }
+                        }
+                    }
+
+                    let clean_mask = dedup::normalize_exposed_mask(resolved_mask);
+                    if loc.exposed_mask != clean_mask {
+                        pending_mask_updates.push((dkey, clean_mask));
+                    }
+                    continue;
                 }
             }
 
@@ -1823,7 +4611,132 @@ impl Database {
             accepted.push(hand);
         }
 
-        self.dedup.set_exposed_masks_batch(&pending_mask_updates);
+        let touched_ext_map = if !touched_ev_hands.is_empty() && self.meta.has_any_hand_accounting_ext()? {
+            let mut touched_uids: Vec<u64> = touched_ev_hands.keys().copied().collect();
+            touched_uids.sort_unstable();
+            self.meta.load_hand_accounting_ext(&touched_uids)?
+        } else {
+            HashMap::new()
+        };
+
+        for (hand_uid, touched) in touched_ev_hands {
+            let Some(seg) = self.segment_by_id(touched.seg_id) else {
+                continue;
+            };
+            let events = seg.read_hand_events(&touched.orig_hand)?;
+            let has_allin = touched
+                .cur_players
+                .iter()
+                .any(|p| (p.preflop_flags & pf_flags::HAD_ALLIN) != 0)
+                || events.iter().any(|e| {
+                    (e.flags & (ev_flags::STRICT_ALLIN | ev_flags::H2N_ALLIN_15BB)) != 0
+                        || matches!(
+                            ActionKind::from_u8(e.action),
+                            ActionKind::AllIn | ActionKind::PostAutoAllin
+                        )
+                });
+            let raw_text = if has_allin {
+                seg.read_raw_hand_opt(touched.local_idx)?.unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let mut upd_hand = touched.orig_hand;
+            let mut exposed_cnt = 0usize;
+            for p in &touched.cur_players {
+                if p.hole_len > 0 {
+                    exposed_cnt += 1;
+                }
+            }
+            if exposed_cnt >= 2 {
+                upd_hand.flags |= hand_flags::HAS_EXPOSED_CARDS;
+            }
+            let stored_ext = match seg.accounting_ext_for(hand_uid)? {
+                Some(ext) => Some(ext),
+                None => touched_ext_map.get(&hand_uid).cloned(),
+            };
+            let (mut ch, accounting_ambiguous) = Self::rebuild_canonical_hand_from_stored(
+                upd_hand,
+                events,
+                touched.cur_players,
+                raw_text,
+                stored_ext,
+            );
+            pd_equity::enrich_hand(&mut ch);
+            if accounting_ambiguous {
+                ch.hand_rec.flags = (ch.hand_rec.flags & !hand_flags::HAS_ALLIN_EQUITY)
+                    | hand_flags::ALLIN_EV_CONFLICTING_POT;
+                for cp in &mut ch.players {
+                    cp.rec.ev_net_units = cp.rec.net_units;
+                }
+            } else {
+                let _ = pd_equity::compute_allin_ev_in_place(&mut ch);
+            }
+
+            let new_flags_byte = ev_overlay_flags_from_u32(ch.hand_rec.flags);
+            let flags_changed = (ch.hand_rec.flags
+                & (hand_flags::HAS_ALLIN_EQUITY
+                    | hand_flags::ALLIN_EV_CONFLICTING_POT
+                    | hand_flags::HAS_EXPOSED_CARDS
+                    | hand_flags::ALLIN_EV_TOO_MANY_PLAYERS))
+                != (touched.orig_hand.flags
+                    & (hand_flags::HAS_ALLIN_EQUITY
+                        | hand_flags::ALLIN_EV_CONFLICTING_POT
+                        | hand_flags::HAS_EXPOSED_CARDS
+                        | hand_flags::ALLIN_EV_TOO_MANY_PLAYERS));
+            let any_player_changed = ch.players.iter().any(|cp| {
+                touched
+                    .orig_players
+                    .iter()
+                    .find(|op| op.seat_no == cp.rec.seat_no)
+                    .is_some_and(|op| {
+                        cp.rec.ev_net_units != op.ev_net_units
+                            || cp.rec.flop_hand_class != op.flop_hand_class
+                            || cp.rec.turn_hand_class != op.turn_hand_class
+                            || cp.rec.river_hand_class != op.river_hand_class
+                    })
+            });
+            if flags_changed || any_player_changed {
+                let bb_f = (ch.hand_rec.bb_units.max(1)) as f64;
+                let same_unflushed_owner = touched.orig_hand.upload_id == upload_id
+                    && self
+                        .active_uploads
+                        .get(&upload_id)
+                        .and_then(|h| h.unflushed_from_hand_uid)
+                        .is_some_and(|lo| hand_uid >= lo);
+                for cp in &ch.players {
+                    if let Some(op) = touched.orig_players.iter().find(|o| o.seat_no == cp.rec.seat_no) {
+                        let mut d = PlayerSummaryDelta::default();
+                        if cp.rec.ev_net_units != op.ev_net_units {
+                            d.ev_bb_sum = ((cp.rec.ev_net_units - op.ev_net_units) as f64) / bb_f;
+                        }
+                        if same_unflushed_owner {
+                            if d.ev_bb_sum != 0.0 {
+                                same_upload_unflushed_ev_deltas.push((op.player_id, d));
+                            }
+                        } else {
+                            preexisting_ev_deltas.push((
+                                touched.orig_hand.upload_id,
+                                hand_uid,
+                                op.player_id,
+                                d,
+                            ));
+                        }
+                    }
+                    new_ev_overlays.push(EvOverlayRec {
+                        hand_uid,
+                        ev_net_units: cp.rec.ev_net_units,
+                        upload_id: touched.ev_upload_id,
+                        seat_no: cp.rec.seat_no,
+                        flags: new_flags_byte,
+                        flop_hand_class: cp.rec.flop_hand_class,
+                        turn_hand_class: cp.rec.turn_hand_class,
+                        river_hand_class: cp.rec.river_hand_class,
+                        _pad: [0; 3],
+                        ev_seq: 0,
+                    });
+                }
+            }
+        }
 
         // Single-pass player resolution: assign cached `player_id` immediately so the push pass skips
         // hash lookups for all already-known players, and collect unique missing `(room_id, &str)`
@@ -1882,6 +4795,7 @@ impl Database {
                         pt.insert(pid, Some((rid, name)));
                     }
                 }
+                self.invalidate_player_room_caches();
             }
         }
 
@@ -1890,7 +4804,7 @@ impl Database {
         let mut segment_dir: Option<PathBuf> = None;
         let mut writer_opt: Option<SegmentWriter> = None;
         let mut new_dedup_entries: Vec<DedupEntry> = Vec::with_capacity(accepted.len());
-        let mut new_dedup_masks: Vec<u16> = Vec::with_capacity(accepted.len());
+        let mut new_dedup_masks: Vec<u64> = Vec::with_capacity(accepted.len());
         let mut first_hand_uid: Option<u64> = None;
         let mut last_hand_uid: Option<u64> = None;
         let mut next_hand_uid = self.manifest.next_hand_uid;
@@ -1898,7 +4812,16 @@ impl Database {
 
         if !accepted.is_empty() {
             let seg_id = next_segment_id;
-            next_segment_id = next_segment_id.saturating_add(1);
+            next_segment_id = next_segment_id.checked_add(1).ok_or_else(|| StorageError::Corrupt {
+                path: self.root.join("manifest.json"),
+                detail: "next_segment_id overflow".into(),
+            })?;
+            if self.segment_idx_by_id.contains_key(&seg_id) {
+                return Err(StorageError::Corrupt {
+                    path: self.root.join("manifest.json"),
+                    detail: format!("next_segment_id {seg_id} collides with active segment"),
+                });
+            }
             let seg_dir = self.root.join("segments").join(segment_dir_name(seg_id));
             let mut writer = SegmentWriter::with_capacity(
                 &seg_dir,
@@ -1913,12 +4836,18 @@ impl Database {
 
             for mut hand in accepted {
                 let hand_uid = next_hand_uid;
-                next_hand_uid = next_hand_uid.saturating_add(1);
+                next_hand_uid = next_hand_uid.checked_add(1).ok_or_else(|| StorageError::Corrupt {
+                    path: self.root.join("manifest.json"),
+                    detail: "next_hand_uid overflow".into(),
+                })?;
                 if first_hand_uid.is_none() {
                     first_hand_uid = Some(hand_uid);
                 }
                 last_hand_uid = Some(hand_uid);
 
+                if let Some(ext) = Self::hand_accounting_ext_if_needed(&hand) {
+                    writer.push_accounting_ext(hand_uid, ext);
+                }
                 hand.hand_rec.hand_uid = hand_uid;
                 hand.hand_rec.upload_id = upload_id;
                 let rid = hand.hand_rec.room_id;
@@ -1926,7 +4855,7 @@ impl Database {
 
                 player_recs_buf.clear();
                 let mut room_map_opt: Option<&FastStrMap<u64>> = None;
-                let mut hand_exposed_mask: u16 = 0;
+                let mut hand_exposed_mask: u64 = 0;
                 for mut p in hand.players {
                     let pid = if p.rec.player_id != 0 {
                         p.rec.player_id
@@ -1942,6 +4871,7 @@ impl Database {
                             .get(p.player_name.as_str())
                             .expect("player_cache populated above")
                     };
+                    writer.register_player_dict(pid, rid, &p.player_name);
                     p.rec.player_id = pid;
                     p.rec.hand_uid = hand_uid;
                     p.rec.upload_id = upload_id;
@@ -1980,6 +4910,13 @@ impl Database {
         }
 
         Ok(PreparedChunkWork {
+            writer_lock,
+            prepared_overlay_count,
+            prepared_ev_overlay_count,
+            prepared_ev_backfill_pending,
+            prepared_tombstoned_count,
+            pending_mask_updates,
+            pending_fingerprints,
             upload_id,
             source_str,
             created_at,
@@ -1998,6 +4935,9 @@ impl Database {
             new_dedup_entries,
             new_dedup_masks,
             new_overlays,
+            new_ev_overlays,
+            same_upload_unflushed_ev_deltas,
+            preexisting_ev_deltas,
             quarantined,
             chunk_rooms,
         })
@@ -2007,7 +4947,17 @@ impl Database {
     /// commits SQLite totals/summaries, registers the built segment, and updates `manifest.json`.
     pub fn commit_prepared_chunk(&mut self, built: BuiltChunkWork) -> Result<ChunkReceipt> {
         self.require_writable()?;
+        if !self.owns_segment_output(&built.writer_lock) {
+            return Err(StorageError::Busy("chunk belongs to another database".into()));
+        }
         let BuiltChunkWork {
+            writer_lock: _,
+            prepared_overlay_count,
+            prepared_ev_overlay_count,
+            prepared_ev_backfill_pending,
+            prepared_tombstoned_count,
+            pending_mask_updates,
+            pending_fingerprints,
             upload_id,
             source_str,
             created_at,
@@ -2021,149 +4971,536 @@ impl Database {
             next_hand_uid,
             next_segment_id,
             segment_id: new_segment_id,
+            segment_dir: _,
             reader: new_reader,
+            expected_accounting_ext_hash,
             new_dedup_entries,
             new_dedup_masks,
             new_overlays,
+            new_ev_overlays,
             summary_deltas,
+            preexisting_ev_deltas,
             quarantined,
             chunk_rooms,
         } = built;
 
-        // Persist dedup entries & card overlays
-        self.dedup
-            .append_dedup_entries_with_masks(&new_dedup_entries, &new_dedup_masks)?;
-        self.dedup.append_overlays(&new_overlays)?;
-
-        // Append quarantine JSONL file for easy offline inspection if any hands were quarantined
-        if !quarantined.is_empty() {
-            let q_path = self
-                .root
-                .join("quarantine")
-                .join(format!("upload_{upload_id:06}.jsonl"));
-            let q_file = OpenOptions::new().create(true).append(true).open(q_path)?;
-            let mut qw = BufWriter::new(q_file);
-            for (room_hint, raw_snippet, reason) in &quarantined {
-                let line = serde_json::json!({
-                    "upload_id": upload_id,
-                    "source_path": &source_str,
-                    "room_hint": room_hint,
-                    "reason": reason.to_string(),
-                    "raw_snippet": raw_snippet,
-                });
-                serde_json::to_writer(&mut qw, &line)?;
-                qw.write_all(b"\n")?;
+        let uncommitted_seg_dir = new_reader.as_ref().map(|r| r.dir().to_path_buf());
+        let drop_uncommitted_segment = |reader: Option<SegmentReader>| {
+            drop(reader);
+            if let Some(ref dir) = uncommitted_seg_dir {
+                let _ = fs::remove_dir_all(dir);
             }
-            qw.flush()?;
+        };
+
+        if (!new_overlays.is_empty() || !new_ev_overlays.is_empty())
+            && (self.dedup.on_disk_overlay_count() != prepared_overlay_count
+                || self.dedup.on_disk_ev_overlay_count() != prepared_ev_overlay_count
+                || self.manifest.ev_overlay_backfill_pending != prepared_ev_backfill_pending
+                || self.tombstoned_uploads.len() != prepared_tombstoned_count)
+        {
+            drop_uncommitted_segment(new_reader);
+            return Err(StorageError::Busy(
+                "overlay or EV state changed since chunk was prepared; re-prepare chunk".into(),
+            ));
         }
 
-        // Compute updated cumulative upload totals and accumulate player_summary deltas in memory.
-        // Only flush summary deltas to SQLite on chunk #1 (immediate UI visibility), every 20 chunks
-        // (~1M hands), or if >= 500k unique players accumulated — slashing SQLite B-tree write load by ~20x!
-        let (chunk_index, upload_rec, existing_q_count, summary_deltas_to_flush) = {
-            let handle = self.active_uploads.get_mut(&upload_id).ok_or_else(|| {
-                StorageError::NotFound(format!("active streaming upload {upload_id} not found"))
-            })?;
-            handle.chunks_written = handle.chunks_written.saturating_add(1);
-            if let Some(sid) = new_segment_id {
-                handle.segment_ids.push(sid);
-            }
-            handle.hands_parsed += hands_parsed;
-            handle.hands_inserted += hands_inserted;
-            handle.hands_deduped += hands_deduped;
-            handle.cards_merged += cards_merged;
-            handle.hands_quarantined += hands_quarantined;
-            let prev_q = handle.quarantine_logged_sqlite;
-            handle.quarantine_logged_sqlite = handle
-                .quarantine_logged_sqlite
-                .saturating_add(hands_quarantined);
-            if handle.first_hand_uid.is_none() {
-                handle.first_hand_uid = first_hand_uid;
-            }
-            if last_hand_uid.is_some() {
-                handle.last_hand_uid = last_hand_uid;
-            }
-            for r in &chunk_rooms {
-                handle.rooms.insert(r.clone());
-            }
-            for (pid, d) in summary_deltas {
-                let entry = handle.pending_summary_deltas.entry(pid).or_default();
-                entry.hands += d.hands;
-                entry.vpip_opps += d.vpip_opps;
-                entry.vpip_count += d.vpip_count;
-                entry.pfr_count += d.pfr_count;
-                entry.three_bet_opps += d.three_bet_opps;
-                entry.three_bet_count += d.three_bet_count;
-                entry.saw_flop_count += d.saw_flop_count;
-                entry.wtsd_count += d.wtsd_count;
-                entry.wwsf_count += d.wwsf_count;
-                entry.won_sd_count += d.won_sd_count;
-                entry.net_bb_sum += d.net_bb_sum;
-                entry.ev_bb_sum += d.ev_bb_sum;
-            }
-            let should_flush_summaries = handle.chunks_written == 1
-                || handle.chunks_written % SUMMARY_FLUSH_INTERVAL_CHUNKS == 0
-                || handle.pending_summary_deltas.len() >= SUMMARY_FLUSH_MAX_PLAYERS;
-            let to_flush: Vec<(u64, PlayerSummaryDelta)> = if should_flush_summaries {
-                let mut v: Vec<(u64, PlayerSummaryDelta)> =
-                    std::mem::take(&mut handle.pending_summary_deltas)
-                        .into_iter()
-                        .collect();
-                v.sort_unstable_by_key(|(pid, _)| *pid);
-                v
-            } else {
-                Vec::new()
+        let (
+            chunk_index,
+            rooms,
+            upload_rec,
+            flush,
+            deltas,
+            ev_map,
+            prev_q_logged,
+            prev_first_uid,
+            prev_last_uid,
+        ) = {
+            let Some(handle) = self.active_uploads.get(&upload_id) else {
+                drop_uncommitted_segment(new_reader);
+                return Err(StorageError::NotFound(format!("inactive upload {upload_id}")));
             };
-            let all_rooms: Vec<String> = handle.rooms.iter().cloned().collect();
-            let rooms_json = serde_json::to_string(&all_rooms)?;
-            let rec = UploadRecord {
+            let chunk_index = handle.chunks_written.saturating_add(1);
+            let rooms: BTreeSet<_> = handle.rooms.union(&chunk_rooms).cloned().collect();
+            let upload_rec = UploadRecord {
                 upload_id,
                 created_at,
                 source_path: source_str,
-                rooms_json,
-                hands_parsed: handle.hands_parsed,
-                hands_inserted: handle.hands_inserted,
-                hands_deduped: handle.hands_deduped,
-                cards_merged: handle.cards_merged,
-                hands_quarantined: handle.hands_quarantined,
+                rooms_json: serde_json::to_string(&rooms)?,
+                hands_parsed: handle.hands_parsed + hands_parsed,
+                hands_inserted: handle.hands_inserted + hands_inserted,
+                hands_deduped: handle.hands_deduped + hands_deduped,
+                cards_merged: handle.cards_merged + cards_merged,
+                hands_quarantined: handle.hands_quarantined + hands_quarantined,
                 tombstoned: false,
             };
-            (handle.chunks_written, rec, prev_q, to_flush)
+
+            // Flush the first chunk, every 20 chunks or at 500k distinct pending players.
+            let pending = &handle.pending_summary_deltas;
+            let flush = chunk_index == 1
+                || chunk_index % SUMMARY_FLUSH_INTERVAL_CHUNKS == 0
+                || (pending.len() + summary_deltas.len() >= SUMMARY_FLUSH_MAX_PLAYERS
+                    && pending.len()
+                        + summary_deltas
+                            .iter()
+                            .filter(|(pid, _)| !pending.contains_key(pid))
+                            .count()
+                        >= SUMMARY_FLUSH_MAX_PLAYERS);
+            let mut deltas = summary_deltas;
+            if flush && !pending.is_empty() {
+                // Merge into a temporary vector only on flush. Keep the existing map intact
+                // and index just this chunk instead of copying the whole accumulator.
+                let mut incoming: HashMap<_, _> = deltas.into_iter().collect();
+                deltas = Vec::with_capacity(pending.len() + incoming.len());
+                for (&pid, &previous) in pending.iter() {
+                    let mut combined = previous;
+                    if let Some(d) = incoming.remove(&pid) {
+                        combined.merge(d);
+                    }
+                    deltas.push((pid, combined));
+                }
+                deltas.extend(incoming);
+            }
+            let ev_map: HashMap<u64, HashMap<(u32, u64), PlayerSummaryDelta>> = if flush
+                && (!handle.pending_ev_deltas.is_empty() || !preexisting_ev_deltas.is_empty())
+            {
+                let mut merged_ev = handle.pending_ev_deltas.clone();
+                for &(orig_uid, huid, pid, d) in &preexisting_ev_deltas {
+                    merged_ev
+                        .entry(pid)
+                        .or_default()
+                        .entry((orig_uid, huid))
+                        .or_default()
+                        .merge(d);
+                }
+                merged_ev
+            } else {
+                HashMap::new()
+            };
+            (
+                chunk_index,
+                rooms,
+                upload_rec,
+                flush,
+                deltas,
+                ev_map,
+                handle.quarantine_logged_sqlite,
+                handle.first_hand_uid,
+                handle.last_hand_uid,
+            )
         };
 
-        self.meta.commit_upload_chunk(
-            &upload_rec,
-            &quarantined,
-            existing_q_count,
-            &summary_deltas_to_flush,
-        )?;
+        let sqlite_ev_for_gen = self.meta.get_ev_overlay_committed_for_gen()?;
+        let eff_ev_before =
+            effective_ev_overlay_committed_count(&self.manifest, sqlite_ev_for_gen);
+        if let Some(exp_ev) = eff_ev_before {
+            let on_disk_ev = self.dedup.on_disk_ev_overlay_count();
+            if on_disk_ev != exp_ev {
+                drop_uncommitted_segment(new_reader);
+                return Err(StorageError::Corrupt {
+                    path: self.root.join("ev_overlay.log"),
+                    detail: format!(
+                        "ev_overlay.log count mismatch before chunk commit: on_disk={on_disk_ev}, expected={exp_ev}"
+                    ),
+                });
+            }
+        }
 
-        // Commit manifest & live in-memory segment list (skip manifest disk rewrite on 100% duplicate chunks!)
-        let new_dirty = self.summary_dirty_on_open
-            || self
-                .active_uploads
-                .values()
-                .any(|h| !h.pending_summary_deltas.is_empty());
-        let dirty_changed = new_dirty != self.manifest.summary_dirty;
         let has_new_seg = new_segment_id.is_some();
+        let other_pending = self
+            .summary_uploads()
+            .any(|h| {
+                h.upload_id != upload_id
+                    && (!h.pending_summary_deltas.is_empty() || !h.pending_ev_deltas.is_empty())
+            });
+        let this_has_summary_work = !deltas.is_empty()
+            || !ev_map.is_empty()
+            || !preexisting_ev_deltas.is_empty()
+            || self.active_uploads.get(&upload_id).is_some_and(|h| {
+                !h.pending_summary_deltas.is_empty() || !h.pending_ev_deltas.is_empty()
+            });
+        let next_dirty = self.summary_dirty_on_open || other_pending || this_has_summary_work;
+        let dirty_changed = next_dirty != self.manifest.summary_dirty;
+        let manifest_needs_write = has_new_seg
+            || dirty_changed
+            || !new_overlays.is_empty()
+            || !new_ev_overlays.is_empty()
+            || !new_dedup_entries.is_empty()
+            || !quarantined.is_empty();
 
-        self.manifest.summary_dirty = new_dirty;
-        if has_new_seg {
-            self.manifest.next_hand_uid = next_hand_uid;
-            self.manifest.next_segment_id = next_segment_id;
-            self.manifest.dedup_committed_count = Some(self.dedup.on_disk_entry_count());
+        let mut next_manifest = self.manifest.clone();
+        let next_commit_seq = if manifest_needs_write {
+            let seq = self.manifest.upload_commit_seq.saturating_add(1).max(1);
+            next_manifest.upload_commit_seq = seq;
+            next_manifest.summary_dirty = next_dirty;
+            if has_new_seg || !new_dedup_entries.is_empty() {
+                next_manifest.manifest_generation =
+                    self.manifest.manifest_generation.saturating_add(1).max(1);
+                next_manifest.next_hand_uid = next_hand_uid;
+                next_manifest.next_segment_id = next_segment_id;
+                next_manifest.dedup_committed_count = Some(
+                    self.manifest
+                        .dedup_committed_count
+                        .unwrap_or_else(|| self.dedup.on_disk_entry_count())
+                        + new_dedup_entries.len() as u64,
+                );
+            }
+            if !new_overlays.is_empty() || next_manifest.overlay_committed_count.is_some() {
+                next_manifest.overlay_committed_count = Some(
+                    self.manifest
+                        .overlay_committed_count
+                        .unwrap_or_else(|| self.dedup.on_disk_overlay_count())
+                        + new_overlays.len() as u64,
+                );
+            }
+            if !new_ev_overlays.is_empty() || eff_ev_before.is_some() {
+                next_manifest.ev_overlay_committed_count = Some(
+                    eff_ev_before.unwrap_or_else(|| self.dedup.on_disk_ev_overlay_count())
+                        + new_ev_overlays.len() as u64,
+                );
+            }
+            if let Some(seg_id) = new_segment_id {
+                next_manifest.active_segments.push(seg_id);
+                if let Some(ref reader) = new_reader {
+                    match ManifestSegmentBinding::from_reader_with_expected_acct(
+                        reader,
+                        expected_accounting_ext_hash,
+                    ) {
+                        Ok(binding) => {
+                            next_manifest.segment_bindings.insert(seg_id, binding);
+                        }
+                        Err(err) => {
+                            drop_uncommitted_segment(new_reader);
+                            return Err(err);
+                        }
+                    }
+                }
+            }
+            Some(seq)
+        } else {
+            None
+        };
+
+        let root_ref = &self.root;
+        let q_path = root_ref
+            .join("quarantine")
+            .join(format!("upload_{upload_id:06}.jsonl"));
+        let mut manifest_published = false;
+        let commit_res = self.dedup.try_commit_chunk_logs(
+            &new_dedup_entries,
+            &new_dedup_masks,
+            &new_overlays,
+            &new_ev_overlays,
+            |logs| {
+                let (jsonl_prev_bytes, jsonl_committed_bytes, jsonl_slice_hash) =
+                    if !quarantined.is_empty() {
+                        let mut q_buf = Vec::with_capacity(quarantined.len() * 256);
+                        for (room_hint, raw_snippet, reason) in &quarantined {
+                            let line = serde_json::json!({
+                                "upload_id": upload_id,
+                                "source_path": &upload_rec.source_path,
+                                "room_hint": room_hint,
+                                "reason": reason.to_string(),
+                                "raw_snippet": raw_snippet,
+                            });
+                            serde_json::to_writer(&mut q_buf, &line)?;
+                            q_buf.push(b'\n');
+                        }
+                        let slice_hash =
+                            format!("{:016x}", xxhash_rust::xxh3::xxh3_64(&q_buf));
+                        let file = OpenOptions::new()
+                            .create(true)
+                            .truncate(false)
+                            .write(true)
+                            .open(&q_path)?;
+                        let (tracked_file, prev_len) = logs.track_with_len(file)?;
+                        tracked_file.write_all(&q_buf)?;
+                        tracked_file.sync_all()?;
+                        use std::io::Seek as _;
+                        let end_len = tracked_file
+                            .stream_position()
+                            .unwrap_or(prev_len + (q_buf.len() as u64));
+                        (prev_len, end_len, Some(slice_hash))
+                    } else {
+                        (0, 0, None)
+                    };
+                if let Some(seq) = next_commit_seq {
+                    next_manifest.pending_upload_commit = Some(PendingUploadCommit {
+                        seq,
+                        upload_id: upload_rec.upload_id,
+                        created_at: upload_rec.created_at,
+                        source_path: upload_rec.source_path.clone(),
+                        rooms_json: upload_rec.rooms_json.clone(),
+                        hands_parsed: upload_rec.hands_parsed,
+                        hands_inserted: upload_rec.hands_inserted,
+                        hands_deduped: upload_rec.hands_deduped,
+                        cards_merged: upload_rec.cards_merged,
+                        hands_quarantined: upload_rec.hands_quarantined,
+                        quarantined_in_chunk: hands_quarantined,
+                        quarantine_jsonl_prev_bytes: jsonl_prev_bytes,
+                        quarantine_jsonl_committed_bytes: jsonl_committed_bytes,
+                        quarantine_jsonl_slice_hash: jsonl_slice_hash,
+                        quarantine_prev_sqlite_count: prev_q_logged,
+                    });
+                    next_manifest.updated_at = now_unix_secs();
+                    stamp_manifest_mutation(root_ref, &mut next_manifest);
+                }
+                self.meta.commit_upload_chunk_and_publish(
+                    &upload_rec,
+                    &quarantined,
+                    prev_q_logged,
+                    next_commit_seq,
+                    || {
+                        if manifest_needs_write {
+                            Self::write_manifest_at(root_ref, &next_manifest)?;
+                            manifest_published = true;
+                        }
+                        Ok(())
+                    },
+                )
+            },
+        );
+        if let Err((err, logs)) = commit_res {
+            if !manifest_published {
+                let rollback_res = if self.test_fail_log_rollback() {
+                    drop(logs);
+                    Err(StorageError::Io(std::io::Error::other(
+                        "injected log rollback failure",
+                    )))
+                } else {
+                    logs.rollback()
+                };
+                if let Err(rb_err) = rollback_res {
+                    drop_uncommitted_segment(new_reader);
+                    self.pending_commit_recovery_required = true;
+                    return Err(StorageError::Corrupt {
+                        path: self.root.clone(),
+                        detail: format!("{err}; log rollback failed (reopen required): {rb_err}"),
+                    });
+                }
+                drop_uncommitted_segment(new_reader);
+                return Err(err);
+            }
+            let restore_res = if self.test_fail_manifest_restore() {
+                Err(StorageError::Io(std::io::Error::other(
+                    "injected manifest restoration failure",
+                )))
+            } else {
+                Self::write_manifest_at(&self.root, &self.manifest)
+            };
+            if restore_res.is_ok() {
+                let rollback_res = if self.test_fail_log_rollback() {
+                    drop(logs);
+                    Err(StorageError::Io(std::io::Error::other(
+                        "injected log rollback failure",
+                    )))
+                } else {
+                    logs.rollback()
+                };
+                if let Err(rb_err) = rollback_res {
+                    drop_uncommitted_segment(new_reader);
+                    self.pending_commit_recovery_required = true;
+                    return Err(StorageError::Corrupt {
+                        path: self.root.clone(),
+                        detail: format!("{err}; log rollback failed (reopen required): {rb_err}"),
+                    });
+                }
+                drop_uncommitted_segment(new_reader);
+            } else {
+                // Keep all logs, quarantine JSONL, and new segment directory intact so
+                // `next_manifest` on disk reconciles cleanly on next reopen.
+                drop(logs);
+                drop(new_reader);
+                self.pending_commit_recovery_required = true;
+            }
+            return Err(err);
         }
-        if let (Some(seg_id), Some(reader)) = (new_segment_id, new_reader) {
-            self.manifest.active_segments.push(seg_id);
+
+        // Manifest, SQLite upload/quarantine row, and dedup/overlay logs are all durably committed.
+        self.manifest = next_manifest;
+        let new_seg_hdr = new_reader.as_ref().map(|r| *r.header());
+        if let Some(handle) = self.active_uploads.get_mut(&upload_id) {
+            handle.chunks_written = chunk_index;
+            handle.segment_ids.extend(new_segment_id);
+            handle.rooms = rooms;
+            handle.hands_parsed = upload_rec.hands_parsed;
+            handle.hands_inserted = upload_rec.hands_inserted;
+            handle.hands_deduped = upload_rec.hands_deduped;
+            handle.cards_merged = upload_rec.cards_merged;
+            handle.hands_quarantined = upload_rec.hands_quarantined;
+            handle.quarantine_logged_sqlite =
+                handle.quarantine_logged_sqlite.saturating_add(hands_quarantined);
+            handle.first_hand_uid = prev_first_uid.or(first_hand_uid);
+            handle.last_hand_uid = last_hand_uid.or(prev_last_uid);
+        }
+        // Dropped, cancelled or failed preparations must not suppress a later retry.
+        self.dedup.set_exposed_masks_batch(&pending_mask_updates);
+        if let Some(seen) = &mut self.quarantine_seen {
+            seen.extend(pending_fingerprints);
+        }
+
+        if let Some(reader) = new_reader {
             let idx = self.segments.len();
-            self.segment_idx_by_id.insert(seg_id, idx);
             self.segments.push(reader);
+            self.index_segment(idx);
+            self.invalidate_player_room_caches();
         }
-        if has_new_seg || dirty_changed {
-            self.manifest.updated_at = now_unix_secs();
-            self.save_manifest()?;
+        if let Some(hdr) = new_seg_hdr {
+            self.update_live_counts_on_segment_append(&hdr);
+        } else {
+            self.cached_disk_bytes
+                .store(DISK_BYTES_UNSET, Ordering::Relaxed);
         }
-        self.invalidate_disk_bytes_cache();
+
+        // Flush `player_summary` strictly AFTER manifest + segment publication so a manifest write
+        // failure can never leak phantom summary hands into SQLite.
+        let can_clear_dirty = !self.summary_dirty_on_open
+            && !self.summary_uploads().any(|h| {
+                h.upload_id != upload_id
+                    && (!h.pending_summary_deltas.is_empty() || !h.pending_ev_deltas.is_empty())
+            });
+        if flush && (!deltas.is_empty() || !ev_map.is_empty()) {
+            let (sql_ev_checks, owner_ram_routes) =
+                match self.partition_ev_deltas_for_flush(upload_id, &deltas, &ev_map) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        if let Some(handle) = self.active_uploads.get_mut(&upload_id) {
+                            handle.pending_summary_deltas = deltas.into_iter().collect();
+                            handle.pending_ev_deltas = ev_map;
+                            if let Some(fuid) = first_hand_uid {
+                                handle.unflushed_from_hand_uid.get_or_insert(fuid);
+                            }
+                        }
+                        return Err(err);
+                    }
+                };
+            let target_gen = can_clear_dirty.then_some(self.manifest.manifest_generation);
+            let unapplied = match self.meta.apply_ingest_summary_deltas_with_gen_returning_unapplied(
+                &sql_ev_checks,
+                &deltas,
+                target_gen,
+            ) {
+                Ok(u) => u,
+                Err(err) => {
+                    if let Some(handle) = self.active_uploads.get_mut(&upload_id) {
+                        handle.pending_summary_deltas = deltas.into_iter().collect();
+                        handle.pending_ev_deltas = ev_map;
+                        if let Some(fuid) = first_hand_uid {
+                            handle.unflushed_from_hand_uid.get_or_insert(fuid);
+                        }
+                    }
+                    return Err(err);
+                }
+            };
+            if let Some(handle) = self.active_uploads.get_mut(&upload_id) {
+                handle.pending_summary_deltas.clear();
+                handle.pending_ev_deltas.clear();
+                handle.unflushed_from_hand_uid = None;
+            }
+            let ram_routed_ok = self.apply_owner_ram_ev_routes(owner_ram_routes);
+            let routed_all = unapplied.is_empty() && ram_routed_ok;
+            if !routed_all {
+                self.summary_dirty_on_open = true;
+                let _ = self.meta.set_summary_dirty_flag(true);
+            }
+            if !routed_all && !self.manifest.summary_dirty {
+                let mut dirty_manifest = self.manifest.clone();
+                dirty_manifest.summary_dirty = true;
+                dirty_manifest.updated_at = now_unix_secs();
+                self.write_manifest_snapshot(&dirty_manifest)?;
+                self.manifest = dirty_manifest;
+            } else if routed_all && can_clear_dirty && self.manifest.summary_dirty {
+                let mut clean_manifest = self.manifest.clone();
+                clean_manifest.summary_dirty = false;
+                clean_manifest.updated_at = now_unix_secs();
+                self.write_manifest_snapshot(&clean_manifest)?;
+                self.manifest = clean_manifest;
+            }
+        } else if !deltas.is_empty() || !preexisting_ev_deltas.is_empty() {
+            let mut sql_check_pids: Vec<u64> = Vec::new();
+            for &(orig_uid, huid, pid, _) in &preexisting_ev_deltas {
+                if !self.is_hand_in_any_unflushed_ram(orig_uid, huid)
+                    && !sql_check_pids.contains(&pid)
+                {
+                    sql_check_pids.push(pid);
+                }
+            }
+            if let Some(handle) = self.active_uploads.get_mut(&upload_id) {
+                if let Some(fuid) = first_hand_uid {
+                    handle.unflushed_from_hand_uid.get_or_insert(fuid);
+                }
+                for (pid, d) in deltas {
+                    handle
+                        .pending_summary_deltas
+                        .entry(pid)
+                        .or_default()
+                        .merge(d);
+                }
+                for (orig_uid, huid, pid, d) in preexisting_ev_deltas {
+                    handle
+                        .pending_ev_deltas
+                        .entry(pid)
+                        .or_default()
+                        .entry((orig_uid, huid))
+                        .or_default()
+                        .merge(d);
+                }
+            }
+            if !sql_check_pids.is_empty() {
+                let mut check_reqs: Vec<(u64, u64)> = Vec::new();
+                if let Some(handle) = self.active_uploads.get(&upload_id) {
+                    for pid in sql_check_pids {
+                        if let Some(by_hand) = handle.pending_ev_deltas.get(&pid) {
+                            let sql_cnt = by_hand
+                                .keys()
+                                .filter(|&&(orig_uid, huid)| {
+                                    !self.is_hand_in_any_unflushed_ram(orig_uid, huid)
+                                })
+                                .count() as u64;
+                            if sql_cnt > 0 {
+                                let needed = sql_cnt
+                                    .max(self.expected_sqlite_hands_for_pid(pid, None, 0)?);
+                                check_reqs.push((pid, needed));
+                            }
+                        }
+                    }
+                }
+                let mut any_missing_sql = false;
+                for (pid, needed) in check_reqs {
+                    let have = self.meta.get_player_summary(pid)?.map_or(0, |r| r.hands);
+                    if have < needed {
+                        any_missing_sql = true;
+                        break;
+                    }
+                }
+                if any_missing_sql {
+                    self.summary_dirty_on_open = true;
+                    let _ = self.meta.set_summary_dirty_flag(true);
+                    if !self.manifest.summary_dirty {
+                        let mut dirty_manifest = self.manifest.clone();
+                        dirty_manifest.summary_dirty = true;
+                        dirty_manifest.updated_at = now_unix_secs();
+                        self.write_manifest_snapshot(&dirty_manifest)?;
+                        self.manifest = dirty_manifest;
+                    }
+                }
+            }
+        } else if flush && can_clear_dirty && self.manifest.summary_dirty {
+            self.meta
+                .set_summary_generation(self.manifest.manifest_generation)?;
+            let mut clean_manifest = self.manifest.clone();
+            clean_manifest.summary_dirty = false;
+            clean_manifest.updated_at = now_unix_secs();
+            self.write_manifest_snapshot(&clean_manifest)?;
+            self.manifest = clean_manifest;
+        }
+
+        if !new_dedup_entries.is_empty() && self.meta.has_hand_bookmarks_with_dedup()? {
+            let rebind_pairs: Vec<(u64, u64)> = new_dedup_entries
+                .iter()
+                .map(|e| (e.dedup_key, e.hand_uid))
+                .collect();
+            let _ = self.meta.rebind_hand_bookmarks_by_dedup(&rebind_pairs)?;
+        }
 
         Ok(ChunkReceipt {
             upload_id,
@@ -2196,34 +5533,86 @@ impl Database {
 
     /// Finalize an active streaming upload, flushing any deferred `player_summary` deltas into
     /// SQLite in a single transaction, and return its cumulative [`UploadReceipt`].
+    /// If the flush fails, retry this ID before the next import, rollback or compaction
+    /// commit. Those operations finish the closed upload automatically.
     pub fn finish_streaming_upload(&mut self, upload_id: u32) -> Result<UploadReceipt> {
         self.require_writable()?;
-        let handle = self.active_uploads.remove(&upload_id).ok_or_else(|| {
-            StorageError::NotFound(format!("active streaming upload {upload_id} not found"))
-        })?;
-        if !handle.pending_summary_deltas.is_empty() {
-            let mut deltas: Vec<(u64, PlayerSummaryDelta)> =
-                handle.pending_summary_deltas.into_iter().collect();
-            deltas.sort_unstable_by_key(|(pid, _)| *pid);
-            self.meta.apply_player_summary_deltas(&deltas)?;
-        }
-        let still_dirty = self.summary_dirty_on_open
-            || self
-                .active_uploads
-                .values()
-                .any(|h| !h.pending_summary_deltas.is_empty());
-        if self.manifest.summary_dirty != still_dirty {
-            self.manifest.summary_dirty = still_dirty;
-            self.manifest.updated_at = now_unix_secs();
-            self.save_manifest()?;
-        }
-        // Release the in-memory dedup HashMap (~528 MB on 10M hands) once all uploads finish.
+        let mut handle = self
+            .active_uploads
+            .remove(&upload_id)
+            .or_else(|| self.pending_finishes.remove(&upload_id))
+            .ok_or_else(|| {
+                StorageError::NotFound(format!("active streaming upload {upload_id} not found"))
+            })?;
+        // No worker can append after finish, even when SQLite needs a retry.
         if self.active_uploads.is_empty() {
             self.dedup.unload_dedup_index();
             self.quarantine_seen = None;
+        }
+        let still_dirty = self.summary_dirty_on_open
+            || self.summary_uploads().any(|h| {
+                !h.pending_summary_deltas.is_empty() || !h.pending_ev_deltas.is_empty()
+            });
+        let target_gen = (!still_dirty).then_some(self.manifest.manifest_generation);
+        let mut routed_all = true;
+        if !handle.pending_summary_deltas.is_empty() || !handle.pending_ev_deltas.is_empty() {
+            let mut deltas: Vec<(u64, PlayerSummaryDelta)> =
+                std::mem::take(&mut handle.pending_summary_deltas)
+                    .into_iter()
+                    .collect();
+            deltas.sort_unstable_by_key(|(pid, _)| *pid);
+            let ev_map = std::mem::take(&mut handle.pending_ev_deltas);
+            let (sql_ev_checks, owner_ram_routes) =
+                match self.partition_ev_deltas_for_flush(upload_id, &deltas, &ev_map) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        handle.pending_summary_deltas = deltas.into_iter().collect();
+                        handle.pending_ev_deltas = ev_map;
+                        self.pending_finishes.insert(upload_id, handle);
+                        return Err(err);
+                    }
+                };
+            let unapplied = match self.meta.apply_ingest_summary_deltas_with_gen_returning_unapplied(
+                &sql_ev_checks,
+                &deltas,
+                target_gen,
+            ) {
+                Ok(u) => u,
+                Err(err) => {
+                    // Preserve deltas for reads and retries without blocking rollback or compaction.
+                    handle.pending_summary_deltas = deltas.into_iter().collect();
+                    handle.pending_ev_deltas = ev_map;
+                    self.pending_finishes.insert(upload_id, handle);
+                    return Err(err);
+                }
+            };
+            handle.unflushed_from_hand_uid = None;
+            let ram_routed_ok = self.apply_owner_ram_ev_routes(owner_ram_routes);
+            routed_all = unapplied.is_empty() && ram_routed_ok;
+            if !routed_all {
+                self.summary_dirty_on_open = true;
+                let _ = self.meta.set_summary_dirty_flag(true);
+            }
+        } else if !still_dirty && self.manifest.summary_dirty {
+            self.meta
+                .set_summary_generation(self.manifest.manifest_generation)?;
+        }
+        let next_still_dirty = still_dirty || !routed_all;
+        self.cached_disk_bytes
+            .store(DISK_BYTES_UNSET, Ordering::Relaxed);
+        if self.manifest.summary_dirty != next_still_dirty
+            || self.manifest.pending_upload_commit.is_some()
+        {
+            let mut next_manifest = self.manifest.clone();
+            next_manifest.summary_dirty = next_still_dirty;
+            next_manifest.pending_upload_commit = None;
+            next_manifest.updated_at = now_unix_secs();
+            self.write_manifest_snapshot(&next_manifest)?;
+            self.manifest = next_manifest;
+        }
+        if self.active_uploads.is_empty() {
             let _ = self.meta.checkpoint_passive();
         }
-        self.invalidate_disk_bytes_cache();
         Ok(UploadReceipt {
             upload_id: handle.upload_id,
             segment_id: handle.segment_ids.last().copied(),
@@ -2272,7 +5661,26 @@ impl Database {
         match self.append_upload_chunk(upload_id, hands, quarantined) {
             Ok(_) => self.finish_streaming_upload(upload_id),
             Err(err) => {
-                let _ = self.active_uploads.remove(&upload_id);
+                let removed = self.active_uploads.remove(&upload_id);
+                if !self.pending_commit_recovery_required
+                    && removed.is_some_and(|h| {
+                        !h.pending_summary_deltas.is_empty()
+                            || !h.pending_ev_deltas.is_empty()
+                            || h.hands_inserted > 0
+                            || h.cards_merged > 0
+                    })
+                {
+                    self.summary_dirty_on_open = true;
+                    if !self.manifest.summary_dirty {
+                        let mut dirty_manifest = self.manifest.clone();
+                        dirty_manifest.summary_dirty = true;
+                        dirty_manifest.updated_at = now_unix_secs();
+                        if self.write_manifest_snapshot(&dirty_manifest).is_ok() {
+                            self.manifest = dirty_manifest;
+                        }
+                    }
+                    let _ = self.meta.set_summary_dirty_flag(true);
+                }
                 Err(err)
             }
         }
@@ -2373,13 +5781,18 @@ impl Database {
                         }
                     }
                     let mut rec = raw_rec;
+                    let mut hand_val = *hand;
                     if has_overlays {
-                        self.dedup.apply_overlay(&mut rec, &self.tombstoned_uploads);
+                        self.dedup.apply_hand_and_player_overlays(
+                            &mut hand_val,
+                            &mut rec,
+                            &self.tombstoned_uploads,
+                        );
                     }
                     seg.with_hand_events(hand, |events| {
                         keep_going = f(PlayerHandItem {
                             player: rec,
-                            hand,
+                            hand: &hand_val,
                             events,
                             segment_id: seg_id,
                         });
@@ -2425,10 +5838,15 @@ impl Database {
                 }
                 if let Some(hand) = hands.get(raw_rec.hand_local_idx as usize) {
                     let mut rec = raw_rec;
+                    let mut hand_val = *hand;
                     if has_overlays {
-                        self.dedup.apply_overlay(&mut rec, &self.tombstoned_uploads);
+                        self.dedup.apply_hand_and_player_overlays(
+                            &mut hand_val,
+                            &mut rec,
+                            &self.tombstoned_uploads,
+                        );
                     }
-                    f(hand, &rec);
+                    f(&hand_val, &rec);
                 }
             });
         }
@@ -2471,6 +5889,8 @@ impl Database {
         let has_tombstones = !self.tombstoned_uploads.is_empty();
         let target_gt = game_type as u8;
 
+        let has_overlays = self.has_overlays() || self.has_live_ev_overlays();
+
         for &seg_idx in seg_indices {
             if is_cancelled() {
                 return Ok(false);
@@ -2483,7 +5903,8 @@ impl Database {
                 continue;
             }
             let hands = seg.hands();
-            let mut recs = seg.read_multi_player_hands_ephemeral_cancellable(
+            let mut recs = self.read_multi_player_hands_checked(
+                seg,
                 &[(player_id, None, None)],
                 0,
                 false,
@@ -2517,7 +5938,7 @@ impl Database {
                     let ev_slice: &[EventV2Rec] = if hand.event_count == 0 {
                         &[]
                     } else if !is_v2 {
-                        seg.hand_events(hand)
+                        seg.try_hand_events_v1(hand)?
                     } else {
                         let b_idx = seg.event_block_for_hand_idx(rec.hand_local_idx);
                         if cur_blk.is_none_or(|(b, _, _)| b != b_idx) {
@@ -2536,7 +5957,16 @@ impl Database {
                             &[]
                         }
                     };
-                    f(hand, rec, ev_slice);
+                    let mut hand_val = *hand;
+                    let mut rec_val = *rec;
+                    if has_overlays {
+                        self.dedup.apply_hand_and_player_overlays(
+                            &mut hand_val,
+                            &mut rec_val,
+                            &self.tombstoned_uploads,
+                        );
+                    }
+                    f(&hand_val, &rec_val, ev_slice);
                 }
                 Ok(true)
             })?;
@@ -2569,24 +5999,23 @@ impl Database {
         }
         let has_tombstones = !self.tombstoned_uploads.is_empty();
         let tombstoned = &self.tombstoned_uploads;
-        let matching_segs: Vec<&SegmentReader> = self
-            .segments
-            .iter()
-            .filter(|seg| {
-                let hdr = seg.header();
-                if has_tombstones && hdr.upload_id != 0 && tombstoned.contains(&hdr.upload_id) {
-                    return false;
-                }
-                seg.player_csr_entry(player_id).is_some_and(|e| e.count > 0)
-            })
-            .collect();
+        let mut matching_segs: Vec<&SegmentReader> = Vec::new();
+        for seg in &self.segments {
+            let hdr = seg.header();
+            if has_tombstones && hdr.upload_id != 0 && tombstoned.contains(&hdr.upload_id) {
+                continue;
+            }
+            if seg.checked_player_csr_entry(player_id)?.is_some_and(|e| e.count > 0) {
+                matching_segs.push(seg);
+            }
+        }
 
         if matching_segs.is_empty() {
             return Ok(Some(Vec::new()));
         }
 
-        let overlay = self.card_overlay_view();
         let has_overlays = self.dedup.has_live_overlays(tombstoned);
+        let has_ev_overlays = self.dedup.has_live_ev_overlays(tombstoned);
 
         let process_seg = |seg: &SegmentReader| -> Result<Option<S>> {
             if is_cancelled() {
@@ -2613,17 +6042,30 @@ impl Database {
                     if has_tombstones && tombstoned.contains(&raw_rec.upload_id) {
                         return;
                     }
-                    let Some(hand) = hands.get(raw_rec.hand_local_idx as usize) else {
+                    let Some(base_hand) = hands.get(raw_rec.hand_local_idx as usize) else {
                         return;
                     };
                     let mut rec = raw_rec;
                     if has_overlays {
-                        overlay.apply(&mut rec);
+                        self.dedup.apply_overlay(&mut rec, tombstoned);
                     }
+                    let mut hand_buf: HandRec;
+                    let hand: &HandRec = if has_ev_overlays {
+                        hand_buf = *base_hand;
+                        self.dedup
+                            .apply_ev_overlay(&mut rec, Some(&mut hand_buf.flags), tombstoned);
+                        &hand_buf
+                    } else {
+                        base_hand
+                    };
                     let mut with_events = |cb: &mut dyn FnMut(&[EventV2Rec])| {
                         let ev_slice: &[EventV2Rec] = if hand.event_count == 0 {
                             &[]
                         } else if !is_v2 {
+                            if let Err(e) = seg.ensure_events_binding_valid() {
+                                err = Some(e);
+                                return;
+                            }
                             seg.hand_events(hand)
                         } else {
                             let b_idx = seg.event_block_for_hand_idx(rec.hand_local_idx);
@@ -2708,6 +6150,61 @@ impl Database {
         }
     }
 
+    /// Fallible bounded-RAM scan over all live hands for `player_id`, propagating CSR,
+    /// player-block, bounds, and event-decompression errors instead of silently substituting zeros.
+    pub fn try_for_each_player_hand_checked<F>(&self, player_id: u64, mut f: F) -> Result<()>
+    where
+        F: FnMut(&HandRec, &PlayerHandRec, &[EventV2Rec]) -> Result<()>,
+    {
+        let has_tombstones = !self.tombstoned_uploads.is_empty();
+        let has_overlays = self.has_overlays() || self.has_live_ev_overlays();
+
+        for seg in &self.segments {
+            let hdr = seg.header();
+            if has_tombstones
+                && hdr.upload_id != 0
+                && self.tombstoned_uploads.contains(&hdr.upload_id)
+            {
+                continue;
+            }
+            if seg
+                .checked_player_csr_entry(player_id)?
+                .is_none_or(|e| e.count == 0)
+            {
+                continue;
+            }
+            seg.ensure_events_binding_valid()?;
+            let hands = seg.hands();
+            seg.try_for_each_player_hand_rec_while(player_id, |raw_rec| {
+                if has_tombstones && self.tombstoned_uploads.contains(&raw_rec.upload_id) {
+                    return Ok(true);
+                }
+                let Some(hand) = hands.get(raw_rec.hand_local_idx as usize) else {
+                    return Err(StorageError::Corrupt {
+                        path: seg.dir().join("hands.bin"),
+                        detail: format!(
+                            "player_id {player_id} hand_local_idx {} out of bounds (len={})",
+                            raw_rec.hand_local_idx,
+                            hands.len()
+                        ),
+                    });
+                };
+                let mut rec_val = raw_rec;
+                let mut hand_val = *hand;
+                if has_overlays {
+                    self.dedup.apply_hand_and_player_overlays(
+                        &mut hand_val,
+                        &mut rec_val,
+                        &self.tombstoned_uploads,
+                    );
+                }
+                seg.try_with_hand_events(hand, |events| f(&hand_val, &rec_val, events))??;
+                Ok(true)
+            })?;
+        }
+        Ok(())
+    }
+
     /// Scan all live hands across the entire database using bounded-RAM LRU block caching (skipping tombstoned uploads).
     pub fn for_each_hand<F>(&self, mut f: F)
     where
@@ -2765,6 +6262,224 @@ impl Database {
         total
     }
 
+    /// Fallible variant of [`Database::player_hand_count`] that validates the target player's
+    /// CSR lookup without full-file payload hashing or peer decompression.
+    pub fn try_player_hand_count(&self, player_id: u64) -> Result<u64> {
+        self.try_player_hand_count_cancellable(player_id, &|| false)
+    }
+
+    /// Cancellable variant of [`Database::try_player_hand_count`] for hot UI/replayer paths.
+    pub fn try_player_hand_count_cancellable(
+        &self,
+        player_id: u64,
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<u64> {
+        let has_tombstones = !self.tombstoned_uploads.is_empty();
+        let mut total = 0u64;
+        for (seg_idx, seg) in self.segments.iter().enumerate() {
+            if (seg_idx & 63) == 0 && is_cancelled() {
+                return Err(StorageError::Cancelled);
+            }
+            let hdr = seg.header();
+            if has_tombstones
+                && hdr.upload_id != 0
+                && self.tombstoned_uploads.contains(&hdr.upload_id)
+            {
+                continue;
+            }
+            let Some(entry) = seg.checked_player_csr_entry_fast(player_id)? else {
+                continue;
+            };
+            if entry.count == 0 {
+                continue;
+            }
+            if !has_tombstones || hdr.upload_id != 0 {
+                total += entry.count as u64;
+            } else {
+                let recs = self.read_multi_player_hands_checked(
+                    seg,
+                    &[(player_id, None, None)],
+                    0,
+                    false,
+                    None,
+                    |r, _, _| !self.tombstoned_uploads.contains(&r.upload_id),
+                )?;
+                total += recs.len() as u64;
+            }
+        }
+        Ok(total)
+    }
+
+    /// Count live hands for `player_id` optionally bounded to inclusive UTC timestamp range `[min_ts, max_ts]`.
+    pub fn count_player_hands_in_time_window(
+        &self,
+        player_id: u64,
+        min_ts: Option<i64>,
+        max_ts: Option<i64>,
+    ) -> Result<u64> {
+        if min_ts.is_none() && max_ts.is_none() {
+            return self.try_player_hand_count(player_id);
+        }
+        if let (Some(lo), Some(hi)) = (min_ts, max_ts) {
+            if lo > hi {
+                return Ok(0);
+            }
+        }
+        let has_tombstones = !self.tombstoned_uploads.is_empty();
+        let lookup = self.player_rooms_lookup()?;
+        let mut total = 0u64;
+        for seg in &self.segments {
+            let hdr = seg.header();
+            if has_tombstones
+                && hdr.upload_id != 0
+                && self.tombstoned_uploads.contains(&hdr.upload_id)
+            {
+                continue;
+            }
+            if let Some(lo) = min_ts {
+                if hdr.max_timestamp_utc < lo {
+                    continue;
+                }
+            }
+            if let Some(hi) = max_ts {
+                if hdr.min_timestamp_utc > hi {
+                    continue;
+                }
+            }
+            let Some(entry) = seg.checked_player_csr_entry_fast(player_id)? else {
+                continue;
+            };
+            if entry.count == 0 {
+                continue;
+            }
+            let fully_in_window = min_ts.is_none_or(|lo| hdr.min_timestamp_utc >= lo)
+                && max_ts.is_none_or(|hi| hdr.max_timestamp_utc <= hi);
+            if fully_in_window && (!has_tombstones || hdr.upload_id != 0) {
+                self.check_member_rooms_in_segment(seg, lookup, &[player_id], false)?;
+                total += entry.count as u64;
+                continue;
+            }
+            let hands = seg.hands();
+            let recs = self.read_multi_player_hands_checked(
+                seg,
+                &[(player_id, min_ts, max_ts)],
+                0,
+                false,
+                None,
+                |raw_rec, lo, hi| {
+                    if has_tombstones && self.tombstoned_uploads.contains(&raw_rec.upload_id) {
+                        return false;
+                    }
+                    let Some(hand) = hands.get(raw_rec.hand_local_idx as usize) else {
+                        return false;
+                    };
+                    if has_tombstones && self.tombstoned_uploads.contains(&hand.upload_id) {
+                        return false;
+                    }
+                    lo.is_none_or(|v| hand.timestamp_utc >= v)
+                        && hi.is_none_or(|v| hand.timestamp_utc <= v)
+                },
+            )?;
+            total = total.saturating_add(recs.len() as u64);
+        }
+        Ok(total)
+    }
+
+    /// Count unique live hands for `player_id` matching AT LEAST ONE inclusive `[min_ts, max_ts]` window
+    /// (deduplicates overlapping windows so merged alias windows never double-count).
+    pub fn count_player_hands_in_time_windows(
+        &self,
+        player_id: u64,
+        windows: &[(Option<i64>, Option<i64>)],
+    ) -> Result<u64> {
+        let valid_windows: Vec<(Option<i64>, Option<i64>)> = windows
+            .iter()
+            .copied()
+            .filter(|&(lo, hi)| lo.zip(hi).is_none_or(|(a, b)| a <= b))
+            .collect();
+        if valid_windows.is_empty() {
+            return Ok(0);
+        }
+        if valid_windows.len() == 1 {
+            return self.count_player_hands_in_time_window(
+                player_id,
+                valid_windows[0].0,
+                valid_windows[0].1,
+            );
+        }
+        if valid_windows.iter().any(|&(lo, hi)| lo.is_none() && hi.is_none()) {
+            return self.try_player_hand_count(player_id);
+        }
+        let overall_lo = if valid_windows.iter().any(|&(lo, _)| lo.is_none()) {
+            None
+        } else {
+            valid_windows.iter().filter_map(|&(lo, _)| lo).min()
+        };
+        let overall_hi = if valid_windows.iter().any(|&(_, hi)| hi.is_none()) {
+            None
+        } else {
+            valid_windows.iter().filter_map(|&(_, hi)| hi).max()
+        };
+        let has_tombstones = !self.tombstoned_uploads.is_empty();
+        let lookup = self.player_rooms_lookup()?;
+        let mut total = 0u64;
+        for seg in &self.segments {
+            let hdr = seg.header();
+            if has_tombstones
+                && hdr.upload_id != 0
+                && self.tombstoned_uploads.contains(&hdr.upload_id)
+            {
+                continue;
+            }
+            if !valid_windows.iter().any(|&(lo, hi)| {
+                lo.is_none_or(|v| hdr.max_timestamp_utc >= v)
+                    && hi.is_none_or(|v| hdr.min_timestamp_utc <= v)
+            }) {
+                continue;
+            }
+            let Some(entry) = seg.checked_player_csr_entry_fast(player_id)? else {
+                continue;
+            };
+            if entry.count == 0 {
+                continue;
+            }
+            let fully_in_some_window = valid_windows.iter().any(|&(lo, hi)| {
+                lo.is_none_or(|v| hdr.min_timestamp_utc >= v)
+                    && hi.is_none_or(|v| hdr.max_timestamp_utc <= v)
+            });
+            if fully_in_some_window && (!has_tombstones || hdr.upload_id != 0) {
+                self.check_member_rooms_in_segment(seg, lookup, &[player_id], false)?;
+                total += entry.count as u64;
+                continue;
+            }
+            let hands = seg.hands();
+            let recs = self.read_multi_player_hands_checked(
+                seg,
+                &[(player_id, overall_lo, overall_hi)],
+                0,
+                false,
+                None,
+                |raw_rec, _, _| {
+                    if has_tombstones && self.tombstoned_uploads.contains(&raw_rec.upload_id) {
+                        return false;
+                    }
+                    let Some(hand) = hands.get(raw_rec.hand_local_idx as usize) else {
+                        return false;
+                    };
+                    if has_tombstones && self.tombstoned_uploads.contains(&hand.upload_id) {
+                        return false;
+                    }
+                    valid_windows.iter().any(|&(lo, hi)| {
+                        lo.is_none_or(|v| hand.timestamp_utc >= v)
+                            && hi.is_none_or(|v| hand.timestamp_utc <= v)
+                    })
+                },
+            )?;
+            total = total.saturating_add(recs.len() as u64);
+        }
+        Ok(total)
+    }
+
     /// Zero-allocation header timestamp lookup by `hand_uid`, returning `None` if absent or tombstoned.
     pub fn hand_timestamp_utc_by_uid(&self, hand_uid: u64) -> Option<i64> {
         let loc = self.find_hand_location_by_uid(hand_uid)?;
@@ -2776,6 +6491,22 @@ impl Database {
         Some(base_hand.timestamp_utc)
     }
 
+    /// Zero-allocation liveness check by `hand_uid`, returning `false` if absent or tombstoned.
+    pub fn hand_uid_is_live(&self, hand_uid: u64) -> bool {
+        self.hand_timestamp_utc_by_uid(hand_uid).is_some()
+    }
+
+    /// Zero-allocation header `dedup_key` lookup by `hand_uid`, returning `None` if absent or tombstoned.
+    pub fn hand_dedup_key_by_uid(&self, hand_uid: u64) -> Option<u64> {
+        let loc = self.find_hand_location_by_uid(hand_uid)?;
+        let seg = self.segment_by_id(loc.segment_id)?;
+        let base_hand = seg.hand(loc.local_idx)?;
+        if self.tombstoned_uploads.contains(&base_hand.upload_id) {
+            return None;
+        }
+        Some(base_hand.dedup_key)
+    }
+
     /// Fast summary-only hand lookup (`HandRec` + `Vec<PlayerHandRec>` with card overlays),
     /// skipping decompression of `events.zst` and `raw_blocks.zst`. Ideal for mistake/hand cards.
     pub fn get_hand_summary_by_uid(&self, hand_uid: u64) -> Result<Option<(HandRec, Vec<PlayerHandRec>)>> {
@@ -2785,6 +6516,7 @@ impl Database {
         let Some(seg) = self.segment_by_id(loc.segment_id) else {
             return Ok(None);
         };
+        self.validate_segment_csr_rooms_core(seg)?;
         let Some(&base_hand) = seg.hand(loc.local_idx) else {
             return Ok(None);
         };
@@ -2792,10 +6524,12 @@ impl Database {
             return Ok(None);
         }
         let mut hand = base_hand;
-        let mut players = seg.hand_players(loc.local_idx);
+        let mut players = seg.try_hand_players(loc.local_idx)?;
         let mut exposed_cnt = 0usize;
         for p in &mut players {
-            self.dedup.apply_overlay(p, &self.tombstoned_uploads);
+            self.validate_player_room(p.player_id, base_hand.room_id, "get_hand_by_uid")?;
+            self.dedup
+                .apply_hand_and_player_overlays(&mut hand, p, &self.tombstoned_uploads);
             if p.hole_len > 0 {
                 exposed_cnt += 1;
             }
@@ -2816,6 +6550,7 @@ impl Database {
         let Some(seg) = self.segment_by_id(loc.segment_id) else {
             return Ok(None);
         };
+        self.validate_segment_csr_rooms_core(seg)?;
         let Some(&base_hand) = seg.hand(loc.local_idx) else {
             return Ok(None);
         };
@@ -2825,10 +6560,12 @@ impl Database {
 
         let mut hand = base_hand;
         let events = seg.read_hand_events(&hand)?;
-        let mut players = seg.hand_players(loc.local_idx);
+        let mut players = seg.try_hand_players(loc.local_idx)?;
         let mut exposed_cnt = 0usize;
         for p in &mut players {
-            self.dedup.apply_overlay(p, &self.tombstoned_uploads);
+            self.validate_player_room(p.player_id, base_hand.room_id, "get_hand_by_uid")?;
+            self.dedup
+                .apply_hand_and_player_overlays(&mut hand, p, &self.tombstoned_uploads);
             if p.hole_len > 0 {
                 exposed_cnt += 1;
             }
@@ -2850,6 +6587,96 @@ impl Database {
         }))
     }
 
+    /// Batch retrieval of `StoredHand` records (`HandRec`, `Vec<EventV2Rec>`, `Vec<PlayerHandRec>`)
+    /// sorted by `(segment_id, local_idx)` so adjacent hands reuse decompressed zstd blocks,
+    /// while skipping `raw_blocks.zst` decompression (`raw_text` is empty).
+    pub fn get_hand_records_batch_no_raw(
+        &self,
+        hand_uids: &[u64],
+    ) -> Result<Vec<Option<StoredHand>>> {
+        let mut out: Vec<Option<StoredHand>> = vec![None; hand_uids.len()];
+        if hand_uids.is_empty() {
+            return Ok(out);
+        }
+        let mut locs: Vec<(u32, u32, usize)> = Vec::with_capacity(hand_uids.len());
+        for (pos, &uid) in hand_uids.iter().enumerate() {
+            if let Some(loc) = self.find_hand_location_by_uid(uid) {
+                locs.push((loc.segment_id, loc.local_idx, pos));
+            }
+        }
+        locs.sort_unstable();
+
+        let mut cur_seg_id: u32 = u32::MAX;
+        let mut cur_seg: Option<&SegmentReader> = None;
+        let mut player_blk_cache: HashMap<(u32, usize), Vec<PlayerHandRec>> = HashMap::new();
+        let mut last_key: Option<(u32, u32)> = None;
+        let mut last_stored: Option<StoredHand> = None;
+
+        for (seg_id, local_idx, pos) in locs {
+            if last_key == Some((seg_id, local_idx)) {
+                out[pos] = last_stored.clone();
+                continue;
+            }
+            if seg_id != cur_seg_id {
+                cur_seg_id = seg_id;
+                player_blk_cache.clear();
+                cur_seg = self.segment_by_id(seg_id);
+                if let Some(seg) = cur_seg {
+                    self.validate_segment_csr_rooms_core(seg)?;
+                }
+            }
+            let Some(seg) = cur_seg else {
+                last_key = Some((seg_id, local_idx));
+                last_stored = None;
+                continue;
+            };
+            let Some(&base_hand) = seg.hand(local_idx) else {
+                last_key = Some((seg_id, local_idx));
+                last_stored = None;
+                continue;
+            };
+            if self.tombstoned_uploads.contains(&base_hand.upload_id) {
+                last_key = Some((seg_id, local_idx));
+                last_stored = None;
+                continue;
+            }
+
+            let mut hand = base_hand;
+            let events = seg.read_hand_events(&hand)?;
+            let mut players =
+                seg.try_hand_players_ephemeral_cached(local_idx, &mut player_blk_cache)?;
+            let mut exposed_cnt = 0usize;
+            for p in &mut players {
+                self.validate_player_room(
+                    p.player_id,
+                    base_hand.room_id,
+                    "get_hand_records_batch_no_raw",
+                )?;
+                self.dedup
+                    .apply_hand_and_player_overlays(&mut hand, p, &self.tombstoned_uploads);
+                if p.hole_len > 0 {
+                    exposed_cnt += 1;
+                }
+            }
+            if exposed_cnt >= 2 {
+                hand.flags |= hand_flags::HAS_EXPOSED_CARDS;
+            }
+            let stored = StoredHand {
+                hand,
+                events,
+                players,
+                raw_text: String::new(),
+                segment_id: seg_id,
+                local_idx,
+                room_hand_id_num: seg.room_hand_id_u64(local_idx),
+            };
+            last_key = Some((seg_id, local_idx));
+            last_stored = Some(stored.clone());
+            out[pos] = Some(stored);
+        }
+        Ok(out)
+    }
+
     /// Extract full `StoredHand` records by `hand_uid` from a closed `.pddb` directory WITHOUT
     /// opening the full database (zero `dedup.idx` load, zero scanning unrelated segments).
     /// Reads `manifest.json`, binary-searches segment UID bounds via 2-seek `hands.bin` probes,
@@ -2869,7 +6696,9 @@ impl Database {
             return Ok(out);
         }
         let manifest: DbManifest = serde_json::from_str(&fs::read_to_string(&manifest_path)?)?;
-        if manifest.active_segments.is_empty() {
+        ensure_manifest_compaction_clean(&manifest_path, &manifest)?;
+        validate_active_segment_ids(&manifest.active_segments, &manifest_path)?;
+        if manifest.active_segments.is_empty() && manifest.pending_upload_commit.is_none() {
             return Ok(out);
         }
 
@@ -2878,40 +6707,106 @@ impl Database {
         target_uids.dedup();
         let target_set: HashSet<u64> = target_uids.iter().copied().collect();
 
-        let tombstoned_uploads: HashSet<u32> = {
+        let (tombstoned_uploads, sqlite_ev_for_gen): (HashSet<u32>, Option<(u64, u64)>) = {
+            use rusqlite::OptionalExtension as _;
             let meta_path = root.join("meta.sqlite");
+            if !meta_path.is_file() {
+                return Err(StorageError::Corrupt {
+                    path: meta_path,
+                    detail:
+                        "missing meta.sqlite; cannot verify rolled-back uploads or EV overlay metadata"
+                            .into(),
+                });
+            }
             let mut set = HashSet::new();
-            if meta_path.is_file() {
-                if let Ok(conn) = rusqlite::Connection::open_with_flags(
+            let mut ev_pair: Option<(u64, u64)> = None;
+            let mut applied_upload_seq: u64 = 0;
+            {
+                let conn = rusqlite::Connection::open_with_flags(
                     &meta_path,
                     rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
                         | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-                ) {
-                    let _ = conn.busy_timeout(std::time::Duration::from_millis(2_000));
-                    if let Ok(mut stmt) =
-                        conn.prepare("SELECT upload_id FROM uploads WHERE tombstoned != 0")
-                    {
-                        if let Ok(rows) = stmt.query_map([], |r| r.get::<_, i64>(0)) {
-                            for uid in rows.flatten() {
-                                if uid >= 0 {
-                                    set.insert(uid as u32);
-                                }
-                            }
+                )?;
+                let _ = conn.busy_timeout(std::time::Duration::from_millis(2_000));
+                {
+                    let mut stmt = conn.prepare("SELECT upload_id FROM uploads WHERE tombstoned != 0")?;
+                    let rows = stmt.query_map([], |r| r.get::<_, i64>(0))?;
+                    for row in rows {
+                        let uid = row?;
+                        if uid >= 0 {
+                            set.insert(uid as u32);
                         }
                     }
                 }
+                let has_db_settings = conn
+                    .query_row(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='db_settings'",
+                        [],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .optional()?
+                    .is_some();
+                if has_db_settings {
+                    if let Some(raw) = conn
+                        .query_row(
+                            "SELECT value FROM db_settings WHERE key = ?1",
+                            rusqlite::params![meta::SETTING_UPLOAD_COMMIT_SEQ],
+                            |r| r.get::<_, String>(0),
+                        )
+                        .optional()?
+                    {
+                        applied_upload_seq =
+                            meta::MetaStore::parse_upload_commit_seq_setting(&raw, &meta_path)?;
+                    }
+                    if let Some(raw) = conn
+                        .query_row(
+                            "SELECT value FROM db_settings WHERE key = ?1",
+                            rusqlite::params![meta::SETTING_EV_OVERLAY_COMMITTED],
+                            |r| r.get::<_, String>(0),
+                        )
+                        .optional()?
+                    {
+                        ev_pair = Some(meta::MetaStore::parse_ev_overlay_committed_setting(
+                            &raw, &meta_path,
+                        )?);
+                    }
+                }
             }
-            set
+            ensure_pending_upload_reconciled(&manifest_path, &manifest, applied_upload_seq)?;
+            (set, ev_pair)
         };
+        if manifest.active_segments.is_empty() {
+            return Ok(out);
+        }
 
         let overlays_by_uid: HashMap<u64, Vec<CardOverlayRec>> = {
             let mut map: HashMap<u64, Vec<CardOverlayRec>> = HashMap::new();
             let ov_path = root.join("card_overlay.log");
-            if let Ok(recs) = dedup::read_overlays_for_uids(&ov_path, &target_set) {
-                for rec in recs {
-                    if !tombstoned_uploads.contains(&rec.upload_id) {
-                        map.entry(rec.hand_uid).or_default().push(rec);
-                    }
+            let recs = dedup::read_overlays_for_uids_bounded(
+                &ov_path,
+                &target_set,
+                manifest.overlay_committed_count,
+            )?;
+            for rec in recs {
+                if !tombstoned_uploads.contains(&rec.upload_id) {
+                    map.entry(rec.hand_uid).or_default().push(rec);
+                }
+            }
+            map
+        };
+
+        let eff_ev_committed = effective_ev_overlay_committed_count(&manifest, sqlite_ev_for_gen);
+        let ev_overlays_by_uid: HashMap<u64, Vec<EvOverlayRec>> = {
+            let mut map: HashMap<u64, Vec<EvOverlayRec>> = HashMap::new();
+            let ev_ov_path = root.join("ev_overlay.log");
+            let recs = dedup::read_ev_overlays_for_uids_bounded(
+                &ev_ov_path,
+                &target_set,
+                eff_ev_committed,
+            )?;
+            for rec in recs {
+                if !tombstoned_uploads.contains(&rec.upload_id) {
+                    map.entry(rec.hand_uid).or_default().push(rec);
                 }
             }
             map
@@ -2980,25 +6875,59 @@ impl Database {
         }
 
         if !fallback_uids.is_empty() {
+            // This subsequence of target_uids is sorted. Probe only IDs within each range,
+            // even when missing files or out-of-order segments force a fallback scan.
             for idx in 0..seg_count {
                 if let Some((min_u, max_u)) = probe_bounds(idx) {
-                    let sid = seg_ids[idx];
-                    for &uid in &fallback_uids {
-                        if uid >= min_u && uid <= max_u {
-                            seg_to_uids.entry(sid).or_default().push(uid);
-                        }
+                    let start = fallback_uids.partition_point(|&uid| uid < min_u);
+                    let end = fallback_uids.partition_point(|&uid| uid <= max_u);
+                    if start < end {
+                        seg_to_uids.entry(seg_ids[idx]).or_default()
+                            .extend_from_slice(&fallback_uids[start..end]);
                     }
                 }
             }
         }
 
+        let mut dict_lookup_cache: Option<PlayerRoomsLookup> = None;
         for (seg_id, mut uids) in seg_to_uids {
             uids.sort_unstable();
             uids.dedup();
             let seg_dir = segments_dir.join(segment_dir_name(seg_id));
-            let Ok(seg) = SegmentReader::open(&seg_dir) else {
-                continue;
-            };
+            let seg = SegmentReader::open(&seg_dir)?;
+            let man_binding = manifest.segment_bindings.get(&seg_id);
+            validate_segment_reader_against_manifest(seg_id, &seg, man_binding)?;
+            seg.ensure_csr_valid()?;
+            validate_segment_csr_against_manifest(seg_id, &seg, man_binding)?;
+            validate_segment_hands_binding(seg_id, &seg, man_binding)?;
+            let has_payload_binding = seg.has_payload_binding()
+                || man_binding.is_some_and(|mb| !mb.player_hands_logical_hash.is_empty());
+            if has_payload_binding && !seg.has_full_zst_integrity()? {
+                seg.ensure_all_player_hands_valid_streaming()?;
+            }
+            seg.ensure_events_binding_valid()?;
+            seg.ensure_raw_binding_valid()?;
+            let needs_dict_check = seg
+                .segment_binding()
+                .is_some_and(|b| (b.flags & segment::SEGMENT_BINDING_FLAG_HAS_DICT) != 0)
+                || man_binding.is_some_and(|b| !b.dict_hash.is_empty());
+            if needs_dict_check {
+                if dict_lookup_cache.is_none() {
+                    let meta_path = root.join("meta.sqlite");
+                    if !meta_path.is_file() {
+                        return Err(StorageError::Corrupt {
+                            path: root.to_path_buf(),
+                            detail: "missing meta.sqlite for dictionary-bound segment".into(),
+                        });
+                    }
+                    let m = MetaStore::open_or_create(&meta_path, true)?;
+                    let rows = m.list_player_rooms_and_name_hashes()?;
+                    dict_lookup_cache = Some(PlayerRoomsLookup::from_rows_with_names(&rows));
+                }
+                if let Some(ref lookup) = dict_lookup_cache {
+                    check_segment_dict_against_lookup(&seg, man_binding, lookup, root)?;
+                }
+            }
             let hands = seg.hands();
             for uid in uids {
                 if out.contains_key(&uid) {
@@ -3015,10 +6944,8 @@ impl Database {
                     continue;
                 }
                 let mut hand = base_hand;
-                let Ok(events) = seg.read_hand_events(&hand) else {
-                    continue;
-                };
-                let mut players = seg.hand_players(local_u32);
+                let events = seg.read_hand_events(&hand)?;
+                let mut players = seg.try_hand_players(local_u32)?;
                 if let Some(ovs) = overlays_by_uid.get(&uid) {
                     for p in &mut players {
                         let mut best: Option<&CardOverlayRec> = None;
@@ -3036,11 +6963,38 @@ impl Database {
                         }
                     }
                 }
+                if let Some(ev_ovs) = ev_overlays_by_uid.get(&uid) {
+                    let mut best_for_hand: Option<&EvOverlayRec> = None;
+                    for p in &mut players {
+                        let mut best: Option<&EvOverlayRec> = None;
+                        for ev in ev_ovs {
+                            if ev.seat_no == p.seat_no
+                                && best.is_none_or(|b| dedup::ev_rec_order_key(ev) >= dedup::ev_rec_order_key(b))
+                            {
+                                best = Some(ev);
+                            }
+                        }
+                        if let Some(ev) = best {
+                            p.ev_net_units = ev.ev_net_units;
+                            p.flop_hand_class = ev.flop_hand_class;
+                            p.turn_hand_class = ev.turn_hand_class;
+                            p.river_hand_class = ev.river_hand_class;
+                            if best_for_hand.is_none_or(|b| {
+                                dedup::ev_rec_order_key(ev) >= dedup::ev_rec_order_key(b)
+                            }) {
+                                best_for_hand = Some(ev);
+                            }
+                        }
+                    }
+                    if let Some(ev) = best_for_hand {
+                        dedup::apply_ev_rec_flags_to_u32(ev, &mut hand.flags);
+                    }
+                }
                 let exposed_cnt = players.iter().filter(|p| p.hole_len > 0).count();
                 if exposed_cnt >= 2 {
                     hand.flags |= hand_flags::HAS_EXPOSED_CARDS;
                 }
-                let raw_text = seg.read_raw_hand(local_u32).unwrap_or_default();
+                let raw_text = seg.read_raw_hand(local_u32)?;
                 let room_hand_id_num = seg.room_hand_id_u64(local_u32);
                 out.insert(
                     uid,
@@ -3106,14 +7060,25 @@ impl Database {
 
     /// Batch lookup `dedup_key -> live hand_uid` in O(K) when `dedup.idx` is loaded (verifying liveness
     /// against `tombstoned_uploads`), or in a single linear mmap scan over `hands.bin` on databases
-    /// with `<= 2_000_000` live hands (refuses multi-GB full scans on large DBs; use
-    /// [`Database::lookup_hand_uids_by_dedup_keys_for_players`] when a subject is known).
-    pub fn lookup_hand_uids_by_dedup_keys(&self, keys: &HashSet<u64>) -> HashMap<u64, u64> {
+    /// with `<= 2_000_000` live hands (returns `Err(StorageError::Busy)` when full scans are unavailable
+    /// on large DBs; use [`Database::lookup_hand_uids_by_dedup_keys_for_players`] when a subject is known).
+    pub fn lookup_hand_uids_by_dedup_keys(
+        &self,
+        keys: &HashSet<u64>,
+    ) -> Result<HashMap<u64, u64>> {
+        self.lookup_hand_uids_by_dedup_keys_with_scan_limit(keys, 2_000_000)
+    }
+
+    pub(crate) fn lookup_hand_uids_by_dedup_keys_with_scan_limit(
+        &self,
+        keys: &HashSet<u64>,
+        max_linear_scan_hands: u64,
+    ) -> Result<HashMap<u64, u64>> {
         let mut out = HashMap::with_capacity(keys.len().min(4096));
         if keys.is_empty() {
-            return out;
+            return Ok(out);
         }
-        if self.dedup.is_dedup_loaded() {
+        if self.dedup.is_dedup_loaded() && !self.manifest.compaction_dedup_pending {
             for &k in keys {
                 if let Some(loc) = self.dedup.get_by_dedup_key(k) {
                     if let Some(seg) = self.segment_by_id(loc.segment_id) {
@@ -3125,10 +7090,16 @@ impl Database {
                     }
                 }
             }
-            return out;
+            return Ok(out);
         }
-        if self.fast_live_hand_count() > 2_000_000 {
-            return out;
+        if self.fast_live_hand_count() > max_linear_scan_hands {
+            return Err(StorageError::Busy(if self.manifest.compaction_dedup_pending {
+                "batch dedup lookup unavailable on large database while compaction dedup recovery is pending; finish recovery or reopen database"
+                    .into()
+            } else {
+                "batch dedup lookup unavailable on large database without loaded dedup index; use player-scoped lookup"
+                    .into()
+            }));
         }
         for seg in self.segments.iter().rev() {
             let hdr = seg.header();
@@ -3142,17 +7113,17 @@ impl Database {
                 {
                     out.insert(h.dedup_key, h.hand_uid);
                     if out.len() >= keys.len() {
-                        return out;
+                        return Ok(out);
                     }
                 }
             }
         }
-        out
+        Ok(out)
     }
 
     /// Retrieve a full live hand by its canonical `dedup_key` (e.g. from `compute_hand_dedup_key`).
     pub fn get_hand_by_dedup_key(&self, dedup_key: u64) -> Result<Option<StoredHand>> {
-        if self.dedup.is_dedup_loaded() {
+        if self.dedup.is_dedup_loaded() && !self.manifest.compaction_dedup_pending {
             let Some(loc) = self.dedup.get_by_dedup_key(dedup_key) else {
                 return Ok(None);
             };
@@ -3205,6 +7176,7 @@ impl Database {
         let Some(seg) = self.segment_by_id(loc.segment_id) else {
             return Ok(None);
         };
+        self.validate_segment_csr_rooms_core(seg)?;
         let Some(hand) = seg.hand(loc.local_idx) else {
             return Ok(None);
         };
@@ -3223,6 +7195,7 @@ impl Database {
         let Some(seg) = self.segment_by_id(loc.segment_id) else {
             return Ok(None);
         };
+        self.validate_segment_csr_rooms_core(seg)?;
         let Some(hand) = seg.hand(loc.local_idx) else {
             return Ok(None);
         };
@@ -3230,9 +7203,55 @@ impl Database {
             return Ok(None);
         }
         if !seg.has_raw_text() {
+            seg.ensure_raw_binding_valid()?;
             return Ok(None);
         }
         seg.read_raw_hand_uncached(loc.local_idx).map(Some)
+    }
+
+    /// Batch-fetch raw hand histories for export (`uids` in caller order), reading only
+    /// `raw_index.bin` + block-sorted `raw_blocks.zst` without decoding `player_hands` or `events`.
+    /// Each slot returns `None` (missing/tombstoned), `Some(None)` (stored without raw text),
+    /// or `Some(Some(raw_text))`.
+    pub fn read_raw_hands_batch_for_export(
+        &self,
+        uids: &[u64],
+    ) -> Result<Vec<Option<Option<String>>>> {
+        let mut out: Vec<Option<Option<String>>> = vec![None; uids.len()];
+        if uids.is_empty() {
+            return Ok(out);
+        }
+        let mut by_seg: HashMap<u32, Vec<(usize, u32)>> = HashMap::new();
+        for (req_idx, &uid) in uids.iter().enumerate() {
+            let Some(loc) = self.find_hand_location_by_uid(uid) else {
+                continue;
+            };
+            let Some(seg) = self.segment_by_id(loc.segment_id) else {
+                continue;
+            };
+            let Some(&hand) = seg.hand(loc.local_idx) else {
+                continue;
+            };
+            if self.tombstoned_uploads.contains(&hand.upload_id) {
+                continue;
+            }
+            by_seg
+                .entry(loc.segment_id)
+                .or_default()
+                .push((req_idx, loc.local_idx));
+        }
+        let mut seg_ids: Vec<u32> = by_seg.keys().copied().collect();
+        seg_ids.sort_unstable();
+        for seg_id in seg_ids {
+            let Some(seg) = self.segment_by_id(seg_id) else {
+                continue;
+            };
+            let Some(reqs) = by_seg.get(&seg_id) else {
+                continue;
+            };
+            seg.read_raw_hands_indexed_batch(reqs, &mut out)?;
+        }
+        Ok(out)
     }
 
     /// Instant rollback: marks `upload_id` as `tombstoned = 1` in `meta.sqlite`, updates
@@ -3246,37 +7265,687 @@ impl Database {
                 "cannot rollback an upload while an import is in progress".into(),
             ));
         }
-        let updated = self.meta.rollback_upload(upload_id)?;
-        if updated {
+        // Flush all positive contributions before subtracting any committed hands.
+        self.retry_pending_finishes()?;
+        if self.meta.get_upload(upload_id)?.is_none_or(|u| u.tombstoned) {
+            return Ok(false);
+        }
+        let missing_uids = self.meta.list_hand_bookmark_uids_missing_dedup()?;
+        if !missing_uids.is_empty() {
+            let mut pairs = Vec::with_capacity(missing_uids.len());
+            for uid in missing_uids {
+                if let Some(dk) = self.hand_dedup_key_by_uid(uid) {
+                    if dk != 0 {
+                        pairs.push((uid, dk));
+                    }
+                }
+            }
+            if !pairs.is_empty() {
+                let _ = self.meta.backfill_hand_bookmarks_dedup(&pairs)?;
+            }
+        }
+        // Read all affected blocks before changing liveness. A failed scan or SQL write must
+        // leave both the previous totals and the upload available for a later retry.
+        let mut neg_deltas = HashMap::new();
+        let mut ev_overlay_deltas: HashMap<u64, (PlayerSummaryDelta, HashSet<u64>)> = HashMap::new();
+        let mut ev_buf = Vec::new();
+        let mut ph_buf = Vec::new();
+        let mut is_target = Vec::new();
+        let mut masks_vec = Vec::new();
+        for seg in &self.segments {
+            Self::scan_segment_summary_deltas(
+                seg,
+                -1,
+                Some(upload_id),
+                &self.tombstoned_uploads,
+                Some(&self.dedup),
+                None,
+                &mut ev_buf,
+                &mut ph_buf,
+                &mut is_target,
+                &mut masks_vec,
+                &mut neg_deltas,
+            )?;
+        }
+        let affected_overlay_uids = self.dedup.overlay_hand_uids_for_upload(upload_id);
+        let mut replacement_ev_recs: Vec<EvOverlayRec> = Vec::new();
+        if !affected_overlay_uids.is_empty() {
+            let mut tombstoned_after = self.tombstoned_uploads.clone();
+            tombstoned_after.insert(upload_id);
+            let mut sorted_uids: Vec<u64> = affected_overlay_uids.iter().copied().collect();
+            sorted_uids.sort_unstable();
+            let rb_ext_map = if self.meta.has_any_hand_accounting_ext()? {
+                self.meta.load_hand_accounting_ext(&sorted_uids)?
+            } else {
+                HashMap::new()
+            };
+            for hand_uid in sorted_uids {
+                let Some(loc) = self.find_hand_location_by_uid(hand_uid) else {
+                    continue;
+                };
+                let Some(seg) = self.segment_by_id(loc.segment_id) else {
+                    continue;
+                };
+                let Some(&base_hand) = seg.hand(loc.local_idx) else {
+                    continue;
+                };
+                if base_hand.upload_id == upload_id
+                    || self.tombstoned_uploads.contains(&base_hand.upload_id)
+                {
+                    continue;
+                }
+                let base_players = seg.try_hand_players(loc.local_idx)?;
+
+                // Pre-rollback EV view (before `upload_id` is tombstoned) for player_summary delta.
+                let mut old_players = base_players.clone();
+                for p in &mut old_players {
+                    self.dedup.apply_ev_overlay(p, None, &self.tombstoned_uploads);
+                }
+
+                // What surviving `ev_overlay.log` records (excluding `upload_id`) would yield WITHOUT
+                // appending a new record. We must override whenever this diverges from true post-rollback state.
+                let mut surviving_ev_hand = base_hand;
+                let mut surviving_ev_players = base_players.clone();
+                for p in &mut surviving_ev_players {
+                    self.dedup.apply_ev_overlay(
+                        p,
+                        Some(&mut surviving_ev_hand.flags),
+                        &tombstoned_after,
+                    );
+                }
+
+                let mut surviving_players = base_players.clone();
+                let mut max_card_upload_id: u32 = 0;
+                for p in &mut surviving_players {
+                    if let Some(ov) = self.dedup.best_overlay(
+                        hand_uid,
+                        p.seat_no,
+                        p.hole_len,
+                        &tombstoned_after,
+                    ) {
+                        p.hole_len = ov.hole_len;
+                        p.hole_cards = ov.hole_cards;
+                        p.preflop_flags |= pf_flags::HAS_HOLE_CARDS;
+                        max_card_upload_id = max_card_upload_id.max(ov.upload_id);
+                    }
+                }
+
+                let bb_f = (base_hand.bb_units.max(1)) as f64;
+                if max_card_upload_id == 0 {
+                    let ev_mask = hand_flags::HAS_ALLIN_EQUITY
+                        | hand_flags::ALLIN_EV_CONFLICTING_POT
+                        | hand_flags::HAS_EXPOSED_CARDS;
+                    let flags_diverge =
+                        (surviving_ev_hand.flags & ev_mask) != (base_hand.flags & ev_mask);
+                    let players_diverge = base_players.iter().any(|bp| {
+                        surviving_ev_players
+                            .iter()
+                            .find(|sp| sp.seat_no == bp.seat_no)
+                            .is_some_and(|sp| {
+                                sp.ev_net_units != bp.ev_net_units
+                                    || sp.flop_hand_class != bp.flop_hand_class
+                                    || sp.turn_hand_class != bp.turn_hand_class
+                                    || sp.river_hand_class != bp.river_hand_class
+                            })
+                    });
+                    let any_old_ev_diff = base_players.iter().any(|bp| {
+                        old_players
+                            .iter()
+                            .find(|o| o.seat_no == bp.seat_no)
+                            .is_some_and(|o| bp.ev_net_units != o.ev_net_units)
+                    });
+                    if flags_diverge || players_diverge || any_old_ev_diff {
+                        for base_rec in &base_players {
+                            let old_ev = old_players
+                                .iter()
+                                .find(|o| o.seat_no == base_rec.seat_no)
+                                .map_or(base_rec.ev_net_units, |o| o.ev_net_units);
+                            let diff_units = (base_rec.ev_net_units as i128) - (old_ev as i128);
+                            let ent = ev_overlay_deltas
+                                .entry(base_rec.player_id)
+                                .or_insert_with(|| (PlayerSummaryDelta::default(), HashSet::new()));
+                            if diff_units != 0 {
+                                ent.0.ev_bb_sum += (diff_units as f64) / bb_f;
+                            }
+                            ent.1.insert(hand_uid);
+                        }
+                    }
+                    if flags_diverge || players_diverge {
+                        let base_flags_byte = ev_overlay_flags_from_u32(base_hand.flags);
+                        for bp in &base_players {
+                            replacement_ev_recs.push(EvOverlayRec {
+                                hand_uid,
+                                ev_net_units: bp.ev_net_units,
+                                upload_id: base_hand.upload_id,
+                                seat_no: bp.seat_no,
+                                flags: base_flags_byte,
+                                flop_hand_class: bp.flop_hand_class,
+                                turn_hand_class: bp.turn_hand_class,
+                                river_hand_class: bp.river_hand_class,
+                                _pad: [0; 3],
+                                ev_seq: 0,
+                            });
+                        }
+                    }
+                    continue;
+                }
+
+                let events = seg.read_hand_events(&base_hand)?;
+                let raw_text = seg.read_raw_hand_opt(loc.local_idx)?.unwrap_or_default();
+                let mut upd_hand = base_hand;
+                let exposed_cnt = surviving_players.iter().filter(|p| p.hole_len > 0).count();
+                if exposed_cnt >= 2 {
+                    upd_hand.flags |= hand_flags::HAS_EXPOSED_CARDS;
+                }
+                let ext = match seg.accounting_ext_for(hand_uid)? {
+                    Some(e) => Some(e),
+                    None => rb_ext_map.get(&hand_uid).cloned(),
+                };
+                let (mut ch, accounting_ambiguous) = Self::rebuild_canonical_hand_from_stored(
+                    upd_hand,
+                    events,
+                    surviving_players,
+                    raw_text,
+                    ext,
+                );
+                pd_equity::enrich_hand(&mut ch);
+                if accounting_ambiguous {
+                    ch.hand_rec.flags = (ch.hand_rec.flags & !hand_flags::HAS_ALLIN_EQUITY)
+                        | hand_flags::ALLIN_EV_CONFLICTING_POT;
+                    for cp in &mut ch.players {
+                        cp.rec.ev_net_units = cp.rec.net_units;
+                    }
+                } else {
+                    let _ = pd_equity::compute_allin_ev_in_place(&mut ch);
+                }
+
+                let ev_mask = hand_flags::HAS_ALLIN_EQUITY
+                    | hand_flags::ALLIN_EV_CONFLICTING_POT
+                    | hand_flags::HAS_EXPOSED_CARDS
+                    | hand_flags::ALLIN_EV_TOO_MANY_PLAYERS;
+                let flags_changed =
+                    (ch.hand_rec.flags & ev_mask) != (surviving_ev_hand.flags & ev_mask);
+                let any_player_changed = ch.players.iter().any(|cp| {
+                    surviving_ev_players
+                        .iter()
+                        .find(|sp| sp.seat_no == cp.rec.seat_no)
+                        .is_some_and(|sp| {
+                            cp.rec.ev_net_units != sp.ev_net_units
+                                || cp.rec.flop_hand_class != sp.flop_hand_class
+                                || cp.rec.turn_hand_class != sp.turn_hand_class
+                                || cp.rec.river_hand_class != sp.river_hand_class
+                        })
+                });
+                let new_flags_byte = ev_overlay_flags_from_u32(ch.hand_rec.flags);
+
+                let track_surviving = flags_changed
+                    || any_player_changed
+                    || ch.players.iter().any(|cp| {
+                        old_players
+                            .iter()
+                            .find(|o| o.seat_no == cp.rec.seat_no)
+                            .is_some_and(|o| cp.rec.ev_net_units != o.ev_net_units)
+                    });
+                for cp in &ch.players {
+                    let old_rec = old_players.iter().find(|o| o.seat_no == cp.rec.seat_no);
+                    if track_surviving {
+                        if let Some(op) = old_rec {
+                            let diff_units = (cp.rec.ev_net_units as i128) - (op.ev_net_units as i128);
+                            let ent = ev_overlay_deltas
+                                .entry(op.player_id)
+                                .or_insert_with(|| (PlayerSummaryDelta::default(), HashSet::new()));
+                            if diff_units != 0 {
+                                ent.0.ev_bb_sum += (diff_units as f64) / bb_f;
+                            }
+                            ent.1.insert(hand_uid);
+                        }
+                    }
+                    if flags_changed || any_player_changed {
+                        replacement_ev_recs.push(EvOverlayRec {
+                            hand_uid,
+                            ev_net_units: cp.rec.ev_net_units,
+                            upload_id: max_card_upload_id,
+                            seat_no: cp.rec.seat_no,
+                            flags: new_flags_byte,
+                            flop_hand_class: cp.rec.flop_hand_class,
+                            turn_hand_class: cp.rec.turn_hand_class,
+                            river_hand_class: cp.rec.river_hand_class,
+                            _pad: [0; 3],
+                            ev_seq: 0,
+                        });
+                    }
+                }
+            }
+        }
+        // UNKNOWN is conservative even if the ensuing transaction fails.
+        self.dedup.invalidate_masks_for_overlay_upload(upload_id)?;
+        let deltas: Vec<_> = neg_deltas.into_iter().collect();
+        let mut surviving_ev_checks: Vec<(u64, PlayerSummaryDelta, u64)> =
+            Vec::with_capacity(ev_overlay_deltas.len());
+        for (pid, (d, huids)) in ev_overlay_deltas {
+            let rolled_back_hands = deltas
+                .iter()
+                .find(|&&(dpid, _)| dpid == pid)
+                .map_or(0, |(_, delta)| (-delta.hands).max(0) as u64);
+            let surviving_expected = self
+                .try_player_hand_count(pid)?
+                .saturating_sub(rolled_back_hands);
+            let needed = (huids.len() as u64).max(surviving_expected);
+            surviving_ev_checks.push((pid, d, needed));
+        }
+        let sqlite_ev_for_gen = self.meta.get_ev_overlay_committed_for_gen()?;
+        let expected_prev_ev =
+            effective_ev_overlay_committed_count(&self.manifest, sqlite_ev_for_gen);
+        let fail_log_rb = self.test_fail_log_rollback();
+        let fail_ev_commit = self.take_test_fail_ev_overlay_commit();
+        let manifest_gen = self.manifest.manifest_generation;
+        let has_ev_append = !replacement_ev_recs.is_empty();
+        let ev_log_path = self.root.join("ev_overlay.log");
+        let meta_ref = &mut self.meta;
+        let mut had_unapplied = false;
+        let committed_ev_opt = match self.dedup.commit_ev_overlays_append(
+            &replacement_ev_recs,
+            expected_prev_ev,
+            fail_log_rb,
+            |new_ev_cnt| {
+                if fail_ev_commit {
+                    return Err(StorageError::Io(std::io::Error::other(
+                        "injected rollback SQLite failure after EV overlay append",
+                    )));
+                }
+                let ev_pair = has_ev_append.then_some((manifest_gen, new_ev_cnt));
+                let (changed, unapplied) = meta_ref.rollback_upload_with_summary_and_ev_count(
+                    upload_id,
+                    &deltas,
+                    &surviving_ev_checks,
+                    ev_pair,
+                )?;
+                had_unapplied = unapplied;
+                Ok(changed)
+            },
+        ) {
+            Ok(v) => v,
+            Err(dedup::EvOverlayCommitError::Storage(err)) => return Err(err),
+            Err(dedup::EvOverlayCommitError::RollbackFailed {
+                commit_err,
+                rollback_err,
+            }) => {
+                self.pending_commit_recovery_required = true;
+                let prefix = match commit_err {
+                    Some(ce) => format!("{ce}; "),
+                    None => "ev_overlay rollback aborted; ".to_string(),
+                };
+                return Err(StorageError::Corrupt {
+                    path: ev_log_path,
+                    detail: format!("{prefix}log rollback failed (reopen required): {rollback_err}"),
+                });
+            }
+        };
+        let updated = committed_ev_opt.is_some();
+        if let Some(committed_ev_cnt) = committed_ev_opt {
+            if had_unapplied {
+                self.summary_dirty_on_open = true;
+            }
             self.tombstoned_uploads.insert(upload_id);
             self.quarantine_seen = None;
-            let _ = self.dedup.invalidate_masks_for_overlay_upload(upload_id)?;
-            let mut neg_deltas: HashMap<u64, PlayerSummaryDelta> = HashMap::new();
-            let mut ev_buf = Vec::new();
-            let mut ph_buf = Vec::new();
-            let mut is_target = Vec::new();
-            let mut masks_vec = Vec::new();
-            for seg in &self.segments {
-                Self::scan_segment_summary_deltas(
-                    seg,
-                    -1,
-                    Some(upload_id),
-                    &self.tombstoned_uploads,
-                    None,
-                    &mut ev_buf,
-                    &mut ph_buf,
-                    &mut is_target,
-                    &mut masks_vec,
-                    &mut neg_deltas,
-                )?;
-            }
-            if !neg_deltas.is_empty() {
-                let delta_vec: Vec<(u64, PlayerSummaryDelta)> = neg_deltas.into_iter().collect();
-                self.meta.apply_player_summary_deltas(&delta_vec)?;
-            }
             self.invalidate_disk_bytes_cache();
+            self.invalidate_player_room_caches();
+            let mut next_manifest = self.manifest.clone();
+            next_manifest.pending_upload_commit = None;
+            if has_ev_append {
+                next_manifest.ev_overlay_committed_count = Some(committed_ev_cnt);
+            }
+            if had_unapplied {
+                next_manifest.summary_dirty = true;
+            }
+            next_manifest.updated_at = now_unix_secs();
+            stamp_manifest_mutation(&self.root, &mut next_manifest);
+            self.write_manifest_snapshot(&next_manifest)?;
+            self.manifest = next_manifest;
         }
         Ok(updated)
+    }
+
+    /// Backfill `ev_overlay.log` once for legacy pre-v5.0.103 databases that have live entries in
+    /// `card_overlay.log` while `manifest.ev_overlay_committed_count` is still `None` or deferred
+    /// (`manifest.ev_overlay_backfill_pending == true`).
+    pub fn backfill_missing_ev_overlays(&mut self, update_summaries: bool) -> Result<u64> {
+        self.backfill_missing_ev_overlays_cancellable(update_summaries, None)
+    }
+
+    pub fn backfill_missing_ev_overlays_cancellable(
+        &mut self,
+        update_summaries: bool,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<u64> {
+        if self.read_only {
+            return Ok(0);
+        }
+        self.require_writable()?;
+        if self.manifest.ev_overlay_committed_count.is_some()
+            && !self.manifest.ev_overlay_backfill_pending
+        {
+            return Ok(0);
+        }
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(StorageError::Cancelled);
+        }
+        let sqlite_ev_for_gen = self.meta.get_ev_overlay_committed_for_gen()?;
+        let expected_prev_ev =
+            effective_ev_overlay_committed_count(&self.manifest, sqlite_ev_for_gen);
+        let ensure_clean_ev_log = |exp_opt: Option<u64>| -> Result<u64> {
+            let on_disk = self.dedup.on_disk_ev_overlay_count();
+            if let Some(exp) = exp_opt {
+                if on_disk != exp {
+                    return Err(StorageError::Corrupt {
+                        path: self.root.join("ev_overlay.log"),
+                        detail: format!(
+                            "ev_overlay.log count mismatch during backfill: on_disk={on_disk}, expected={exp}"
+                        ),
+                    });
+                }
+                Ok(exp)
+            } else {
+                Ok(on_disk)
+            }
+        };
+        if !self.dedup.has_live_overlays(&self.tombstoned_uploads) {
+            let _ = ensure_clean_ev_log(expected_prev_ev)?;
+            if self.manifest.ev_overlay_backfill_pending {
+                let mut next_manifest = self.manifest.clone();
+                next_manifest.ev_overlay_backfill_pending = false;
+                next_manifest.updated_at = now_unix_secs();
+                self.write_manifest_snapshot(&next_manifest)?;
+                self.manifest = next_manifest;
+            }
+            return Ok(0);
+        }
+        let candidate_uids = self
+            .dedup
+            .live_card_overlay_hand_uids(&self.tombstoned_uploads);
+        if candidate_uids.is_empty() {
+            let _ = ensure_clean_ev_log(expected_prev_ev)?;
+            if self.manifest.ev_overlay_backfill_pending {
+                let mut next_manifest = self.manifest.clone();
+                next_manifest.ev_overlay_backfill_pending = false;
+                next_manifest.updated_at = now_unix_secs();
+                self.write_manifest_snapshot(&next_manifest)?;
+                self.manifest = next_manifest;
+            }
+            return Ok(0);
+        }
+
+        let mut by_seg: HashMap<u32, Vec<(u32, u64)>> = HashMap::new();
+        let mut ext_uids: Vec<u64> = Vec::new();
+        for hand_uid in candidate_uids {
+            if self
+                .dedup
+                .has_live_ev_overlay_for_hand(hand_uid, &self.tombstoned_uploads)
+            {
+                continue;
+            }
+            let Some(loc) = self.find_hand_location_by_uid(hand_uid) else {
+                continue;
+            };
+            ext_uids.push(hand_uid);
+            by_seg
+                .entry(loc.segment_id)
+                .or_default()
+                .push((loc.local_idx, hand_uid));
+        }
+        ext_uids.sort_unstable();
+        let bf_ext_map = if !ext_uids.is_empty() && self.meta.has_any_hand_accounting_ext()? {
+            self.meta.load_hand_accounting_ext(&ext_uids)?
+        } else {
+            HashMap::new()
+        };
+
+        let mut seg_batches: Vec<(&SegmentReader, Vec<(u32, u64)>)> = Vec::with_capacity(by_seg.len());
+        for (seg_id, mut items) in by_seg {
+            if let Some(seg) = self.segment_by_id(seg_id) {
+                items.sort_unstable_by_key(|&(local_idx, _)| local_idx);
+                seg_batches.push((seg, items));
+            }
+        }
+
+        let dedup_ref = &self.dedup;
+        let tombstoned_ref = &self.tombstoned_uploads;
+        let bf_ext_ref = &bf_ext_map;
+        let partial_results: Vec<(Vec<EvOverlayRec>, HashMap<u64, (PlayerSummaryDelta, HashSet<u64>)>)> = seg_batches
+            .into_par_iter()
+            .map(|(seg, items)| -> Result<(Vec<EvOverlayRec>, HashMap<u64, (PlayerSummaryDelta, HashSet<u64>)>)> {
+                let mut local_recs = Vec::new();
+                let mut local_deltas: HashMap<u64, (PlayerSummaryDelta, HashSet<u64>)> = HashMap::new();
+                let mut block_cache: HashMap<(u32, usize), Vec<PlayerHandRec>> = HashMap::new();
+                for (i, (local_idx, hand_uid)) in items.into_iter().enumerate() {
+                    if (i & 31) == 0 && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                        return Err(StorageError::Cancelled);
+                    }
+                    let Some(&base_hand) = seg.hand(local_idx) else {
+                        continue;
+                    };
+                    if tombstoned_ref.contains(&base_hand.upload_id) {
+                        continue;
+                    }
+                    let base_players =
+                        seg.try_hand_players_ephemeral_cached(local_idx, &mut block_cache)?;
+                    if block_cache.len() > 64 {
+                        block_cache.clear();
+                    }
+                    let mut cur_players = base_players.clone();
+                    let mut max_card_upload_id = 0u32;
+                    for p in &mut cur_players {
+                        if let Some(ov) = dedup_ref.best_overlay(
+                            hand_uid,
+                            p.seat_no,
+                            p.hole_len,
+                            tombstoned_ref,
+                        ) {
+                            p.hole_len = ov.hole_len;
+                            p.hole_cards = ov.hole_cards;
+                            p.preflop_flags |= pf_flags::HAS_HOLE_CARDS;
+                            max_card_upload_id = max_card_upload_id.max(ov.upload_id);
+                        }
+                    }
+                    if max_card_upload_id == 0 {
+                        continue;
+                    }
+                    let events = seg.read_hand_events(&base_hand)?;
+                    let has_allin = cur_players
+                        .iter()
+                        .any(|p| (p.preflop_flags & pf_flags::HAD_ALLIN) != 0)
+                        || events.iter().any(|e| {
+                            (e.flags & (ev_flags::STRICT_ALLIN | ev_flags::H2N_ALLIN_15BB)) != 0
+                                || matches!(
+                                    ActionKind::from_u8(e.action),
+                                    ActionKind::AllIn | ActionKind::PostAutoAllin
+                                )
+                        });
+                    let raw_text = if has_allin {
+                        seg.read_raw_hand_opt(local_idx)?.unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
+                    let mut upd_hand = base_hand;
+                    let exposed_cnt = cur_players.iter().filter(|p| p.hole_len > 0).count();
+                    if exposed_cnt >= 2 {
+                        upd_hand.flags |= hand_flags::HAS_EXPOSED_CARDS;
+                    }
+                    let ext = match seg.accounting_ext_for(hand_uid)? {
+                        Some(e) => Some(e),
+                        None => bf_ext_ref.get(&hand_uid).cloned(),
+                    };
+                    let (mut ch, accounting_ambiguous) = Self::rebuild_canonical_hand_from_stored(
+                        upd_hand,
+                        events,
+                        cur_players,
+                        raw_text,
+                        ext,
+                    );
+                    pd_equity::enrich_hand(&mut ch);
+                    if accounting_ambiguous {
+                        ch.hand_rec.flags = (ch.hand_rec.flags & !hand_flags::HAS_ALLIN_EQUITY)
+                            | hand_flags::ALLIN_EV_CONFLICTING_POT;
+                        for cp in &mut ch.players {
+                            cp.rec.ev_net_units = cp.rec.net_units;
+                        }
+                    } else {
+                        let _ = pd_equity::compute_allin_ev_in_place(&mut ch);
+                    }
+
+                    let ev_mask = hand_flags::HAS_ALLIN_EQUITY
+                        | hand_flags::ALLIN_EV_CONFLICTING_POT
+                        | hand_flags::HAS_EXPOSED_CARDS
+                        | hand_flags::ALLIN_EV_TOO_MANY_PLAYERS;
+                    let flags_changed =
+                        (ch.hand_rec.flags & ev_mask) != (base_hand.flags & ev_mask);
+                    let any_player_changed = ch.players.iter().any(|cp| {
+                        base_players
+                            .iter()
+                            .find(|bp| bp.seat_no == cp.rec.seat_no)
+                            .is_some_and(|bp| {
+                                cp.rec.ev_net_units != bp.ev_net_units
+                                    || cp.rec.flop_hand_class != bp.flop_hand_class
+                                    || cp.rec.turn_hand_class != bp.turn_hand_class
+                                    || cp.rec.river_hand_class != bp.river_hand_class
+                            })
+                    });
+                    if !flags_changed && !any_player_changed {
+                        continue;
+                    }
+                    let new_flags_byte = ev_overlay_flags_from_u32(ch.hand_rec.flags);
+                    let bb_f = (ch.hand_rec.bb_units.max(1)) as f64;
+                    for cp in &ch.players {
+                        if let Some(bp) = base_players.iter().find(|b| b.seat_no == cp.rec.seat_no) {
+                            let ent = local_deltas
+                                .entry(bp.player_id)
+                                .or_insert_with(|| (PlayerSummaryDelta::default(), HashSet::new()));
+                            if cp.rec.ev_net_units != bp.ev_net_units {
+                                ent.0.ev_bb_sum +=
+                                    ((cp.rec.ev_net_units - bp.ev_net_units) as f64) / bb_f;
+                            }
+                            ent.1.insert(hand_uid);
+                        }
+                        local_recs.push(EvOverlayRec {
+                            hand_uid,
+                            ev_net_units: cp.rec.ev_net_units,
+                            upload_id: max_card_upload_id,
+                            seat_no: cp.rec.seat_no,
+                            flags: new_flags_byte,
+                            flop_hand_class: cp.rec.flop_hand_class,
+                            turn_hand_class: cp.rec.turn_hand_class,
+                            river_hand_class: cp.rec.river_hand_class,
+                            _pad: [0; 3],
+                            ev_seq: 0,
+                        });
+                    }
+                }
+                Ok((local_recs, local_deltas))
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        let mut backfill_recs: Vec<EvOverlayRec> = Vec::new();
+        let mut ev_deltas: HashMap<u64, (PlayerSummaryDelta, HashSet<u64>)> = HashMap::new();
+        for (recs, deltas) in partial_results {
+            backfill_recs.extend(recs);
+            for (pid, (d, huids)) in deltas {
+                let ent = ev_deltas
+                    .entry(pid)
+                    .or_insert_with(|| (PlayerSummaryDelta::default(), HashSet::new()));
+                ent.0.merge(d);
+                ent.1.extend(huids);
+            }
+        }
+        backfill_recs.sort_unstable_by_key(|r| (r.hand_uid, r.seat_no));
+
+        let added = backfill_recs.len() as u64;
+        let mut had_unapplied = false;
+        let committed_ev_cnt = if !backfill_recs.is_empty() {
+            if !update_summaries {
+                // Persist `summary_dirty = true` BEFORE committing EV overlays during a deferred
+                // summary rebuild and install in-memory dirty flags ONLY after the atomic write succeeds.
+                if !self.manifest.summary_dirty {
+                    let mut dirty_manifest = self.manifest.clone();
+                    dirty_manifest.summary_dirty = true;
+                    dirty_manifest.updated_at = now_unix_secs();
+                    self.write_manifest_snapshot(&dirty_manifest)?;
+                    self.manifest = dirty_manifest;
+                }
+                self.summary_dirty_on_open = true;
+            }
+            let ev_checks: Vec<(u64, PlayerSummaryDelta, u64)> = if update_summaries {
+                let mut out = Vec::with_capacity(ev_deltas.len());
+                for (pid, (d, huids)) in ev_deltas {
+                    let expected_sql = self.expected_sqlite_hands_for_pid(pid, None, 0)?;
+                    let needed = (huids.len() as u64).max(expected_sql);
+                    out.push((pid, d, needed));
+                }
+                out
+            } else {
+                Vec::new()
+            };
+            let fail_log_rb = self.test_fail_log_rollback();
+            let fail_ev_commit = self.take_test_fail_ev_overlay_commit();
+            let manifest_gen = self.manifest.manifest_generation;
+            let ev_log_path = self.root.join("ev_overlay.log");
+            let meta_ref = &mut self.meta;
+            let committed_cnt = match self.dedup.commit_ev_overlays_append(
+                &backfill_recs,
+                expected_prev_ev,
+                fail_log_rb,
+                |new_cnt| {
+                    if fail_ev_commit {
+                        return Err(StorageError::Io(std::io::Error::other(
+                            "injected backfill SQLite failure after EV overlay append",
+                        )));
+                    }
+                    had_unapplied = meta_ref.apply_summary_deltas_and_ev_count(
+                        &ev_checks,
+                        manifest_gen,
+                        new_cnt,
+                        !update_summaries,
+                    )?;
+                    Ok(true)
+                },
+            ) {
+                Ok(Some(cnt)) => cnt,
+                Ok(None) => expected_prev_ev.unwrap_or_else(|| self.dedup.on_disk_ev_overlay_count()),
+                Err(dedup::EvOverlayCommitError::Storage(err)) => return Err(err),
+                Err(dedup::EvOverlayCommitError::RollbackFailed {
+                    commit_err,
+                    rollback_err,
+                }) => {
+                    self.pending_commit_recovery_required = true;
+                    let prefix = match commit_err {
+                        Some(ce) => format!("{ce}; "),
+                        None => "ev_overlay backfill aborted; ".to_string(),
+                    };
+                    return Err(StorageError::Corrupt {
+                        path: ev_log_path,
+                        detail: format!(
+                            "{prefix}log rollback failed (reopen required): {rollback_err}"
+                        ),
+                    });
+                }
+            };
+            if had_unapplied {
+                self.summary_dirty_on_open = true;
+            }
+            committed_cnt
+        } else {
+            ensure_clean_ev_log(expected_prev_ev)?
+        };
+        let mut next_manifest = self.manifest.clone();
+        next_manifest.ev_overlay_backfill_pending = false;
+        next_manifest.ev_overlay_committed_count = Some(committed_ev_cnt);
+        if had_unapplied {
+            next_manifest.summary_dirty = true;
+        }
+        next_manifest.updated_at = now_unix_secs();
+        stamp_manifest_mutation(&self.root, &mut next_manifest);
+        self.write_manifest_snapshot(&next_manifest)?;
+        self.manifest = next_manifest;
+        Ok(added)
     }
 
     /// Recompute `meta.sqlite::player_summary` from scratch across all live (non-tombstoned) hands.
@@ -3294,6 +7963,7 @@ impl Database {
         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             return Err(StorageError::Cancelled);
         }
+        self.backfill_missing_ev_overlays_cancellable(false, cancel)?;
         let mut deltas: HashMap<u64, PlayerSummaryDelta> = HashMap::new();
         let mut ev_buf = Vec::new();
         let mut ph_buf = Vec::new();
@@ -3305,6 +7975,7 @@ impl Database {
                 1,
                 None,
                 &self.tombstoned_uploads,
+                Some(&self.dedup),
                 cancel,
                 &mut ev_buf,
                 &mut ph_buf,
@@ -3314,11 +7985,22 @@ impl Database {
             )?;
         }
         let rows: Vec<(u64, PlayerSummaryDelta)> = deltas.into_iter().collect();
-        let written = self.meta.replace_all_player_summaries(&rows)?;
+        let written = self
+            .meta
+            .replace_all_player_summaries_with_gen(&rows, Some(self.manifest.manifest_generation))?;
+        // This scan included every committed segment, including unflushed upload chunks.
+        for handle in self.active_uploads.values_mut() {
+            handle.pending_summary_deltas.clear();
+            handle.pending_ev_deltas.clear();
+            handle.unflushed_from_hand_uid = None;
+        }
+        self.pending_finishes.clear();
         self.summary_dirty_on_open = false;
         if self.manifest.summary_dirty {
-            self.manifest.summary_dirty = false;
-            self.save_manifest()?;
+            let mut next_manifest = self.manifest.clone();
+            next_manifest.summary_dirty = false;
+            self.write_manifest_snapshot(&next_manifest)?;
+            self.manifest = next_manifest;
         }
         Ok(written)
     }
@@ -3329,6 +8011,7 @@ impl Database {
         sign: i64,
         only_upload_id: Option<u32>,
         tombstoned: &HashSet<u32>,
+        dedup: Option<&DedupStore>,
         cancel: Option<&AtomicBool>,
         ev_buf: &mut Vec<EventV2Rec>,
         ph_buf: &mut Vec<PlayerHandRec>,
@@ -3404,38 +8087,81 @@ impl Database {
                 if hand.event_count == 0 {
                     continue;
                 }
-                let rel_s = hand.event_offset.saturating_sub(base_ev_off) as usize;
-                let rel_e = rel_s
-                    .saturating_add(hand.event_count as usize)
-                    .min(blk_evs.len());
-                if rel_s <= rel_e {
-                    masks_vec[h_idx] = segment::scan_hand_summary_masks(&blk_evs[rel_s..rel_e]);
-                }
+                let events = hand.event_offset.checked_sub(base_ev_off)
+                    .and_then(|start| usize::try_from(start).ok())
+                    .and_then(|start| blk_evs.get(start..))
+                    .and_then(|events| events.get(..hand.event_count as usize))
+                    .ok_or_else(|| StorageError::Corrupt {
+                        path: seg.dir().join("event_blocks.idx"),
+                        detail: format!("missing events for hand {}", hand.hand_uid),
+                    })?;
+                masks_vec[h_idx] = segment::scan_hand_summary_masks(events);
             }
         }
 
+        let has_ev_overlays = dedup.is_some_and(|d| d.has_live_ev_overlays(tombstoned));
+        let mut player_rows = 0u64;
         seg.for_each_player_block_into_cancellable(cancel, ph_buf, |blk| {
             for rec in blk {
                 let h_idx = rec.hand_local_idx as usize;
-                if h_idx < hands.len() && is_target[h_idx] {
-                    accumulate_player_hand_summary(
-                        &hands[h_idx],
-                        &masks_vec[h_idx],
-                        rec,
-                        sign,
-                        deltas,
-                    );
+                if !hands.get(h_idx).is_some_and(|hand| hand.hand_uid == rec.hand_uid) {
+                    continue;
+                }
+                player_rows += 1;
+                if is_target[h_idx] {
+                    if has_ev_overlays {
+                        let mut eff_rec = *rec;
+                        if let Some(d) = dedup {
+                            d.apply_ev_overlay(&mut eff_rec, None, tombstoned);
+                        }
+                        accumulate_player_hand_summary(
+                            &hands[h_idx],
+                            &masks_vec[h_idx],
+                            &eff_rec,
+                            sign,
+                            deltas,
+                        );
+                    } else {
+                        accumulate_player_hand_summary(
+                            &hands[h_idx],
+                            &masks_vec[h_idx],
+                            rec,
+                            sign,
+                            deltas,
+                        );
+                    }
                 }
             }
-        })
+        })?;
+        if player_rows != hdr.n_player_hands {
+            return Err(StorageError::Corrupt {
+                path: seg.dir().join("player_blocks.idx"),
+                detail: format!("expected {} player rows, found {player_rows}", hdr.n_player_hands),
+            });
+        }
+        Ok(())
+    }
+
+    /// Lightweight pre-flight check that compaction (including async pre-backfill staging)
+    /// can start cleanly (database writable, no active uploads).
+    /// [`Self::begin_compaction_plan`] enforces `!ev_overlay_backfill_pending`.
+    pub fn ensure_ready_for_compaction_plan(&self) -> Result<()> {
+        let _writer = self.reserve_segment_output()?;
+        if !self.active_uploads.is_empty() {
+            return Err(StorageError::Busy(
+                "cannot compact segments while an import is in progress".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Step 1 of non-blocking compaction: capture an immutable plan under a read lock.
     pub fn begin_compaction_plan(&self) -> Result<CompactionPlan> {
-        self.require_writable()?;
-        if !self.active_uploads.is_empty() {
+        self.ensure_ready_for_compaction_plan()?;
+        if self.manifest.ev_overlay_backfill_pending {
             return Err(StorageError::Busy(
-                "cannot compact segments while an import is in progress".into(),
+                "EV overlay backfill is pending; run backfill_missing_ev_overlays before compaction"
+                    .into(),
             ));
         }
         let old_seg_ids: Vec<u32> = self.segments.iter().map(|s| s.segment_id()).collect();
@@ -3445,7 +8171,7 @@ impl Database {
             !(hdr.upload_id != 0 && self.tombstoned_uploads.contains(&hdr.upload_id))
                 && seg.has_raw_text()
         });
-        let has_overlays = self.dedup.has_overlays();
+        let has_overlays = self.dedup.has_overlays() || self.dedup.has_ev_overlays();
         let overlay_hand_uids = if has_overlays {
             Some(self.dedup.overlay_hand_uids_set())
         } else {
@@ -3488,6 +8214,26 @@ impl Database {
             return Err(StorageError::Cancelled);
         }
 
+        // A stale plan must fail before a writer can replace a newly committed directory.
+        if let Some(lock) = &batch.writer_lock {
+            if !self.owns_segment_output(lock) {
+                return Err(StorageError::Busy("compaction belongs to another database".into()));
+            }
+        } else {
+            if !self.active_uploads.is_empty()
+                || plan.db_root != self.root
+                || batch.db_root != self.root
+                || plan.next_seg_id != self.manifest.next_segment_id
+                || plan.old_seg_ids != self.manifest.active_segments
+                || plan.expected_tombstones != self.tombstoned_uploads
+            {
+                return Err(StorageError::Busy("database changed before compaction".into()));
+            }
+            batch.writer_lock = Some(self.reserve_segment_output()?);
+        }
+        if plan.old_seg_ids.get(batch.segments_done) != Some(&seg_id) {
+            return Err(StorageError::Busy("unexpected source segment during compaction".into()));
+        }
         let Some(&seg_idx) = self.segment_idx_by_id.get(&seg_id) else {
             return Err(StorageError::MissingSegment(seg_id));
         };
@@ -3512,15 +8258,53 @@ impl Database {
             return Ok(CompactSegmentStep::SegmentDone);
         }
 
+        if *start_local_idx == 0 {
+            self.validate_segment_all_player_rooms_and_recs(seg)?;
+            seg.ensure_events_binding_valid()?;
+            seg.ensure_raw_binding_valid()?;
+            seg.check_v1_player_hands_binding()?;
+        }
+
         let hands = seg.hands();
-        let seg_has_raw = seg.has_raw_text();
-        let hp_idx = seg.hand_players_index();
-        let players_buf = if hp_idx.is_some() {
-            Some(seg.read_all_player_hands_ephemeral()?)
-        } else {
-            None
-        };
+        let seg_has_raw = plan.keep_raw_text && seg.has_raw_text();
+        // Raw-text availability is stored per segment. Mixing modes turns missing
+        // histories into apparently available empty text.
+        if batch.cur_writer.as_ref().is_some_and(|(_, _, w)| w.stores_raw_text() != seg_has_raw) {
+            if let Some(writer) = batch.take_final_writer() {
+                return Ok(CompactSegmentStep::NeedFlush(writer));
+            }
+        }
+        let hp_idx = seg.checked_hand_players_index()?;
+        // The display-oriented hand_players fallback skips unreadable blocks. Compaction
+        // replaces the source segment, so every path must propagate decompression errors.
+        let mut players_buf = Vec::new();
+        let len = seg.read_all_player_hands_into_cancellable(Some(cancel), &mut players_buf)?;
+        if len != hdr.n_player_hands as usize {
+            return Err(StorageError::Corrupt {
+                path: seg.dir().join("player_blocks.idx"),
+                detail: format!(
+                    "segment header promises {} player-hand rows, {len} could be read",
+                    hdr.n_player_hands,
+                ),
+            });
+        }
+        if hp_idx.is_none() {
+            // Legacy segments may lack the reverse index. Group once instead of rescanning
+            // and decompressing every player block separately for every hand.
+            players_buf.sort_unstable_by_key(|r| (r.hand_local_idx, r.seat_idx));
+        }
         let mut hand_players_scratch: Vec<PlayerHandRec> = Vec::with_capacity(10);
+        let rooms_lookup = self.player_rooms_lookup()?;
+        let seg_sql_ext = if seg.accounting_ext_hash()?.is_none() && self.meta.has_any_hand_accounting_ext()? {
+            let uids: Vec<u64> = hands[*start_local_idx..]
+                .iter()
+                .filter(|h| !self.tombstoned_uploads.contains(&h.upload_id))
+                .map(|h| h.hand_uid)
+                .collect();
+            self.meta.load_hand_accounting_ext(&uids)?
+        } else {
+            HashMap::new()
+        };
 
         while *start_local_idx < hands.len() {
             let local_idx = *start_local_idx;
@@ -3571,34 +8355,56 @@ impl Database {
 
             if batch.cur_writer.is_none() {
                 let out_seg_id = plan.next_seg_id;
-                plan.next_seg_id = plan.next_seg_id.saturating_add(1);
+                plan.next_seg_id = plan.next_seg_id.checked_add(1).ok_or_else(|| {
+                    StorageError::Corrupt {
+                        path: plan.db_root.join("manifest.json"),
+                        detail: "segment ID space exhausted during compaction".into(),
+                    }
+                })?;
                 let out_seg_dir = plan.segments_root.join(segment_dir_name(out_seg_id));
                 // Compacted segments use upload_id = 0 in header so per-hand tombstoning remains exact
-                let writer =
-                    SegmentWriter::with_options(&out_seg_dir, out_seg_id, 0, plan.keep_raw_text);
+                let mut writer = SegmentWriter::with_options(&out_seg_dir, out_seg_id, 0, seg_has_raw);
+                writer.writer_lock = batch.writer_lock.clone();
                 batch.cur_writer = Some((out_seg_id, out_seg_dir, writer));
             }
 
             hand_players_scratch.clear();
-            if let (Some((hp_offsets, hp_positions)), Some(pbuf)) = (hp_idx, players_buf.as_ref()) {
+            if let Some((hp_offsets, hp_positions)) = hp_idx {
                 let p_start = hp_offsets[local_idx] as usize;
                 let p_end = hp_offsets[local_idx + 1] as usize;
                 for &pos in hp_positions.get(p_start..p_end).unwrap_or(&[]) {
-                    if let Some(&r) = pbuf.get(pos as usize) {
+                    if let Some(&r) = players_buf.get(pos as usize) {
                         hand_players_scratch.push(r);
                     }
                 }
             } else {
-                hand_players_scratch = seg.hand_players(local_idx as u32);
+                let start = players_buf.partition_point(|r| (r.hand_local_idx as usize) < local_idx);
+                let rows = players_buf[start..].iter()
+                    .take_while(|r| r.hand_local_idx as usize == local_idx);
+                hand_players_scratch.extend(rows.copied());
+            }
+            if hand_players_scratch.len() != hand.n_players as usize
+                || hand_players_scratch.iter().any(|r| {
+                    r.hand_local_idx as usize != local_idx || r.hand_uid != hand.hand_uid
+                })
+                || hand_players_scratch.windows(2).any(|w| w[0].seat_idx >= w[1].seat_idx)
+            {
+                return Err(StorageError::Corrupt {
+                    path: seg.dir().join("hand_players.idx"),
+                    detail: format!("inconsistent player rows for hand {}", hand.hand_uid),
+                });
             }
 
             // Compute exact full-card exposure mask (folding live overlays) so post-compaction
             // `dedup_masks.bin` stays 100% aligned with `dedup.idx`!
             let full_len = full_hole_card_count(hand.game_type);
-            let mut mask: u16 = 0;
+            let mut mask: u64 = 0;
+            // A duplicate-only upload can reveal cards between planning and the first
+            // step without changing any segment IDs. Keep these overlays too.
+            let mut has_live_overlay = false;
             for r in &hand_players_scratch {
                 let mut eff_len = r.hole_len;
-                if plan.has_overlays {
+                if self.dedup.has_overlays() {
                     if let Some(ov) = self.dedup.best_overlay(
                         hand.hand_uid,
                         r.seat_no,
@@ -3606,6 +8412,7 @@ impl Database {
                         &self.tombstoned_uploads,
                     ) {
                         eff_len = ov.hole_len;
+                        has_live_overlay = true;
                     }
                 }
                 if eff_len >= full_len {
@@ -3613,7 +8420,7 @@ impl Database {
                 }
             }
 
-            let raw_text = if plan.keep_raw_text && seg_has_raw {
+            let raw_text = if seg_has_raw {
                 seg.read_raw_hand(local_idx as u32)?
             } else {
                 String::new()
@@ -3622,6 +8429,16 @@ impl Database {
             let tournament_hash = seg.tournament_hash(local_idx as u32);
             let room_hand_id_num = seg.room_hand_id_u64(local_idx as u32);
             let (cur_seg_id, _, writer) = batch.cur_writer.as_mut().unwrap();
+            for r in &hand_players_scratch {
+                if let Some((rid, nh)) = rooms_lookup.get_room_and_name_hash(r.player_id) {
+                    writer.register_player_dict_hash(r.player_id, rid, nh);
+                }
+            }
+            if let Some(ext) = seg.accounting_ext_for(hand.hand_uid)? {
+                writer.push_accounting_ext(hand.hand_uid, ext);
+            } else if let Some(ext) = seg_sql_ext.get(&hand.hand_uid) {
+                writer.push_accounting_ext(hand.hand_uid, ext.clone());
+            }
             // Fallible zero-alloc read: an unreadable event block must abort compaction, not drop events.
             let new_local_idx = seg.try_with_hand_events(&hand, |events| {
                 writer.push_hand_with_meta(
@@ -3641,10 +8458,8 @@ impl Database {
             };
             batch.push_dedup_entry(&entry, mask)?;
             if let Some(ref mut set) = batch.live_hand_uids {
-                if plan
-                    .overlay_hand_uids
-                    .as_ref()
-                    .is_some_and(|ov_uids| ov_uids.contains(&hand.hand_uid))
+                if has_live_overlay
+                    || plan.overlay_hand_uids.as_ref().is_some_and(|uids| uids.contains(&hand.hand_uid))
                 {
                     set.insert(hand.hand_uid);
                 }
@@ -3703,7 +8518,25 @@ impl Database {
             ));
         }
 
-        let (dedup_tmp, masks_tmp, dedup_count) = match batch.finish_dedup_writer() {
+        let staged_hands: u64 = batch.new_readers.iter().map(|s| s.header().n_hands).sum();
+        if batch.db_root != self.root || plan.db_root != self.root
+            || batch.writer_lock.as_ref().is_some_and(|lock| !self.owns_segment_output(lock))
+            || batch.segments_done != plan.segments_before
+            || batch.hands_done != plan.hands_total
+            || batch.hands_kept.checked_add(batch.hands_purged) != Some(plan.hands_total)
+            || batch.dedup_entries_written != batch.hands_kept
+            || staged_hands != batch.hands_kept
+            || batch.new_expected_accounting_ext_hashes.len() != batch.new_readers.len()
+            || !batch.new_readers.iter().map(SegmentReader::segment_id).eq(batch.new_seg_ids.iter().copied())
+        {
+            batch.cleanup_staged();
+            return Err(StorageError::Busy("incomplete or mismatched compaction batch".into()));
+        }
+        if let Err(e) = self.retry_pending_finishes() {
+            batch.cleanup_staged();
+            return Err(e);
+        }
+        let (dedup_tmp, masks_tmp, dedup_count, dedup_hash, masks_hash) = match batch.finish_dedup_writer() {
             Ok(v) => v,
             Err(e) => {
                 batch.cleanup_staged();
@@ -3714,6 +8547,8 @@ impl Database {
             dedup_tmp,
             masks_tmp,
             dedup_count,
+            dedup_hash,
+            masks_hash,
             batch.live_hand_uids.as_ref(),
             &self.tombstoned_uploads,
         ) {
@@ -3728,11 +8563,36 @@ impl Database {
 
         let mut next_manifest = self.manifest.clone();
         next_manifest.active_segments = batch.new_seg_ids.clone();
+        next_manifest.segment_bindings.clear();
+        for (reader, &expected_acct) in batch
+            .new_readers
+            .iter()
+            .zip(batch.new_expected_accounting_ext_hashes.iter())
+        {
+            match ManifestSegmentBinding::from_reader_with_expected_acct(reader, expected_acct) {
+                Ok(binding) => {
+                    next_manifest.segment_bindings.insert(reader.segment_id(), binding);
+                }
+                Err(e) => {
+                    staged_dedup.cleanup_tmp();
+                    batch.cleanup_staged();
+                    return Err(e);
+                }
+            }
+        }
         next_manifest.next_segment_id = plan.next_seg_id;
+        next_manifest.manifest_generation =
+            self.manifest.manifest_generation.saturating_add(1).max(1);
         next_manifest.dedup_committed_count = Some(dedup_count);
+        next_manifest.overlay_committed_count = Some(staged_dedup.kept_overlay_count());
+        next_manifest.ev_overlay_committed_count = Some(staged_dedup.kept_ev_overlay_count());
         next_manifest.compaction_dedup_pending = true;
         next_manifest.compaction_remove_masks = staged_dedup.remove_masks();
+        next_manifest.compaction_pending_hashes =
+            Some(staged_dedup.pending_hashes(next_manifest.manifest_generation));
+        next_manifest.pending_upload_commit = None;
         next_manifest.updated_at = now_unix_secs();
+        stamp_manifest_mutation(&self.root, &mut next_manifest);
 
         let manifest_tmp = self.root.join("manifest.json.tmp");
         let manifest_json = match serde_json::to_vec_pretty(&next_manifest) {
@@ -3766,20 +8626,36 @@ impl Database {
         // `manifest.json` now references the compacted segments; swap live readers immediately and
         // release old Windows mmap handles before finalizing dedup indices or cleaning old dirs.
         let new_readers = std::mem::take(&mut batch.new_readers);
-        let mut new_idx_map = HashMap::with_capacity(new_readers.len());
-        for (idx, r) in new_readers.iter().enumerate() {
-            new_idx_map.insert(r.segment_id(), idx);
-        }
         let old_segments = std::mem::replace(&mut self.segments, new_readers);
-        self.segment_idx_by_id = new_idx_map;
+        self.rebuild_segment_idx_map();
         drop(old_segments);
+        self.dedup.unload_dedup_index();
         self.invalidate_disk_bytes_cache();
+        self.invalidate_player_room_caches();
 
-        let (overlays_kept, overlays_purged) = self.dedup.commit_compacted_stage(staged_dedup)?;
-        self.manifest.compaction_dedup_pending = false;
-        self.manifest.compaction_remove_masks = false;
-        self.manifest.updated_at = now_unix_secs();
-        self.save_manifest()?;
+        let (overlays_kept, overlays_purged) = self
+            .dedup
+            .commit_compacted_stage(staged_dedup, self.manifest.manifest_generation)?;
+        if !self.is_summary_dirty() && !self.manifest.ev_overlay_backfill_pending {
+            self.meta
+                .set_summary_generation(self.manifest.manifest_generation)?;
+        }
+        self.meta.set_ev_overlay_committed_for_gen(
+            self.manifest.manifest_generation,
+            self.dedup.on_disk_ev_overlay_count(),
+        )?;
+        if !plan.expected_tombstones.is_empty() {
+            let purged_ids: Vec<u32> = plan.expected_tombstones.iter().copied().collect();
+            self.meta.delete_hand_accounting_ext_for_uploads(&purged_ids)?;
+        }
+        let mut done_manifest = self.manifest.clone();
+        done_manifest.compaction_dedup_pending = false;
+        done_manifest.compaction_remove_masks = false;
+        done_manifest.compaction_pending_hashes = None;
+        done_manifest.updated_at = now_unix_secs();
+        stamp_manifest_mutation(&self.root, &mut done_manifest);
+        self.write_manifest_snapshot(&done_manifest)?;
+        self.manifest = done_manifest;
 
         let report = CompactionReport {
             segments_before: plan.segments_before,
@@ -3792,10 +8668,90 @@ impl Database {
         Ok((report, old_dirs))
     }
 
+    /// Finish promoting any staged compaction `.tmp` dedup/overlay files on an already-open
+    /// database whose earlier `commit_compaction` was interrupted after publishing `manifest.json`.
+    pub fn recover_pending_compaction(&mut self) -> Result<bool> {
+        if self.read_only {
+            return Err(StorageError::ReadOnly);
+        }
+        if !self.manifest.compaction_dedup_pending {
+            return Ok(false);
+        }
+        let dedup_path = self.root.join("dedup.idx");
+        let overlay_path = self.root.join("card_overlay.log");
+        dedup::promote_compacted_tmp_files(
+            &dedup_path,
+            &overlay_path,
+            self.manifest.compaction_remove_masks,
+            self.manifest.compaction_pending_hashes.as_ref(),
+            self.manifest.manifest_generation,
+        )?;
+        let mut next_dedup = DedupStore::open_or_create_cancellable_with_limits(
+            dedup_path.clone(),
+            overlay_path,
+            false,
+            self.manifest.overlay_committed_count,
+            self.manifest.ev_overlay_committed_count,
+            None,
+        )?;
+        if let Some(committed_cnt) = self.manifest.dedup_committed_count {
+            let on_disk_dedup = next_dedup.on_disk_entry_count();
+            if on_disk_dedup < committed_cnt {
+                return Err(StorageError::Corrupt {
+                    path: dedup_path,
+                    detail: format!(
+                        "dedup.idx truncated: {on_disk_dedup} entries on disk < manifest dedup_committed_count {committed_cnt}"
+                    ),
+                });
+            }
+            next_dedup.truncate_to_committed(committed_cnt)?;
+        }
+        self.dedup = next_dedup;
+        let ov_cnt = self.dedup.on_disk_overlay_count();
+        let ev_cnt = self.dedup.on_disk_ev_overlay_count();
+        if !self.tombstoned_uploads.is_empty() {
+            let purged_ids: Vec<u32> = self.tombstoned_uploads.iter().copied().collect();
+            self.meta.delete_hand_accounting_ext_for_uploads(&purged_ids)?;
+        }
+        self.meta
+            .set_ev_overlay_committed_for_gen(self.manifest.manifest_generation, ev_cnt)?;
+        if !self.is_summary_dirty() && !self.manifest.ev_overlay_backfill_pending {
+            self.meta
+                .set_summary_generation(self.manifest.manifest_generation)?;
+        }
+        let mut next_manifest = self.manifest.clone();
+        next_manifest.overlay_committed_count = Some(ov_cnt);
+        next_manifest.ev_overlay_committed_count = Some(ev_cnt);
+        next_manifest.compaction_dedup_pending = false;
+        next_manifest.compaction_remove_masks = false;
+        next_manifest.compaction_pending_hashes = None;
+        next_manifest.pending_upload_commit = None;
+        next_manifest.updated_at = now_unix_secs();
+        stamp_manifest_mutation(&self.root, &mut next_manifest);
+        self.write_manifest_snapshot(&next_manifest)?;
+        self.manifest = next_manifest;
+        self.invalidate_disk_bytes_cache();
+        self.invalidate_player_room_caches();
+        Ok(true)
+    }
+
     /// Merge all active segments into clean compacted v2 segment(s), physically purging tombstoned
     /// uploads and stale overlays, rewriting `dedup.idx`, aligned `dedup_masks.bin`, and
     /// `card_overlay.log`, and safely releasing old `mmap` handles before deleting old segment directories.
     pub fn compact_segments(&mut self) -> Result<CompactionReport> {
+        if self.read_only {
+            return Err(StorageError::ReadOnly);
+        }
+        if !self.active_uploads.is_empty() {
+            return Err(StorageError::Busy(
+                "cannot compact segments while an import is in progress".into(),
+            ));
+        }
+        if self.manifest.compaction_dedup_pending {
+            self.recover_pending_compaction()?;
+        }
+        self.retry_pending_finishes()?;
+        let _ = self.backfill_missing_ev_overlays_cancellable(true, None)?;
         let cancel = std::sync::atomic::AtomicBool::new(false);
         let mut plan = self.begin_compaction_plan()?;
         let mut batch = CompactionBatch::new(&plan);
@@ -3964,14 +8920,15 @@ impl Database {
         })
     }
 
-    pub fn backfill_hand_headers_with_source<F>(
-        &mut self,
-        reclassify: F,
-    ) -> Result<HeaderBackfillReport>
+    /// Phase 1 of two-phase header backfill: scans and decompresses `raw_blocks.zst` under a
+    /// shared `&self` read lock so read endpoints stay responsive, returning deltas for Phase 2.
+    pub fn scan_header_backfill_deltas<F>(&self, reclassify: F) -> Result<PreparedHeaderBackfill>
     where
         F: Fn(Room, Option<&str>, &str, &HandRec) -> Option<(u8, i32, i32, u8, u32)> + Sync,
     {
         self.require_writable()?;
+        let expected_sig = self.db_snapshot_sig();
+        let expected_segments_len = self.segments.len();
         let has_tombstones = !self.tombstoned_uploads.is_empty();
         let is_file_like_upload_path = |p: &str| -> bool {
             let trimmed = p.trim();
@@ -4003,7 +8960,7 @@ impl Database {
             .enumerate()
             .filter_map(|(idx, seg)| {
                 let hdr = seg.header();
-                if hdr.n_hands == 0 {
+                if !segment_needs_header_backfill_mask(hdr) {
                     return None;
                 }
                 if has_tombstones
@@ -4015,33 +8972,28 @@ impl Database {
                 if !seg.has_raw_text() {
                     return None;
                 }
-                let has_aof_gg = (hdr.format_mask & (1u32 << (GameFormat::AllInOrFold as u32)))
-                    != 0
-                    && (hdr.room_mask == 0
-                        || (hdr.room_mask & (1u32 << (Room::GGPoker as u32))) != 0);
-                if hdr.format_mask != 0
-                    && (hdr.format_mask & TOURNEY_FORMAT_MASK) == 0
-                    && !has_aof_gg
-                {
-                    return None;
-                }
                 Some(idx)
             })
             .collect();
 
         if candidates.is_empty() {
-            return Ok(HeaderBackfillReport::default());
+            return Ok(PreparedHeaderBackfill {
+                expected_sig,
+                expected_segments_len,
+                ..PreparedHeaderBackfill::default()
+            });
         }
 
-        type SegDelta = Vec<(u32, u8, i32, i32, u8, u32)>;
-        let scan_one = |seg_idx: usize| -> Result<(usize, SegDelta)> {
+        let not_reclassifiable = AtomicU64::new(0);
+        let scan_one = |seg_idx: usize| -> Result<(usize, u32, Vec<HeaderBackfillDelta>)> {
             let seg = &self.segments[seg_idx];
+            let seg_id = seg.header().segment_id;
             let upload_id = seg.header().upload_id;
             let src_path = (upload_id != 0)
                 .then(|| upload_paths.get(&upload_id).map(String::as_str))
                 .flatten();
             let hands = seg.hands();
-            let mut deltas: SegDelta = Vec::new();
+            let mut deltas: Vec<HeaderBackfillDelta> = Vec::new();
             seg.scan_raw_texts_ephemeral(
                 |local_idx| {
                     hands.get(local_idx as usize).is_some_and(|h| {
@@ -4056,14 +9008,19 @@ impl Database {
                             reclassify(Room::from_u8(h.room_id), src_path, raw_text, h)
                         {
                             deltas.push((local_idx, fmt, bi, bp, cur, flg));
+                        } else if h.room_id == Room::IPoker as u8
+                            && raw_text.trim_start().starts_with('<')
+                            && find_ascii_ci(raw_text, b"<tournamentcode>").is_none()
+                        {
+                            not_reclassifiable.fetch_add(1, Ordering::Relaxed);
                         }
                     }
                 },
             )?;
-            Ok((seg_idx, deltas))
+            Ok((seg_idx, seg_id, deltas))
         };
 
-        let outcomes: Vec<(usize, SegDelta)> = if candidates.len() >= 4 {
+        let pending: Vec<(usize, u32, Vec<HeaderBackfillDelta>)> = if candidates.len() >= 4 {
             let n_threads = std::thread::available_parallelism()
                 .map(|n| (n.get() / 4).clamp(2, 4))
                 .unwrap_or(4);
@@ -4071,7 +9028,8 @@ impl Database {
                 .num_threads(n_threads)
                 .build()
                 .ok();
-            let res: Result<Vec<(usize, SegDelta)>> = if let Some(pool) = pool {
+            let res: Result<Vec<(usize, u32, Vec<HeaderBackfillDelta>)>> = if let Some(pool) = pool
+            {
                 pool.install(|| candidates.par_iter().map(|&idx| scan_one(idx)).collect())
             } else {
                 candidates.iter().map(|&idx| scan_one(idx)).collect()
@@ -4085,14 +9043,51 @@ impl Database {
             out
         };
 
-        let mut report = HeaderBackfillReport::default();
-        for (seg_idx, deltas) in outcomes {
-            report.segments_scanned += 1;
+        Ok(PreparedHeaderBackfill {
+            expected_sig,
+            expected_segments_len,
+            segments_scanned: pending.len(),
+            hands_not_reclassifiable: not_reclassifiable.load(Ordering::Relaxed),
+            pending,
+        })
+    }
+
+    /// Phase 2 of two-phase header backfill: verifies database snapshot integrity and atomically
+    /// writes modified segment headers under `&mut self` (write lock).
+    pub fn commit_header_backfill(
+        &mut self,
+        prepared: PreparedHeaderBackfill,
+    ) -> Result<HeaderBackfillReport> {
+        self.require_writable()?;
+        if self.segments.len() != prepared.expected_segments_len
+            || self.db_snapshot_sig() != prepared.expected_sig
+        {
+            return Err(StorageError::Busy(
+                "database segments changed while preparing header backfill".to_string(),
+            ));
+        }
+        for &(seg_idx, seg_id, _) in &prepared.pending {
+            if self
+                .segments
+                .get(seg_idx)
+                .is_none_or(|s| s.header().segment_id != seg_id)
+            {
+                return Err(StorageError::Busy(
+                    "segment layout changed before committing header backfill".to_string(),
+                ));
+            }
+        }
+
+        let mut report = HeaderBackfillReport {
+            segments_scanned: prepared.segments_scanned,
+            hands_not_reclassifiable: prepared.hands_not_reclassifiable,
+            ..HeaderBackfillReport::default()
+        };
+        for (seg_idx, _seg_id, deltas) in prepared.pending {
             if deltas.is_empty() {
                 continue;
             }
 
-            let seg_dir = self.segments[seg_idx].dir().to_path_buf();
             let mut new_hands: Vec<HandRec> = self.segments[seg_idx].hands().to_vec();
             let updated_len = deltas.len() as u64;
             for (local_idx, fmt, bi, bp, cur, flg) in deltas {
@@ -4113,59 +9108,39 @@ impl Database {
                 }
             }
             new_hdr.format_mask = fmask;
-
-            let hands_tmp = seg_dir.join("hands.bin.tmp");
-            let hdr_tmp = seg_dir.join("header.bin.tmp");
-            {
-                use std::io::Write as _;
-                let mut f = fs::File::create(&hands_tmp)?;
-                f.write_all(bytemuck::cast_slice(&new_hands))?;
-                f.sync_all()?;
-            }
-            {
-                use std::io::Write as _;
-                let mut f = fs::File::create(&hdr_tmp)?;
-                f.write_all(bytemuck::cast_slice(std::slice::from_ref(&new_hdr)))?;
-                f.sync_all()?;
-            }
-
-            // Drop mmap handles on Windows BEFORE overwriting hands.bin / header.bin.
-            let removed = self.segments.remove(seg_idx);
-            drop(removed);
-
-            let rename_res = Self::rename_with_retry(&hands_tmp, &seg_dir.join("hands.bin"))
-                .and_then(|()| Self::rename_with_retry(&hdr_tmp, &seg_dir.join("header.bin")));
-            if let Err(err) = rename_res {
-                // Best-effort recovery of original segment reader before returning error.
-                if let Ok(orig) = SegmentReader::open(&seg_dir) {
-                    self.segments.insert(seg_idx, orig);
-                } else {
-                    self.rebuild_segment_idx_map();
-                }
-                return Err(err.into());
-            }
-
-            let reopened = match SegmentReader::open(&seg_dir) {
-                Ok(r) => r,
-                Err(err) => {
-                    self.rebuild_segment_idx_map();
-                    return Err(err);
-                }
-            };
-            self.segments.insert(seg_idx, reopened);
-            self.rebuild_segment_idx_map();
+            self.rewrite_segment_hands_and_header(seg_idx, &new_hands, new_hdr)?;
             report.segments_written += 1;
             report.hands_updated = report.hands_updated.saturating_add(updated_len);
         }
 
-        if report.segments_written > 0 {
-            self.manifest.header_migration_epoch =
-                self.manifest.header_migration_epoch.saturating_add(1);
+        if report.segments_written > 0
+            || self.manifest.header_backfill_version < CURRENT_HEADER_BACKFILL_VERSION
+        {
+            if report.segments_written > 0 {
+                self.manifest.header_migration_epoch =
+                    self.manifest.header_migration_epoch.saturating_add(1);
+            }
+            self.manifest.header_backfill_version = CURRENT_HEADER_BACKFILL_VERSION;
             self.manifest.updated_at = now_unix_secs();
+            stamp_manifest_mutation(&self.root, &mut self.manifest);
             self.save_manifest()?;
-            self.invalidate_disk_bytes_cache();
+            if report.segments_written > 0 {
+                self.invalidate_disk_bytes_cache();
+                self.invalidate_player_room_caches();
+            }
         }
         Ok(report)
+    }
+
+    pub fn backfill_hand_headers_with_source<F>(
+        &mut self,
+        reclassify: F,
+    ) -> Result<HeaderBackfillReport>
+    where
+        F: Fn(Room, Option<&str>, &str, &HandRec) -> Option<(u8, i32, i32, u8, u32)> + Sync,
+    {
+        let prepared = self.scan_header_backfill_deltas(reclassify)?;
+        self.commit_header_backfill(prepared)
     }
 
     /// Enrich existing `.pddb` segment `HandRec` headers in place from stored `tournament_summaries`
@@ -4239,14 +9214,34 @@ impl Database {
                         continue;
                     };
                     let mut new_fmt = h.format;
-                    if sum.format_code == Some(GameFormat::BlastSpin as u8)
-                        && h.format == GameFormat::Mtt as u8
-                    {
-                        new_fmt = GameFormat::BlastSpin as u8;
+                    let mut new_flags = h.flags;
+                    if h.format == GameFormat::Mtt as u8 {
+                        if let Some(sf) = sum.format_code.map(GameFormat::from_u8) {
+                            if matches!(
+                                sf,
+                                GameFormat::Pko
+                                    | GameFormat::MysteryBounty
+                                    | GameFormat::Satellite
+                                    | GameFormat::Sng
+                                    | GameFormat::BlastSpin
+                                    | GameFormat::Flipout
+                            ) || (sf == GameFormat::BattleRoyale
+                                && h.room_id == Room::GGPoker as u8)
+                            {
+                                new_fmt = sf as u8;
+                                if matches!(
+                                    sf,
+                                    GameFormat::Pko
+                                        | GameFormat::MysteryBounty
+                                        | GameFormat::BattleRoyale
+                                ) {
+                                    new_flags |= hand_flags::HAS_PKO;
+                                }
+                            }
+                        }
                     }
                     let mut new_bi = h.buyin_cents;
                     let mut new_cur = h.buyin_currency;
-                    let mut new_flags = h.flags;
                     if let Some(sbi) = sum.buyin_cents {
                         if sbi > 0
                             && (!h.buyin_is_known()
@@ -4274,7 +9269,6 @@ impl Database {
                 continue;
             }
 
-            let seg_dir = self.segments[seg_idx].dir().to_path_buf();
             let mut new_hands: Vec<HandRec> = self.segments[seg_idx].hands().to_vec();
             let updated_len = deltas.len();
             for (li, fmt, bi, cur, flg) in deltas {
@@ -4293,43 +9287,7 @@ impl Database {
                 }
             }
             new_hdr.format_mask = fmask;
-
-            let hands_tmp = seg_dir.join("hands.bin.tmp");
-            let hdr_tmp = seg_dir.join("header.bin.tmp");
-            {
-                let mut f = fs::File::create(&hands_tmp)?;
-                f.write_all(bytemuck::cast_slice(&new_hands))?;
-                f.sync_all()?;
-            }
-            {
-                let mut f = fs::File::create(&hdr_tmp)?;
-                f.write_all(bytemuck::cast_slice(std::slice::from_ref(&new_hdr)))?;
-                f.sync_all()?;
-            }
-
-            // Drop mmap handles on Windows BEFORE overwriting hands.bin / header.bin.
-            let removed = self.segments.remove(seg_idx);
-            drop(removed);
-
-            let rename_res = Self::rename_with_retry(&hands_tmp, &seg_dir.join("hands.bin"))
-                .and_then(|()| Self::rename_with_retry(&hdr_tmp, &seg_dir.join("header.bin")));
-            if let Err(err) = rename_res {
-                if let Ok(orig) = SegmentReader::open(&seg_dir) {
-                    self.segments.insert(seg_idx, orig);
-                } else {
-                    self.rebuild_segment_idx_map();
-                }
-                return Err(err.into());
-            }
-            let reopened = match SegmentReader::open(&seg_dir) {
-                Ok(r) => r,
-                Err(err) => {
-                    self.rebuild_segment_idx_map();
-                    return Err(err);
-                }
-            };
-            self.segments.insert(seg_idx, reopened);
-            self.rebuild_segment_idx_map();
+            self.rewrite_segment_hands_and_header(seg_idx, &new_hands, new_hdr)?;
             any_seg_written = true;
             total_hands_updated += updated_len;
         }
@@ -4338,17 +9296,626 @@ impl Database {
             self.manifest.header_migration_epoch =
                 self.manifest.header_migration_epoch.saturating_add(1);
             self.manifest.updated_at = now_unix_secs();
+            stamp_manifest_mutation(&self.root, &mut self.manifest);
             self.save_manifest()?;
             self.invalidate_disk_bytes_cache();
+            self.invalidate_player_room_caches();
         }
         Ok(total_hands_updated)
     }
 
+    fn rewrite_segment_hands_and_header(
+        &mut self,
+        seg_idx: usize,
+        new_hands: &[HandRec],
+        new_hdr: SegmentHeader,
+    ) -> Result<()> {
+        let seg_id = new_hdr.segment_id;
+        let seg_dir = self.segments[seg_idx].dir().to_path_buf();
+        let prev_binding = self.segments[seg_idx].segment_binding();
+        let prev_man_binding = self.manifest.segment_bindings.get(&seg_id).cloned();
+        let room_hand_ids: Option<Vec<u64>> = self.segments[seg_idx]
+            .checked_room_hand_ids_slice()?
+            .map(|s| s.to_vec());
+
+        let hands_tmp = seg_dir.join("hands.bin.tmp");
+        let hdr_tmp = seg_dir.join("header.bin.tmp");
+        let bind_tmp = seg_dir.join("segment_binding.bin.tmp");
+        let mut write_binding = false;
+        if prev_binding.is_some() || prev_man_binding.is_some() {
+            let csr_semantic_hash = prev_binding
+                .map(|b| b.csr_semantic_hash)
+                .or_else(|| {
+                    prev_man_binding
+                        .as_ref()
+                        .and_then(|mb| u64::from_str_radix(&mb.csr_semantic_hash, 16).ok())
+                })
+                .unwrap_or_else(|| {
+                    segment::compute_csr_semantic_hash(self.segments[seg_idx].player_csr())
+                });
+            let (has_dict, dict_hash) = if let Some(b) = prev_binding {
+                (
+                    (b.flags & segment::SEGMENT_BINDING_FLAG_HAS_DICT) != 0,
+                    b.dict_hash,
+                )
+            } else if let Some(ref mb) = prev_man_binding {
+                if !mb.dict_hash.is_empty() {
+                    if let Ok(dh) = u64::from_str_radix(&mb.dict_hash, 16) {
+                        (true, dh)
+                    } else {
+                        (false, 0u64)
+                    }
+                } else {
+                    (false, 0u64)
+                }
+            } else {
+                (false, 0u64)
+            };
+            let (has_payload, ph_hash, ev_hash, pb_digest, raw_hash) = if let Some(b) = prev_binding {
+                (
+                    (b.flags & segment::SEGMENT_BINDING_FLAG_HAS_PAYLOAD_HASHES) != 0,
+                    b.player_hands_logical_hash,
+                    b.events_logical_hash,
+                    b.player_blocks_digest,
+                    b.raw_logical_hash,
+                )
+            } else if let Some(ref mb) = prev_man_binding {
+                if !mb.player_hands_logical_hash.is_empty()
+                    && !mb.events_logical_hash.is_empty()
+                    && !mb.player_blocks_digest.is_empty()
+                {
+                    if let (Ok(ph), Ok(ev), Ok(pb)) = (
+                        u64::from_str_radix(&mb.player_hands_logical_hash, 16),
+                        u64::from_str_radix(&mb.events_logical_hash, 16),
+                        u64::from_str_radix(&mb.player_blocks_digest, 16),
+                    ) {
+                        let rh = if mb.raw_logical_hash.is_empty() {
+                            0
+                        } else {
+                            u64::from_str_radix(&mb.raw_logical_hash, 16).unwrap_or(0)
+                        };
+                        (true, ph, ev, pb, rh)
+                    } else {
+                        (false, 0, 0, 0, 0)
+                    }
+                } else {
+                    (false, 0, 0, 0, 0)
+                }
+            } else {
+                (false, 0, 0, 0, 0)
+            };
+            let (has_ev_zst, ev_zst_hash) = if let Some(b) = prev_binding {
+                (
+                    (b.flags & segment::SEGMENT_BINDING_FLAG_HAS_EVENTS_ZST_HASH) != 0,
+                    b.events_zst_hash,
+                )
+            } else if let Some(ref mb) = prev_man_binding {
+                if !mb.events_zst_hash.is_empty() {
+                    if let Ok(ez) = u64::from_str_radix(&mb.events_zst_hash, 16) {
+                        (true, ez)
+                    } else {
+                        (false, 0u64)
+                    }
+                } else {
+                    (false, 0u64)
+                }
+            } else {
+                (false, 0u64)
+            };
+            let flags = (if has_dict {
+                segment::SEGMENT_BINDING_FLAG_HAS_DICT
+            } else {
+                0
+            }) | (if has_payload {
+                segment::SEGMENT_BINDING_FLAG_HAS_PAYLOAD_HASHES
+            } else {
+                0
+            }) | (if has_ev_zst {
+                segment::SEGMENT_BINDING_FLAG_HAS_EVENTS_ZST_HASH
+            } else {
+                0
+            });
+            let new_binding = segment::SegmentBinding {
+                segment_id: seg_id,
+                flags,
+                header_hash: segment::compute_header_hash(&new_hdr),
+                csr_semantic_hash,
+                dict_hash,
+                hands_hash: segment::compute_hands_full_hash(
+                    new_hands,
+                    room_hand_ids.as_deref(),
+                ),
+                player_hands_logical_hash: ph_hash,
+                events_logical_hash: ev_hash,
+                player_blocks_digest: pb_digest,
+                raw_logical_hash: raw_hash,
+                events_zst_hash: ev_zst_hash,
+            };
+            segment::write_segment_binding_file(&bind_tmp, &new_binding)?;
+            write_binding = true;
+        }
+        {
+            let mut f = File::create(&hands_tmp)?;
+            f.write_all(bytemuck::cast_slice(new_hands))?;
+            f.sync_all()?;
+        }
+        {
+            let mut f = File::create(&hdr_tmp)?;
+            f.write_all(bytemuck::cast_slice(std::slice::from_ref(&new_hdr)))?;
+            f.sync_all()?;
+        }
+
+        // Drop mmap handles on Windows BEFORE overwriting hands.bin / header.bin.
+        let removed = self.segments.remove(seg_idx);
+        drop(removed);
+
+        let mut rename_res = Self::rename_with_retry(&hands_tmp, &seg_dir.join("hands.bin"))
+            .and_then(|()| Self::rename_with_retry(&hdr_tmp, &seg_dir.join("header.bin")));
+        if write_binding {
+            rename_res = rename_res.and_then(|()| {
+                Self::rename_with_retry(&bind_tmp, &seg_dir.join("segment_binding.bin"))
+            });
+        }
+        if let Err(err) = rename_res {
+            if let Ok(orig) = SegmentReader::open(&seg_dir) {
+                self.segments.insert(seg_idx, orig);
+            } else {
+                self.rebuild_segment_idx_map();
+            }
+            return Err(err.into());
+        }
+        let reopened = match SegmentReader::open(&seg_dir) {
+            Ok(r) => r,
+            Err(err) => {
+                self.rebuild_segment_idx_map();
+                return Err(err);
+            }
+        };
+        if write_binding {
+            let binding_res = if let Some(prev) = self.manifest.segment_bindings.get(&seg_id) {
+                let expected_acct = if prev.accounting_ext_hash.is_empty() {
+                    None
+                } else {
+                    Some(
+                        u64::from_str_radix(&prev.accounting_ext_hash, 16).map_err(|_| {
+                            StorageError::Corrupt {
+                                path: self.root.join("manifest.json"),
+                                detail: format!(
+                                    "malformed accounting_ext_hash {:?} for segment {seg_id}",
+                                    prev.accounting_ext_hash
+                                ),
+                            }
+                        })?,
+                    )
+                };
+                ManifestSegmentBinding::from_reader_with_expected_acct(&reopened, expected_acct)
+            } else {
+                ManifestSegmentBinding::from_reader(&reopened)
+            };
+            match binding_res {
+                Ok(mb) => {
+                    self.manifest.segment_bindings.insert(seg_id, mb);
+                }
+                Err(err) => {
+                    self.rebuild_segment_idx_map();
+                    return Err(err);
+                }
+            }
+        }
+        self.segments.insert(seg_idx, reopened);
+        self.rebuild_segment_idx_map();
+        Ok(())
+    }
+
+    /// Deep integrity check for recovered/restored `.pddb` databases (both bound and legacy
+    /// segments): validates segment/CSR/room parity, full `PDBIND02` logical payload hashes
+    /// (`player_hands`, `events`, `hands`, `PDCSR003`), and cross-checks stored raw hand texts +
+    /// explicit seat-to-name bindings against `meta.sqlite::players`.
+    pub fn verify_restore_integrity(&self) -> Result<RestoreVerifyReport> {
+        let mut errors: Vec<String> = Vec::new();
+        let mut raw_name_mismatches: Vec<String> = Vec::new();
+        let mut warnings: Vec<String> = Vec::new();
+        let mut segments_checked = 0usize;
+        let mut bound_segments = 0usize;
+        let mut legacy_unbound_segments = 0usize;
+        let mut raw_samples_checked = 0usize;
+        let mut segments_without_raw = 0usize;
+
+        if let Err(e) = self.warm_player_rooms_lookup() {
+            errors.push(format!("warm_player_rooms_lookup failed: {e}"));
+        }
+        let pid_names: HashMap<u64, String> = match self.meta.load_all_players() {
+            Ok(rows) => rows.into_iter().map(|p| (p.player_id, p.name)).collect(),
+            Err(e) => {
+                errors.push(format!("load_all_players failed: {e}"));
+                HashMap::new()
+            }
+        };
+        let has_tombstones = !self.tombstoned_uploads.is_empty();
+        let on_disk_dedup = self.dedup.on_disk_entry_count();
+        if let Some(committed) = self.manifest.dedup_committed_count {
+            if on_disk_dedup != committed {
+                errors.push(format!(
+                    "dedup.idx count mismatch: on_disk={on_disk_dedup}, manifest dedup_committed_count={committed}"
+                ));
+            }
+        }
+        let any_live_hands = self.segments.iter().any(|s| {
+            let hdr = s.header();
+            !(has_tombstones
+                && hdr.upload_id != 0
+                && self.tombstoned_uploads.contains(&hdr.upload_id))
+                && s.hands()
+                    .iter()
+                    .any(|h| !has_tombstones || !self.tombstoned_uploads.contains(&h.upload_id))
+        });
+        if any_live_hands && on_disk_dedup == 0 {
+            errors.push("dedup.idx has 0 entries despite live hands in active segments".into());
+        }
+        if let Some(ov_committed) = self.manifest.overlay_committed_count {
+            let on_disk_ov = self.dedup.on_disk_overlay_count();
+            if on_disk_ov != ov_committed {
+                errors.push(format!(
+                    "card_overlay.log count mismatch: on_disk={on_disk_ov}, manifest overlay_committed_count={ov_committed}"
+                ));
+            }
+        }
+        match self.meta.get_ev_overlay_committed_for_gen() {
+            Ok(sqlite_ev_for_gen) => {
+                if let Some(ev_ov_committed) =
+                    effective_ev_overlay_committed_count(&self.manifest, sqlite_ev_for_gen)
+                {
+                    let on_disk_ev_ov = self.dedup.on_disk_ev_overlay_count();
+                    if on_disk_ev_ov != ev_ov_committed {
+                        errors.push(format!(
+                            "ev_overlay.log count mismatch: on_disk={on_disk_ev_ov}, effective ev_overlay_committed_count={ev_ov_committed}"
+                        ));
+                    }
+                }
+            }
+            Err(e) => {
+                errors.push(format!("failed to read SQLite EV overlay committed count: {e}"));
+            }
+        }
+
+        fn strip_seat_stack_suffix(raw_rest: &str) -> &str {
+            let mut s = raw_rest.trim();
+            if s.as_bytes().len() >= 15
+                && s.as_bytes()[s.len() - 15..].eq_ignore_ascii_case(b" is sitting out")
+            {
+                s = s[..s.len() - 15].trim_end();
+            }
+            if s.ends_with(')') {
+                if let Some(open) = s.rfind('(') {
+                    let inside = s[open + 1..s.len() - 1].trim();
+                    let lower_in = inside.to_ascii_lowercase();
+                    let first_ch = inside.chars().next();
+                    let looks_like_stack = lower_in.contains("in chips")
+                        || lower_in.contains("bounty")
+                        || first_ch.is_some_and(|c| {
+                            c.is_ascii_digit() || matches!(c, '$' | '€' | '£' | '¥' | '₹' | '₽' | '₮')
+                        });
+                    if looks_like_stack {
+                        return s[..open].trim();
+                    }
+                }
+            }
+            s
+        }
+
+        fn parse_xml_attr<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+            let mut pat = String::with_capacity(key.len() + 3);
+            pat.push(' ');
+            pat.push_str(key);
+            pat.push_str("=\"");
+            let idx = line.find(&pat)?;
+            let rest = &line[idx + pat.len()..];
+            let end = rest.find('"')?;
+            Some(&rest[..end])
+        }
+
+        fn extract_raw_seat_name_map(raw: &str) -> HashMap<u8, String> {
+            let mut map = HashMap::new();
+            let mut saw_xml = false;
+            for line in raw.lines() {
+                let t = line.trim();
+                if t.is_empty() {
+                    continue;
+                }
+                if t.starts_with("*** SUMMARY") || t.starts_with("*** HOLE CARDS") || t.starts_with("** Dealing") {
+                    break;
+                }
+                if t.starts_with("<player ") {
+                    saw_xml = true;
+                    if let (Some(seat_s), Some(name_s)) = (parse_xml_attr(t, "seat"), parse_xml_attr(t, "name")) {
+                        if let Ok(seat_no) = seat_s.trim().parse::<u8>() {
+                            let unescaped = name_s
+                                .replace("&amp;", "&")
+                                .replace("&lt;", "<")
+                                .replace("&gt;", ">")
+                                .replace("&quot;", "\"")
+                                .replace("&apos;", "'");
+                            map.entry(seat_no).or_insert(unescaped);
+                        }
+                    }
+                    continue;
+                }
+                if saw_xml && t.starts_with("<round ") {
+                    break;
+                }
+                if t.as_bytes().len() > 6 && t.as_bytes()[..5].eq_ignore_ascii_case(b"Seat ") {
+                    if let Some(colon) = t.find(':') {
+                        if let Ok(seat_no) = t[5..colon].trim().parse::<u8>() {
+                            let pname = strip_seat_stack_suffix(&t[colon + 1..]);
+                            if !pname.is_empty() {
+                                map.entry(seat_no).or_insert_with(|| pname.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            map
+        }
+
+        for seg in &self.segments {
+            let hdr = seg.header();
+            let seg_id = hdr.segment_id;
+            segments_checked += 1;
+            let sb = seg.segment_binding();
+            let mb = self.manifest.segment_bindings.get(&seg_id);
+            let has_full_payload_binding = sb
+                .is_some_and(|b| (b.flags & segment::SEGMENT_BINDING_FLAG_HAS_PAYLOAD_HASHES) != 0)
+                || mb.is_some_and(|m| {
+                    !m.player_hands_logical_hash.is_empty()
+                        && !m.events_logical_hash.is_empty()
+                        && !m.player_blocks_digest.is_empty()
+                });
+            if has_full_payload_binding {
+                bound_segments += 1;
+            } else {
+                legacy_unbound_segments += 1;
+            }
+            if has_tombstones && hdr.upload_id != 0 && self.tombstoned_uploads.contains(&hdr.upload_id)
+            {
+                continue;
+            }
+            if let Err(e) = self.validate_segment_all_player_rooms_and_recs(seg) {
+                errors.push(format!("segment {seg_id}: {e}"));
+                continue;
+            }
+            if let Err(e) = seg.ensure_events_binding_valid() {
+                errors.push(format!("segment {seg_id}: {e}"));
+                continue;
+            }
+            if has_full_payload_binding {
+                match seg.compute_actual_player_hands_logical_hash() {
+                    Ok(actual_ph) => {
+                        if let Some(b) = sb {
+                            if (b.flags & segment::SEGMENT_BINDING_FLAG_HAS_PAYLOAD_HASHES) != 0
+                                && actual_ph != b.player_hands_logical_hash
+                            {
+                                errors.push(format!(
+                                    "segment {seg_id}: player_hands_logical_hash mismatch vs segment_binding.bin"
+                                ));
+                                continue;
+                            }
+                        }
+                        if let Some(m) = mb {
+                            if !m.player_hands_logical_hash.is_empty()
+                                && format!("{actual_ph:016x}") != m.player_hands_logical_hash
+                            {
+                                errors.push(format!(
+                                    "segment {seg_id}: player_hands_logical_hash mismatch vs manifest.json"
+                                ));
+                                continue;
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        errors.push(format!("segment {seg_id}: player_hands payload hash failed: {e}"));
+                        continue;
+                    }
+                }
+                match seg.compute_actual_events_logical_hash() {
+                    Ok(actual_ev) => {
+                        if let Some(b) = sb {
+                            if (b.flags & segment::SEGMENT_BINDING_FLAG_HAS_PAYLOAD_HASHES) != 0
+                                && actual_ev != b.events_logical_hash
+                            {
+                                errors.push(format!(
+                                    "segment {seg_id}: events_logical_hash mismatch vs segment_binding.bin"
+                                ));
+                                continue;
+                            }
+                        }
+                        if let Some(m) = mb {
+                            if !m.events_logical_hash.is_empty()
+                                && format!("{actual_ev:016x}") != m.events_logical_hash
+                            {
+                                errors.push(format!(
+                                    "segment {seg_id}: events_logical_hash mismatch vs manifest.json"
+                                ));
+                                continue;
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        errors.push(format!("segment {seg_id}: events payload hash failed: {e}"));
+                        continue;
+                    }
+                }
+                match seg.compute_actual_raw_logical_hash() {
+                    Ok(actual_raw) => {
+                        if let Some(b) = sb {
+                            if (b.flags & segment::SEGMENT_BINDING_FLAG_HAS_PAYLOAD_HASHES) != 0
+                                && actual_raw != b.raw_logical_hash
+                            {
+                                errors.push(format!(
+                                    "segment {seg_id}: raw_logical_hash mismatch vs segment_binding.bin"
+                                ));
+                                continue;
+                            }
+                        }
+                        if let Some(m) = mb {
+                            if !m.raw_logical_hash.is_empty()
+                                && format!("{actual_raw:016x}") != m.raw_logical_hash
+                            {
+                                errors.push(format!(
+                                    "segment {seg_id}: raw_logical_hash mismatch vs manifest.json"
+                                ));
+                                continue;
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        errors.push(format!("segment {seg_id}: raw payload hash failed: {e}"));
+                        continue;
+                    }
+                }
+            }
+            if !seg.has_raw_text() {
+                segments_without_raw += 1;
+                continue;
+            }
+            let hands = seg.hands();
+            if hands.is_empty() {
+                continue;
+            }
+            let live_idxs: Vec<usize> = (0..hands.len())
+                .filter(|&i| !has_tombstones || !self.tombstoned_uploads.contains(&hands[i].upload_id))
+                .collect();
+            if live_idxs.is_empty() {
+                continue;
+            }
+            let mut sample_idxs: Vec<usize> = if live_idxs.len() <= 128 {
+                live_idxs
+            } else {
+                let mut picked = Vec::with_capacity(64);
+                let n_live = live_idxs.len();
+                for k in 0..64usize {
+                    let pos = (k * (n_live - 1)) / 63;
+                    let idx = live_idxs[pos];
+                    if !picked.contains(&idx) {
+                        picked.push(idx);
+                    }
+                }
+                let mid_idx = live_idxs[n_live / 2];
+                if !picked.contains(&mid_idx) {
+                    picked.push(mid_idx);
+                }
+                picked
+            };
+            sample_idxs.sort_unstable();
+            sample_idxs.dedup();
+            for h_idx in sample_idxs {
+                let local_u32 = h_idx as u32;
+                let hand = &hands[h_idx];
+                let raw = match seg.read_raw_hand(local_u32) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        errors.push(format!(
+                            "segment {seg_id} hand_uid {}: raw read failed: {e}",
+                            hand.hand_uid
+                        ));
+                        continue;
+                    }
+                };
+                if raw.trim().is_empty() {
+                    continue;
+                }
+                let raw_lower = raw.to_lowercase();
+                if !raw_lower.contains("seat ") && !raw_lower.contains("<player ") {
+                    continue;
+                }
+                let seat_map = extract_raw_seat_name_map(&raw);
+                let players = match seg.try_hand_players(local_u32) {
+                    Ok(ps) => ps,
+                    Err(e) => {
+                        errors.push(format!(
+                            "segment {seg_id} hand_uid {}: player read failed: {e}",
+                            hand.hand_uid
+                        ));
+                        continue;
+                    }
+                };
+                raw_samples_checked += 1;
+                for p in players {
+                    let Some(name) = pid_names.get(&p.player_id) else {
+                        raw_name_mismatches.push(format!(
+                            "segment {seg_id} hand_uid {}: unknown player_id {}",
+                            hand.hand_uid, p.player_id
+                        ));
+                        continue;
+                    };
+                    let trimmed = name.trim();
+                    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("Hero") {
+                        continue;
+                    }
+                    if let Some(raw_seat_name) = seat_map.get(&p.seat_no) {
+                        if !raw_seat_name.eq_ignore_ascii_case("Hero")
+                            && !raw_seat_name.eq_ignore_ascii_case(trimmed)
+                        {
+                            raw_name_mismatches.push(format!(
+                                "segment {seg_id} hand_uid {} seat {}: raw player '{}' != dictionary player '{}' (id={})",
+                                hand.hand_uid, p.seat_no, raw_seat_name, trimmed, p.player_id
+                            ));
+                        }
+                    } else if !raw_lower.contains(&trimmed.to_lowercase()) {
+                        raw_name_mismatches.push(format!(
+                            "segment {seg_id} hand_uid {}: dictionary player '{}' (id={}) absent from raw hand text",
+                            hand.hand_uid, trimmed, p.player_id
+                        ));
+                    }
+                }
+            }
+        }
+
+        if legacy_unbound_segments > 0 {
+            warnings.push(format!(
+                "{legacy_unbound_segments} segment(s) use legacy format without full PDBIND02 payload bindings; verification relied on CSR structural checks and available raw-text samples"
+            ));
+        }
+        if segments_without_raw > 0 {
+            warnings.push(format!(
+                "{segments_without_raw} segment(s) lack stored raw hand text (store_raw_text=false)"
+            ));
+        }
+
+        let ok = errors.is_empty() && raw_name_mismatches.is_empty();
+        Ok(RestoreVerifyReport {
+            ok,
+            segments_checked,
+            bound_segments,
+            legacy_unbound_segments,
+            raw_samples_checked,
+            raw_name_mismatches,
+            errors,
+            warnings,
+        })
+    }
+
     #[inline]
+    fn index_segment(&mut self, idx: usize) {
+        let seg = &self.segments[idx];
+        self.segment_idx_by_id.insert(seg.segment_id(), idx);
+        if let Some(ends) = &mut self.segment_uid_ends {
+            match seg.hand_uid_range() {
+                Some((first, last)) if first <= last && ends.last().is_none_or(|&prev| prev < first) => {
+                    ends.push(last);
+                }
+                _ => self.segment_uid_ends = None,
+            }
+        }
+    }
+
     fn rebuild_segment_idx_map(&mut self) {
         self.segment_idx_by_id.clear();
-        for (idx, seg) in self.segments.iter().enumerate() {
-            self.segment_idx_by_id.insert(seg.segment_id(), idx);
+        self.segment_idx_by_id.reserve(self.segments.len());
+        let ends = self.segment_uid_ends.get_or_insert_with(Vec::new);
+        ends.clear();
+        ends.reserve(self.segments.len());
+        for idx in 0..self.segments.len() {
+            self.index_segment(idx);
         }
     }
 
@@ -4383,36 +9950,51 @@ impl Database {
         computed
     }
 
-    fn invalidate_disk_bytes_cache(&self) {
+    fn invalidate_disk_bytes_cache(&mut self) {
         self.cached_disk_bytes
             .store(DISK_BYTES_UNSET, Ordering::Relaxed);
-        if let Ok(mut lc) = self.live_counts.write() {
-            *lc = None;
+        self.live_counts.take();
+    }
+
+    fn update_live_counts_on_segment_append(&mut self, hdr: &SegmentHeader) {
+        self.cached_disk_bytes
+            .store(DISK_BYTES_UNSET, Ordering::Relaxed);
+        let has_tombstones = !self.tombstoned_uploads.is_empty();
+        if let Some(counts) = self.live_counts.get_mut() {
+            if hdr.upload_id != 0 && self.tombstoned_uploads.contains(&hdr.upload_id) {
+                counts.tombstoned_hands += hdr.n_hands;
+                return;
+            }
+            if has_tombstones && hdr.upload_id == 0 {
+                self.live_counts.take();
+                return;
+            }
+            counts.live_hands += hdr.n_hands;
+            counts.live_events += hdr.n_events;
+            counts.live_player_hands += hdr.n_player_hands;
+            if hdr.n_hands > 0 {
+                counts.min_ts = Some(
+                    counts
+                        .min_ts
+                        .map_or(hdr.min_timestamp_utc, |m| m.min(hdr.min_timestamp_utc)),
+                );
+                counts.max_ts = Some(
+                    counts
+                        .max_ts
+                        .map_or(hdr.max_timestamp_utc, |m| m.max(hdr.max_timestamp_utc)),
+                );
+            }
+            if !counts.all_segments_live && hdr.upload_id != 0 {
+                counts.guaranteed_live_segments.insert(hdr.segment_id);
+            }
         }
     }
 
     fn estimate_disk_bytes_fast(&self) -> u64 {
-        let mut sum = 0u64;
-        if let Ok(rd) = fs::read_dir(&self.root) {
-            for entry in rd.flatten() {
-                if let Ok(meta) = entry.metadata() {
-                    if !meta.is_dir() {
-                        sum = sum.saturating_add(meta.len());
-                    }
-                }
-            }
-        }
+        let mut sum = sum_top_level_file_bytes(&self.root);
         let q_dir = self.root.join("quarantine");
         if q_dir.is_dir() {
-            if let Ok(rd) = fs::read_dir(&q_dir) {
-                for entry in rd.flatten() {
-                    if let Ok(meta) = entry.metadata() {
-                        if !meta.is_dir() {
-                            sum = sum.saturating_add(meta.len());
-                        }
-                    }
-                }
-            }
+            sum = sum.saturating_add(sum_top_level_file_bytes(&q_dir));
         }
         let mut unmapped_raw_segs: Vec<&SegmentReader> = Vec::new();
         for seg in &self.segments {
@@ -4431,10 +10013,12 @@ impl Database {
             } else {
                 let total_unmapped_hands: u64 =
                     unmapped_raw_segs.iter().map(|s| s.header().n_hands).sum();
-                let step = (unmapped_raw_segs.len() / 32).max(1);
+                let n = unmapped_raw_segs.len();
+                let sample_n = n.min(32);
                 let mut sample_bytes = 0u64;
                 let mut sample_hands = 0u64;
-                for seg in unmapped_raw_segs.iter().step_by(step).take(32) {
+                for i in 0..sample_n {
+                    let seg = unmapped_raw_segs[(i * n) / sample_n];
                     if let Ok(meta) = fs::metadata(seg.dir().join("raw_blocks.zst")) {
                         sample_bytes = sample_bytes.saturating_add(meta.len());
                         sample_hands = sample_hands.saturating_add(seg.header().n_hands);
@@ -4505,6 +10089,36 @@ impl Database {
             .list_players(room_filter.map(|r| r as u8), query, limit, offset)
     }
 
+    pub fn list_all_players_filtered(
+        &self,
+        room_filter: Option<Room>,
+        query: Option<&str>,
+    ) -> Result<Vec<PlayerInfo>> {
+        self.meta
+            .list_all_players_filtered(room_filter.map(|r| r as u8), query)
+    }
+
+    pub fn count_players(&self) -> Result<u64> {
+        self.meta.count_players()
+    }
+
+    pub fn list_all_player_ids(&self) -> Result<Vec<u64>> {
+        self.meta.list_all_player_ids()
+    }
+
+    /// O(log P) lookup of the highest assigned `player_id` without scanning all rows.
+    pub fn max_player_id_fast(&self) -> u64 {
+        let mut max_id = self.meta.max_player_id().unwrap_or(0);
+        if let Some(cache) = self.player_cache.as_ref() {
+            for map in cache.values() {
+                for &pid in map.values() {
+                    max_id = max_id.max(pid);
+                }
+            }
+        }
+        max_id
+    }
+
     pub fn resolve_player_id(&self, room: Room, name: &str) -> Result<Option<u64>> {
         if let Some(m) = self.player_cache.as_ref().and_then(|c| c.get(&(room as u8))) {
             if let Some(&pid) = m.get(name) {
@@ -4520,17 +10134,53 @@ impl Database {
         self.meta.resolve_player_id(room as u8, name)
     }
 
+    pub fn resolve_players_by_exact_name(&self, name: &str) -> Result<Vec<(u64, u8, String)>> {
+        self.meta.resolve_players_by_exact_name(name)
+    }
+
+    pub fn resolve_players_batch(
+        &self,
+        pairs: &[(u8, String)],
+    ) -> Result<HashMap<(u8, String), u64>> {
+        if pairs.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut out = HashMap::with_capacity(pairs.len());
+        let mut misses = Vec::new();
+        for (rid, raw_name) in pairs {
+            let trimmed = raw_name.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let lower = trimmed.to_ascii_lowercase();
+            let cache_hit = self
+                .player_cache
+                .as_ref()
+                .and_then(|c| c.get(rid))
+                .and_then(|m| m.get(raw_name).or_else(|| m.get(trimmed)).copied());
+            if let Some(pid) = cache_hit {
+                out.insert((*rid, lower), pid);
+            } else {
+                misses.push((*rid, trimmed.to_string()));
+            }
+        }
+        if !misses.is_empty() {
+            out.extend(self.meta.resolve_players_batch(&misses)?);
+        }
+        Ok(out)
+    }
+
     pub fn get_player(&self, player_id: u64) -> Result<Option<PlayerInfo>> {
         self.meta.get_player(player_id)
     }
 
     /// O(1) lookup of a single player's incremental summary stats from `meta.sqlite::player_summary`
-    /// plus any in-flight deferred deltas from active streaming uploads.
+    /// plus any deferred deltas from committed chunks still awaiting a flush.
     pub fn get_player_summary(&self, player_id: u64) -> Result<Option<PlayerSummaryRecord>> {
         let mut base = self.meta.get_player_summary(player_id)?;
-        for handle in self.active_uploads.values() {
+        for handle in self.summary_uploads() {
             if let Some(d) = handle.pending_summary_deltas.get(&player_id) {
-                if d.hands == 0 {
+                if d.hands == 0 && d.net_bb_sum == 0.0 && d.ev_bb_sum == 0.0 {
                     continue;
                 }
                 let rec = base.get_or_insert(PlayerSummaryRecord {
@@ -4551,7 +10201,163 @@ impl Database {
                 rec.ev_bb_sum += d.ev_bb_sum;
             }
         }
+        for handle in self.summary_uploads() {
+            if let Some(by_hand) = handle.pending_ev_deltas.get(&player_id) {
+                if let Some(rec) = base.as_mut().filter(|r| r.hands > 0) {
+                    for ev_d in by_hand.values() {
+                        rec.net_bb_sum += ev_d.net_bb_sum;
+                        rec.ev_bb_sum += ev_d.ev_bb_sum;
+                    }
+                }
+            }
+        }
         Ok(base.filter(|r| r.hands > 0))
+    }
+
+    /// Batch lookup of cached summary stats across many `player_id`s, merging in-flight upload deltas.
+    pub fn get_player_summaries_batch(
+        &self,
+        player_ids: &[u64],
+    ) -> Result<HashMap<u64, PlayerSummaryRecord>> {
+        let mut map = self.meta.get_player_summaries_batch(player_ids)?;
+        if self
+            .summary_uploads()
+            .any(|h| !h.pending_summary_deltas.is_empty() || !h.pending_ev_deltas.is_empty())
+        {
+            let req_set: HashSet<u64> = player_ids.iter().copied().collect();
+            for handle in self.summary_uploads() {
+                let mut apply = |pid, d: &PlayerSummaryDelta| {
+                    if d.hands == 0 && d.net_bb_sum == 0.0 && d.ev_bb_sum == 0.0 {
+                        return;
+                    }
+                    let rec = map.entry(pid).or_insert(PlayerSummaryRecord {
+                        player_id: pid,
+                        ..Default::default()
+                    });
+                    rec.hands = (rec.hands as i64 + d.hands).max(0) as u64;
+                    rec.vpip_opps = (rec.vpip_opps as i64 + d.vpip_opps).max(0) as u64;
+                    rec.vpip_count = (rec.vpip_count as i64 + d.vpip_count).max(0) as u64;
+                    rec.pfr_count = (rec.pfr_count as i64 + d.pfr_count).max(0) as u64;
+                    rec.three_bet_opps = (rec.three_bet_opps as i64 + d.three_bet_opps).max(0) as u64;
+                    rec.three_bet_count = (rec.three_bet_count as i64 + d.three_bet_count).max(0) as u64;
+                    rec.saw_flop_count = (rec.saw_flop_count as i64 + d.saw_flop_count).max(0) as u64;
+                    rec.wtsd_count = (rec.wtsd_count as i64 + d.wtsd_count).max(0) as u64;
+                    rec.wwsf_count = (rec.wwsf_count as i64 + d.wwsf_count).max(0) as u64;
+                    rec.won_sd_count = (rec.won_sd_count as i64 + d.won_sd_count).max(0) as u64;
+                    rec.net_bb_sum += d.net_bb_sum;
+                    rec.ev_bb_sum += d.ev_bb_sum;
+                };
+                // Intersect on the smaller side. A short selection during a large
+                // import must not rescan every pending player for each batch.
+                let pending = &handle.pending_summary_deltas;
+                if req_set.len() < pending.len() {
+                    for &pid in &req_set {
+                        if let Some(d) = pending.get(&pid) {
+                            apply(pid, d);
+                        }
+                    }
+                } else {
+                    for (&pid, d) in pending {
+                        if req_set.contains(&pid) {
+                            apply(pid, d);
+                        }
+                    }
+                }
+            }
+            for handle in self.summary_uploads() {
+                let pending_ev = &handle.pending_ev_deltas;
+                if pending_ev.is_empty() {
+                    continue;
+                }
+                if req_set.len() < pending_ev.len() {
+                    for &pid in &req_set {
+                        if let Some(by_hand) = pending_ev.get(&pid) {
+                            if let Some(rec) = map.get_mut(&pid).filter(|r| r.hands > 0) {
+                                for ev_d in by_hand.values() {
+                                    rec.net_bb_sum += ev_d.net_bb_sum;
+                                    rec.ev_bb_sum += ev_d.ev_bb_sum;
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    for (&pid, by_hand) in pending_ev {
+                        if req_set.contains(&pid) {
+                            if let Some(rec) = map.get_mut(&pid).filter(|r| r.hands > 0) {
+                                for ev_d in by_hand.values() {
+                                    rec.net_bb_sum += ev_d.net_bb_sum;
+                                    rec.ev_bb_sum += ev_d.ev_bb_sum;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            map.retain(|_, r| r.hands > 0);
+        }
+        Ok(map)
+    }
+
+    /// Read all rows from `meta.sqlite::player_summary` (no `JOIN`, no truncation), plus active deltas.
+    pub fn list_all_player_summaries_raw(&self) -> Result<Vec<PlayerSummaryRecord>> {
+        let mut rows = self.meta.list_all_player_summaries_raw()?;
+        if self
+            .summary_uploads()
+            .any(|h| !h.pending_summary_deltas.is_empty() || !h.pending_ev_deltas.is_empty())
+        {
+            let mut by_pid: HashMap<u64, PlayerSummaryRecord> = rows
+                .into_iter()
+                .map(|r| (r.player_id, r))
+                .collect();
+            for handle in self.summary_uploads() {
+                for (&pid, d) in &handle.pending_summary_deltas {
+                    if d.hands == 0 && d.net_bb_sum == 0.0 && d.ev_bb_sum == 0.0 {
+                        continue;
+                    }
+                    let rec = by_pid.entry(pid).or_insert(PlayerSummaryRecord {
+                        player_id: pid,
+                        ..Default::default()
+                    });
+                    rec.hands = (rec.hands as i64 + d.hands).max(0) as u64;
+                    rec.vpip_opps = (rec.vpip_opps as i64 + d.vpip_opps).max(0) as u64;
+                    rec.vpip_count = (rec.vpip_count as i64 + d.vpip_count).max(0) as u64;
+                    rec.pfr_count = (rec.pfr_count as i64 + d.pfr_count).max(0) as u64;
+                    rec.three_bet_opps = (rec.three_bet_opps as i64 + d.three_bet_opps).max(0) as u64;
+                    rec.three_bet_count = (rec.three_bet_count as i64 + d.three_bet_count).max(0) as u64;
+                    rec.saw_flop_count = (rec.saw_flop_count as i64 + d.saw_flop_count).max(0) as u64;
+                    rec.wtsd_count = (rec.wtsd_count as i64 + d.wtsd_count).max(0) as u64;
+                    rec.wwsf_count = (rec.wwsf_count as i64 + d.wwsf_count).max(0) as u64;
+                    rec.won_sd_count = (rec.won_sd_count as i64 + d.won_sd_count).max(0) as u64;
+                    rec.net_bb_sum += d.net_bb_sum;
+                    rec.ev_bb_sum += d.ev_bb_sum;
+                }
+            }
+            for handle in self.summary_uploads() {
+                for (&pid, by_hand) in &handle.pending_ev_deltas {
+                    if let Some(rec) = by_pid.get_mut(&pid).filter(|r| r.hands > 0) {
+                        for ev_d in by_hand.values() {
+                            rec.net_bb_sum += ev_d.net_bb_sum;
+                            rec.ev_bb_sum += ev_d.ev_bb_sum;
+                        }
+                    }
+                }
+            }
+            rows = by_pid.into_values().filter(|r| r.hands > 0).collect();
+        }
+        Ok(rows)
+    }
+
+    /// Return all `player_id`s in `player_summary` meeting `min_hands` (no `JOIN`, no truncation).
+    pub fn list_player_ids_by_min_hands(&self, min_hands: u64) -> Result<Vec<u64>> {
+        if !self.summary_uploads().any(|h| !h.pending_summary_deltas.is_empty()) {
+            return self.meta.list_player_ids_by_min_hands(min_hands);
+        }
+        Ok(self
+            .list_all_player_summaries_raw()?
+            .into_iter()
+            .filter(|r| r.hands >= min_hands)
+            .map(|r| r.player_id)
+            .collect())
     }
 
     /// Fast indexed query & sort over `meta.sqlite::player_summary` (< 5 ms on 100,000+ players).
@@ -4562,6 +10368,11 @@ impl Database {
     /// Total number of players with cached rows in `meta.sqlite::player_summary`.
     pub fn count_player_summaries(&self) -> Result<u64> {
         self.meta.count_player_summaries()
+    }
+
+    /// Fail closed if any `meta.sqlite::player_summary` row references a missing `players` row.
+    pub fn check_no_orphan_player_summaries(&self) -> Result<()> {
+        self.meta.check_no_orphan_player_summaries()
     }
 
     pub fn list_uploads(&self) -> Result<Vec<UploadRecord>> {
@@ -4633,6 +10444,20 @@ impl Database {
             .create_cohort(name, mode, rule_json, membership_hash, members_json)
     }
 
+    pub fn create_cohort_in_folder(
+        &mut self,
+        name: &str,
+        mode: &str,
+        rule_json: &str,
+        membership_hash: &str,
+        members_json: &str,
+        folder: &str,
+    ) -> Result<CohortRecord> {
+        self.require_writable()?;
+        self.meta
+            .create_cohort_in_folder(name, mode, rule_json, membership_hash, members_json, folder)
+    }
+
     pub fn get_cohort(&self, cohort_id: i64) -> Result<Option<CohortRecord>> {
         self.meta.get_cohort(cohort_id)
     }
@@ -4643,6 +10468,10 @@ impl Database {
 
     pub fn list_cohorts(&self) -> Result<Vec<CohortRecord>> {
         self.meta.list_cohorts()
+    }
+
+    pub fn list_cohort_summaries(&self) -> Result<Vec<CohortSummaryRecord>> {
+        self.meta.list_cohort_summaries()
     }
 
     pub fn update_cohort(
@@ -4659,9 +10488,61 @@ impl Database {
             .update_cohort(cohort_id, name, mode, rule_json, membership_hash, members_json)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_cohort_in_folder(
+        &mut self,
+        cohort_id: i64,
+        name: &str,
+        mode: &str,
+        rule_json: &str,
+        membership_hash: &str,
+        members_json: &str,
+        folder: Option<&str>,
+    ) -> Result<bool> {
+        self.require_writable()?;
+        self.meta.update_cohort_in_folder(
+            cohort_id,
+            name,
+            mode,
+            rule_json,
+            membership_hash,
+            members_json,
+            folder,
+        )
+    }
+
     pub fn delete_cohort(&mut self, cohort_id: i64) -> Result<bool> {
         self.require_writable()?;
         self.meta.delete_cohort(cohort_id)
+    }
+
+    pub fn delete_cohorts_batch(&mut self, cohort_ids: &[i64]) -> Result<usize> {
+        self.require_writable()?;
+        self.meta.delete_cohorts_batch(cohort_ids)
+    }
+
+    pub fn set_cohorts_folder_batch(&mut self, cohort_ids: &[i64], folder: &str) -> Result<usize> {
+        self.require_writable()?;
+        self.meta.set_cohorts_folder_batch(cohort_ids, folder)
+    }
+
+    pub fn list_cohort_folders(&self) -> Result<Vec<String>> {
+        self.meta.list_cohort_folders()
+    }
+
+    pub fn create_cohort_folder(&self, folder: &str) -> Result<Vec<String>> {
+        self.require_writable()?;
+        self.meta.create_cohort_folder(folder)
+    }
+
+    pub fn rename_cohort_folder(&self, old_folder: &str, new_folder: &str) -> Result<Vec<String>> {
+        self.require_writable()?;
+        self.meta.rename_cohort_folder(old_folder, new_folder)
+    }
+
+    pub fn delete_cohort_folder(&self, folder: &str) -> Result<Vec<String>> {
+        self.require_writable()?;
+        self.meta.delete_cohort_folder(folder)
     }
 
     // -------------------------------------------------------------------------
@@ -4690,6 +10571,17 @@ impl Database {
 
     pub fn list_player_marks(&self, room: Option<Room>) -> Result<Vec<PlayerMarkRecord>> {
         self.meta.list_player_marks(room.map(|r| r as u8))
+    }
+
+    pub fn player_mark_ci_fallback_allowed(&self, room_id: u8, name: &str) -> Result<bool> {
+        self.meta.player_mark_ci_fallback_allowed(room_id, name)
+    }
+
+    pub fn get_player_marks_for_players(
+        &self,
+        pairs: &[(u8, String)],
+    ) -> Result<Vec<PlayerMarkRecord>> {
+        self.meta.get_player_marks_for_players(pairs)
     }
 
     pub fn delete_player_mark(&mut self, room: Room, player_name: &str) -> Result<bool> {
@@ -4746,8 +10638,14 @@ impl Database {
         folder_id: Option<Option<i64>>,
     ) -> Result<HandBookmarkRecord> {
         self.require_writable()?;
-        self.meta
-            .upsert_hand_bookmark(hand_uid, target_player_id, note, folder_id)
+        let dedup_key = self.hand_dedup_key_by_uid(hand_uid).unwrap_or(0);
+        self.meta.upsert_hand_bookmark_with_dedup(
+            hand_uid,
+            dedup_key,
+            target_player_id,
+            note,
+            folder_id,
+        )
     }
 
     pub fn get_hand_bookmark(&self, hand_uid: u64) -> Result<Option<HandBookmarkRecord>> {
@@ -4937,6 +10835,15 @@ impl Database {
         self.meta.list_research_runs(kind, limit, offset)
     }
 
+    pub fn list_research_run_summaries(
+        &self,
+        kind: Option<&str>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<ResearchRunRecord>> {
+        self.meta.list_research_run_summaries(kind, limit, offset)
+    }
+
     pub fn update_research_run(
         &self,
         run_id: i64,
@@ -5035,8 +10942,17 @@ impl Database {
     }
 
     pub fn upsert_bulochka_hand_eval(&self, rec: &BulochkaHandEvalRecord) -> Result<()> {
+        self.upsert_bulochka_hand_eval_with_flags(rec, false)
+    }
+
+    pub fn upsert_bulochka_hand_eval_with_flags(
+        &self,
+        rec: &BulochkaHandEvalRecord,
+        overwrite_flags: bool,
+    ) -> Result<()> {
         self.require_writable()?;
-        self.meta.upsert_bulochka_hand_eval(rec)
+        self.meta
+            .upsert_bulochka_hand_eval_with_flags(rec, overwrite_flags)
     }
 
     pub fn get_bulochka_hand_eval(
@@ -5125,6 +11041,27 @@ impl Database {
             .get_bulochka_badges_for_hands_players(hand_uids, hero_player_ids)
     }
 
+    pub fn get_bulochka_badges_with_meta_for_hands_players(
+        &self,
+        hand_uids: &[u64],
+        hero_player_ids: Option<&[u64]>,
+    ) -> Result<Vec<BulochkaLocalBadgeRow>> {
+        self.meta
+            .get_bulochka_badges_with_meta_for_hands_players(hand_uids, hero_player_ids)
+    }
+
+    pub fn prune_stale_cabinet_hand_evals(
+        &self,
+        months: &[String],
+        hero_pids: &[u64],
+        keep_pairs: &HashSet<(u64, u64)>,
+        full_prune: bool,
+    ) -> Result<usize> {
+        self.require_writable()?;
+        self.meta
+            .prune_stale_cabinet_hand_evals(months, hero_pids, keep_pairs, full_prune)
+    }
+
     pub fn upsert_bulochka_hand_ask(&self, rec: &BulochkaHandAskRecord) -> Result<()> {
         self.require_writable()?;
         self.meta.upsert_bulochka_hand_ask(rec)
@@ -5193,6 +11130,15 @@ impl Database {
             .get_bulochka_hand_evals_for_uids(hand_uids, hero_player_ids)
     }
 
+    pub fn get_bulochka_hand_evals_all_for_uids(
+        &self,
+        hand_uids: &[u64],
+        hero_player_ids: Option<&[u64]>,
+    ) -> Result<HashMap<u64, Vec<BulochkaHandEvalRecord>>> {
+        self.meta
+            .get_bulochka_hand_evals_all_for_uids(hand_uids, hero_player_ids)
+    }
+
     pub fn list_bulochka_single_eval_hands(
         &self,
         hero_player_ids: Option<&[u64]>,
@@ -5218,6 +11164,10 @@ impl Database {
             charged_hands,
             error_text,
         )
+    }
+
+    pub fn list_all_bulochka_hand_asks(&self, limit: usize) -> Result<Vec<BulochkaHandAskRecord>> {
+        self.meta.list_all_bulochka_hand_asks(limit)
     }
 }
 
@@ -5245,6 +11195,9 @@ impl<'a> Iterator for PlayerHandIter<'a> {
                 self.db
                     .dedup
                     .apply_overlay(&mut rec, &self.db.tombstoned_uploads);
+                self.db
+                    .dedup
+                    .apply_ev_overlay(&mut rec, None, &self.db.tombstoned_uploads);
                 let seg = &self.db.segments[self.seg_idx - 1];
                 if let Some(hand) = seg.hand(rec.hand_local_idx) {
                     let events = seg.hand_events(hand);
@@ -5352,7 +11305,7 @@ fn find_ascii_ci(haystack: &str, needle_lower: &[u8]) -> Option<usize> {
 /// Fast room-aware tournament ID extraction from raw hand history headers (first ~6 non-empty lines)
 /// used by [`Database::backfill_tournament_hashes`] across PS, GGPoker, CoinPoker, WPN, Winamax,
 /// 888poker, iPoker, Chico, ClubGG, WPT, and Suprema.
-fn extract_tournament_id_from_raw(room: Room, raw_text: &str) -> Option<String> {
+pub fn extract_tournament_id_from_raw(room: Room, raw_text: &str) -> Option<String> {
     let trimmed = raw_text.trim_start_matches('\u{feff}');
 
     // iPoker native XML (`<tournamentcode>...</tournamentcode>`)
@@ -5464,6 +11417,103 @@ fn extract_tournament_id_from_raw(room: Room, raw_text: &str) -> Option<String> 
     None
 }
 
+fn read_validated_manifest(root: &Path) -> Result<DbManifest> {
+    let manifest_path = root.join("manifest.json");
+    if !manifest_path.is_file() {
+        return Err(StorageError::NotFound(format!(
+            "database manifest not found at {}",
+            manifest_path.display()
+        )));
+    }
+    let text = fs::read_to_string(&manifest_path)?;
+    let manifest: DbManifest = serde_json::from_str(&text)?;
+    if manifest.format_version < MIN_SUPPORTED_DB_FORMAT_VERSION
+        || manifest.format_version > DB_FORMAT_VERSION
+    {
+        return Err(StorageError::UnsupportedVersion {
+            path: manifest_path,
+            found: manifest.format_version,
+            expected: DB_FORMAT_VERSION,
+        });
+    }
+    Ok(manifest)
+}
+
+fn sum_top_level_file_bytes(dir: &Path) -> u64 {
+    let mut sum = 0u64;
+    if let Ok(rd) = fs::read_dir(dir) {
+        for entry in rd.flatten() {
+            if let Ok(meta) = entry.metadata() {
+                if !meta.is_dir() {
+                    sum = sum.saturating_add(meta.len());
+                }
+            }
+        }
+    }
+    sum
+}
+
+/// Fast non-recursive disk size estimator for databases with many segments (> 64):
+/// exact for `<= 64` segments, otherwise sums top-level DB files, `quarantine`, and
+/// scales up a uniform sample of 32 active segments (zero 5,000+ folder walk), weighted by `n_hands`
+/// when header hand counts are available.
+fn estimate_dir_disk_bytes_fast_weighted(
+    root: &Path,
+    active_segments: &[u32],
+    seg_hands: Option<&[(u32, u64)]>,
+) -> u64 {
+    if active_segments.len() <= 64 {
+        return dir_disk_bytes(root).unwrap_or(0);
+    }
+    let mut sum = sum_top_level_file_bytes(root);
+    let q_dir = root.join("quarantine");
+    if q_dir.is_dir() {
+        sum = sum.saturating_add(dir_disk_bytes(&q_dir).unwrap_or(0));
+    }
+    let segments_dir = root.join("segments");
+    let n = active_segments.len();
+    let sample_n = n.min(32);
+    let hands_map: Option<HashMap<u32, u64>> = seg_hands.map(|pairs| pairs.iter().copied().collect());
+    let total_all_hands: u64 = seg_hands
+        .map(|pairs| pairs.iter().map(|&(_, h)| h).sum())
+        .unwrap_or(0);
+    let mut sampled_bytes = 0u64;
+    let mut sampled_hands = 0u64;
+    let mut sampled_count = 0usize;
+    for i in 0..sample_n {
+        let idx = (i * n) / sample_n;
+        let seg_id = active_segments[idx];
+        let seg_dir = segments_dir.join(segment_dir_name(seg_id));
+        if let Ok(b) = dir_disk_bytes(&seg_dir) {
+            sampled_bytes = sampled_bytes.saturating_add(b);
+            sampled_count += 1;
+            if let Some(ref hm) = hands_map {
+                sampled_hands = sampled_hands.saturating_add(hm.get(&seg_id).copied().unwrap_or(0));
+            }
+        }
+    }
+    if sampled_hands > 0 && total_all_hands > 0 {
+        let est =
+            ((sampled_bytes as u128) * (total_all_hands as u128) / (sampled_hands as u128)) as u64;
+        sum = sum.saturating_add(est);
+    } else if sampled_count > 0 {
+        let est = ((sampled_bytes as u128) * (n as u128) / (sampled_count as u128)) as u64;
+        sum = sum.saturating_add(est);
+    }
+    sum
+}
+
+/// Fast O(1) disk size estimator for an arbitrary `.pddb` path (reads `manifest.json` only,
+/// never holds a DB lock or walks 5,000+ segment directories).
+pub fn estimate_dir_disk_bytes_fast_for_path(db_dir: &Path) -> u64 {
+    match read_validated_manifest(db_dir) {
+        Ok(manifest) => {
+            estimate_dir_disk_bytes_fast_weighted(db_dir, &manifest.active_segments, None)
+        }
+        Err(_) => dir_disk_bytes(db_dir).unwrap_or(0),
+    }
+}
+
 fn dir_disk_bytes(dir: &Path) -> std::io::Result<u64> {
     let mut sum = 0u64;
     for entry in fs::read_dir(dir)? {
@@ -5480,6 +11530,8 @@ fn dir_disk_bytes(dir: &Path) -> std::io::Result<u64> {
 
 #[cfg(test)]
 mod tests {
+    mod storage_consistency;
+
     use super::*;
     use pd_model::{
         canonicalize_and_verify, ActionKind, BoardSet, Card, Currency, GameFormat, GameType,
@@ -5490,17 +11542,17 @@ mod tests {
 
     static TEST_COUNTER: AtomicU64 = AtomicU64::new(1);
 
-    struct TempDbDir(PathBuf);
+    pub(crate) struct TempDbDir(pub(crate) PathBuf);
 
     impl TempDbDir {
-        fn new(label: &str) -> Self {
+        pub(crate) fn new(label: &str) -> Self {
             let n = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
             let pid = std::process::id();
             let dir = std::env::temp_dir().join(format!("pddb_test_{label}_{pid}_{n}.pddb"));
             let _ = fs::remove_dir_all(&dir);
             Self(dir)
         }
-        fn path(&self) -> &Path {
+        pub(crate) fn path(&self) -> &Path {
             &self.0
         }
     }
@@ -5511,7 +11563,7 @@ mod tests {
         }
     }
 
-    fn make_sample_hand(
+    pub(crate) fn make_sample_hand(
         room: Room,
         hand_id: &str,
         ts: i64,
@@ -5977,6 +12029,11 @@ mod tests {
         assert_eq!(comp.hands_purged, 1);
         assert_eq!(comp.overlays_kept, 1);
         assert_eq!(comp.overlays_purged, 0);
+
+        // The compacted segment spans 1..=4, with UID 3 permanently removed.
+        assert_eq!(db.hand_timestamp_utc_by_uid(2), Some(1_700_002_000));
+        assert_eq!(db.hand_timestamp_utc_by_uid(3), None);
+        assert_eq!(db.hand_timestamp_utc_by_uid(4), Some(1_700_004_000));
 
         assert!(!tmp.path().join("segments").join("seg_000001").exists());
         assert!(!tmp.path().join("segments").join("seg_000002").exists());
@@ -6934,6 +12991,14 @@ mod tests {
             .unwrap();
         assert_eq!(db.get_player_summary(new_fish).unwrap().unwrap().hands, 1);
 
+        for selection in [vec![hero_id, hero_id], vec![hero_id, new_fish, u64::MAX]] {
+            let batch = db.get_player_summaries_batch(&selection).unwrap();
+            for pid in selection {
+                assert_eq!(batch.get(&pid).copied(), db.get_player_summary(pid).unwrap());
+            }
+            assert!(!batch.contains_key(&charlie_id));
+        }
+
         let _ = db.cancel_streaming_upload(u2, true).unwrap();
         assert_eq!(db.get_player_summary(hero_id).unwrap().unwrap().hands, 500);
         assert!(db.get_player_summary(new_fish).unwrap().is_none());
@@ -7181,9 +13246,9 @@ mod tests {
         assert!(masks_path.exists(), "legacy DB must auto-backfill dedup_masks.bin");
 
         // Hand 2 already has Alice(seat 1) + Bob(seat 2) full 2-card hands -> fast-skip identical!
-        let bit1 = 1u16 << 1;
-        let bit2 = 1u16 << 2;
-        let bit3 = 1u16 << 3;
+        let bit1 = 1u64 << 1;
+        let bit2 = 1u64 << 2;
+        let bit3 = 1u64 << 3;
         assert!(handle.can_fast_skip_duplicate(dk2, bit1 | bit2));
         assert!(handle.can_fast_skip_duplicate(dk2, 0));
         // If Charlie (seat 3) now has full cards, cannot fast-skip!
@@ -8160,6 +14225,16 @@ mod tests {
         let live_p3 = live3.players.iter().find(|p| p.seat_no == 1).unwrap();
         assert_eq!(hero_p3.hole_len, live_p3.hole_len);
         assert_eq!(hero_p3.hole_cards, live_p3.hole_cards);
+
+        // Reverse order forces UID 2 and 3 down the fallback path. Include misses and repeats.
+        let mut manifest = read_validated_manifest(&db_path).unwrap();
+        manifest.active_segments.reverse();
+        fs::write(db_path.join("manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
+        let rows = Database::extract_hands_from_inactive_db(&db_path, &[3, 0, 1, 2, 2, u64::MAX]).unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[&1].raw_text, live1.raw_text);
+        assert_eq!(rows[&2].hand.timestamp_utc, 1_700_000_201);
+        assert_eq!(rows[&3].raw_text, live3.raw_text);
     }
 
     #[test]
@@ -8253,13 +14328,16 @@ mod tests {
         if let Some(final_writer) = batch.take_final_writer() {
             batch.finish_ready_writer(final_writer).unwrap();
         }
-        let (dedup_tmp, masks_tmp, dedup_count) = batch.finish_dedup_writer().unwrap();
+        let (dedup_tmp, masks_tmp, dedup_count, dedup_hash, masks_hash) =
+            batch.finish_dedup_writer().unwrap();
         let staged_dedup = db
             .dedup
             .prepare_compacted_stage_from_streamed(
                 dedup_tmp,
                 masks_tmp,
                 dedup_count,
+                dedup_hash,
+                masks_hash,
                 batch.live_hand_uids.as_ref(),
                 &db.tombstoned_uploads,
             )
@@ -8271,8 +14349,12 @@ mod tests {
         next_manifest.active_segments = batch.new_seg_ids.clone();
         next_manifest.next_segment_id = plan.next_seg_id;
         next_manifest.dedup_committed_count = Some(dedup_count);
+        next_manifest.overlay_committed_count = Some(staged_dedup.kept_overlay_count());
+        next_manifest.ev_overlay_committed_count = Some(staged_dedup.kept_ev_overlay_count());
         next_manifest.compaction_dedup_pending = true;
         next_manifest.compaction_remove_masks = staged_dedup.remove_masks();
+        next_manifest.compaction_pending_hashes =
+            Some(staged_dedup.pending_hashes(next_manifest.manifest_generation));
         next_manifest.updated_at = now_unix_secs();
         let manifest_json = serde_json::to_vec_pretty(&next_manifest).unwrap();
         atomic_write_file(&dir.path().join("manifest.json"), &manifest_json).unwrap();
@@ -8807,11 +14889,24 @@ mod tests {
         assert_eq!(db.segment_by_id(seg1_id).unwrap().segment_id(), seg1_id);
         assert_eq!(db.segment_by_id(seg2_id).unwrap().segment_id(), seg2_id);
 
+        // A manifest can list older segments last. Lookup must still find both boundaries.
+        let uid1 = rep1.first_hand_uid.unwrap();
+        for _ in 0..2 {
+            db.segments.reverse();
+            db.rebuild_segment_idx_map();
+            assert_eq!(db.hand_timestamp_utc_by_uid(uid1), Some(1_796_600_100));
+            assert_eq!(db.hand_timestamp_utc_by_uid(uid2), Some(1_796_600_200));
+            assert!(!db.hand_uid_is_live(0));
+            assert!(!db.hand_uid_is_live(u64::MAX));
+        }
+
         // Simulate missing segment reader recovery path + rebuild_segment_idx_map
         let removed = db.segments.remove(0);
         drop(removed);
         db.rebuild_segment_idx_map();
         assert!(db.segment_by_id(seg1_id).is_none());
+        assert!(!db.hand_uid_is_live(uid1));
+        assert!(db.hand_uid_is_live(uid2));
         assert_eq!(db.segment_by_id(seg2_id).unwrap().segment_id(), seg2_id);
         drop(db);
 
@@ -8824,5 +14919,1777 @@ mod tests {
             assert_eq!(db2.segment_idx_by_id.get(&s.segment_id()).copied(), Some(idx));
         }
         assert!(db2.get_hand_by_uid(uid2).unwrap().is_some());
+    }
+
+    #[test]
+    fn v5085_needs_formats_backfill_clears_after_run_and_new_db_clean() {
+        // 1. Brand-new DB with tournament hands -> `needs_formats_buyins_backfill()` is false
+        let mtt_dir = TempDbDir::new("pd_storage_v5085_bf_mtt");
+        {
+            let mut db = Database::open_or_create(&mtt_dir.0).unwrap();
+            let mut hand = make_sample_hand(
+                Room::IPoker,
+                "99001122",
+                1_796_700_100,
+                "HeroBf",
+                "As Kd",
+                "VilBf",
+                "Qc Qh",
+                "VilBf2",
+                "",
+                "<game gamecode=\"99001122\"></game>".to_string(),
+            );
+            hand.hand_rec.format = GameFormat::Mtt as u8;
+            db.ingest_hands("ipoker_bare.xml", vec![hand], vec![]).unwrap();
+            assert!(!db.needs_formats_buyins_backfill());
+        }
+        assert!(!Database::read_lightweight_summary(&mtt_dir.0)
+            .unwrap()
+            .needs_formats_backfill);
+
+        // 2. Simulate legacy DB before header_backfill_version existed (`header_backfill_version = 0`)
+        let manifest_path = mtt_dir.0.join("manifest.json");
+        let mut legacy_manifest: DbManifest =
+            serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+        legacy_manifest.header_backfill_version = 0;
+        fs::write(
+            &manifest_path,
+            serde_json::to_string_pretty(&legacy_manifest).unwrap(),
+        )
+        .unwrap();
+
+        assert!(Database::read_lightweight_summary(&mtt_dir.0)
+            .unwrap()
+            .needs_formats_backfill);
+        {
+            let mut db = Database::open_or_create(&mtt_dir.0).unwrap();
+            assert!(db.needs_formats_buyins_backfill());
+            // Backfill reclassifies 0 hands here (bare XML without tournamentcode), yet clears flag persistently!
+            let rep = db.backfill_hand_headers_with_source(|_, _, _, _| None).unwrap();
+            assert_eq!(rep.hands_updated, 0);
+            assert!(!db.needs_formats_buyins_backfill());
+        }
+        assert!(!Database::read_lightweight_summary(&mtt_dir.0)
+            .unwrap()
+            .needs_formats_backfill);
+        {
+            let ro = Database::open_read_only(&mtt_dir.0).unwrap();
+            assert!(!ro.needs_formats_buyins_backfill());
+        }
+
+        // 3. Legacy pure-Cash DB (`header_backfill_version = 0`) -> does NOT prompt backfill
+        let cash_dir = TempDbDir::new("pd_storage_v5085_bf_cash");
+        {
+            let mut db = Database::open_or_create(&cash_dir.0).unwrap();
+            let hand = make_sample_hand(
+                Room::PokerStars,
+                "88001122",
+                1_796_700_200,
+                "HeroCash",
+                "Ah Kc",
+                "VilCash",
+                "Jd Ts",
+                "VilCash2",
+                "",
+                "PokerStars Hand #88001122: Hold'em No Limit ($1/$2)".to_string(),
+            );
+            db.ingest_hands("cash.txt", vec![hand], vec![]).unwrap();
+        }
+        let cash_manifest_path = cash_dir.0.join("manifest.json");
+        let mut cash_manifest: DbManifest =
+            serde_json::from_str(&fs::read_to_string(&cash_manifest_path).unwrap()).unwrap();
+        cash_manifest.header_backfill_version = 0;
+        fs::write(
+            &cash_manifest_path,
+            serde_json::to_string_pretty(&cash_manifest).unwrap(),
+        )
+        .unwrap();
+        assert!(!Database::read_lightweight_summary(&cash_dir.0)
+            .unwrap()
+            .needs_formats_backfill);
+        let cash_ro = Database::open_read_only(&cash_dir.0).unwrap();
+        assert!(!cash_ro.needs_formats_buyins_backfill());
+    }
+
+    #[test]
+    fn v5090_peek_manifest_meta_and_fast_disk_estimate() {
+        let dir = TempDbDir::new("pd_storage_v5090_peek_est");
+        {
+            let mut db = Database::open_or_create(&dir.0).unwrap();
+            let hand = make_sample_hand(
+                Room::PokerStars,
+                "9090901",
+                1_796_800_000,
+                "HeroFast",
+                "Ah Kh",
+                "VilFast",
+                "Qd Qc",
+                "VilFast2",
+                "",
+                "PokerStars Hand #9090901: Hold'em No Limit ($1/$2)".to_string(),
+            );
+            db.ingest_hands("fast.txt", vec![hand], vec![]).unwrap();
+        }
+
+        let meta = Database::peek_manifest_meta(&dir.0).unwrap();
+        assert_eq!(meta.format_version, DB_FORMAT_VERSION);
+        assert_eq!(meta.active_segments, 1);
+        assert!(!meta.summary_dirty);
+        assert_eq!(meta.header_backfill_version, CURRENT_HEADER_BACKFILL_VERSION);
+
+        // Missing path returns StorageError::NotFound cleanly
+        assert!(matches!(
+            Database::peek_manifest_meta(&dir.0.join("missing.pddb")),
+            Err(StorageError::NotFound(_))
+        ));
+
+        // <= 64 segments uses exact dir_disk_bytes
+        let exact = dir_disk_bytes(&dir.0).unwrap();
+        assert_eq!(estimate_dir_disk_bytes_fast_weighted(&dir.0, &[1], None), exact);
+
+        // > 64 segments samples up to 32 segments and scales accurately without walking missing files
+        let synth = TempDbDir::new("pd_storage_v5090_many_segs");
+        fs::create_dir_all(synth.0.join("segments")).unwrap();
+        fs::write(synth.0.join("manifest.json"), vec![b'a'; 500]).unwrap();
+        let mut seg_ids = Vec::with_capacity(80);
+        for seg_id in 1..=80u32 {
+            let sdir = synth.0.join("segments").join(segment_dir_name(seg_id));
+            fs::create_dir_all(&sdir).unwrap();
+            fs::write(sdir.join("hands.bin"), vec![b'b'; 1024]).unwrap();
+            seg_ids.push(seg_id);
+        }
+        let est = estimate_dir_disk_bytes_fast_weighted(&synth.0, &seg_ids, None);
+        let expected = 500u64 + 80 * 1024;
+        assert_eq!(est, expected);
+    }
+
+    #[test]
+    fn v5100_legacy_and_copied_db_uuid_isolation_and_corrupt_csr_rejected() {
+        fn copy_dir_rec(src: &Path, dst: &Path) {
+            fs::create_dir_all(dst).unwrap();
+            for entry in fs::read_dir(src).unwrap().flatten() {
+                let p = entry.path();
+                let name = entry.file_name();
+                let name_str = name.to_string_lossy();
+                if name_str == ".write.lock" {
+                    continue;
+                }
+                let out = dst.join(&name);
+                if p.is_dir() {
+                    copy_dir_rec(&p, &out);
+                } else {
+                    fs::copy(&p, &out).unwrap();
+                }
+            }
+        }
+
+        let orig = TempDbDir::new("pd_v5100_orig");
+        let hand = make_sample_hand(
+            Room::PokerStars,
+            "9191001",
+            1_797_100_000,
+            "ForkHero",
+            "As Ks",
+            "ForkVil",
+            "Qd Qc",
+            "ForkVil2",
+            "",
+            "PokerStars Hand #9191001: Hold'em No Limit ($1/$2)".to_string(),
+        );
+        let (orig_uuid, orig_rev, hero_pid, clean_rec) = {
+            let mut db = Database::open_or_create(&orig.0).unwrap();
+            db.ingest_hands("orig.txt", vec![hand], vec![]).unwrap();
+            let pid = db.resolve_player_id(Room::PokerStars, "ForkHero").unwrap().unwrap();
+            let rev = read_validated_manifest(&orig.0).unwrap().write_revision;
+            let rec0 = db.segments()[0].read_player_hands(pid).unwrap()[0];
+            (db.db_uuid().to_string(), rev, pid, rec0)
+        };
+
+        // RO open of the SAME directory keeps identical db_uuid
+        let orig_ro = Database::open_read_only(&orig.0).unwrap();
+        assert_eq!(orig_ro.db_uuid(), orig_uuid);
+        drop(orig_ro);
+
+        // Modern copied DB opened RO must derive a distinct db_uuid (origin_root_hash != cur_root_hash)
+        let modern_copy = TempDbDir::new("pd_v5100_modern_copy");
+        copy_dir_rec(&orig.0, &modern_copy.0);
+        let modern_ro = Database::open_read_only(&modern_copy.0).unwrap();
+        assert_ne!(modern_ro.db_uuid(), orig_uuid);
+        drop(modern_ro);
+
+        // Legacy unanchored DB copy (empty origin_root_hash) opened RO & RW must not share db_uuid
+        let legacy_ro_dir = TempDbDir::new("pd_v5100_legacy_ro");
+        let legacy_rw_dir = TempDbDir::new("pd_v5100_legacy_rw");
+        copy_dir_rec(&orig.0, &legacy_ro_dir.0);
+        copy_dir_rec(&orig.0, &legacy_rw_dir.0);
+        for d in [&legacy_ro_dir.0, &legacy_rw_dir.0] {
+            let mp = d.join("manifest.json");
+            let mut m: DbManifest = serde_json::from_str(&fs::read_to_string(&mp).unwrap()).unwrap();
+            m.origin_root_hash.clear();
+            fs::write(&mp, serde_json::to_vec_pretty(&m).unwrap()).unwrap();
+        }
+        let legacy_ro = Database::open_read_only(&legacy_ro_dir.0).unwrap();
+        assert_ne!(legacy_ro.db_uuid(), orig_uuid);
+        let legacy_rw = Database::open_or_create(&legacy_rw_dir.0).unwrap();
+        assert_ne!(legacy_rw.db_uuid(), orig_uuid);
+        assert_ne!(legacy_rw.db_uuid(), legacy_ro.db_uuid());
+        drop(legacy_ro);
+        drop(legacy_rw);
+        let legacy_rw_manifest = read_validated_manifest(&legacy_rw_dir.0).unwrap();
+        assert_ne!(legacy_rw_manifest.write_revision, orig_rev);
+        assert!(!legacy_rw_manifest.origin_root_hash.is_empty());
+
+        // Corrupt player_csr.idx (`end > n_ph`) must fail closed with StorageError::Corrupt
+        let corrupt_dir = TempDbDir::new("pd_v5100_corrupt_csr");
+        copy_dir_rec(&orig.0, &corrupt_dir.0);
+        let seg_dir = corrupt_dir.0.join("segments").join(segment_dir_name(1));
+        let idx_path = seg_dir.join("player_csr.idx");
+        let mut idx_bytes = fs::read(&idx_path).unwrap();
+        let entry_size = std::mem::size_of::<pd_model::PlayerCsrEntry>();
+        assert!(idx_bytes.len() >= entry_size);
+        let mut patched = false;
+        for chunk in idx_bytes.chunks_exact_mut(entry_size) {
+            let mut csr: pd_model::PlayerCsrEntry = *bytemuck::from_bytes(chunk);
+            if csr.player_id == hero_pid {
+                csr.count = 999;
+                chunk.copy_from_slice(bytemuck::bytes_of(&csr));
+                patched = true;
+                break;
+            }
+        }
+        assert!(patched, "hero_pid missing from player_csr.idx");
+        fs::write(&idx_path, idx_bytes).unwrap();
+
+        let seg = SegmentReader::open(&seg_dir).unwrap();
+        let csr_err = seg.read_multi_player_hands_ephemeral_cancellable(
+            &[(hero_pid, None, None)],
+            0,
+            false,
+            None,
+            |_, _, _| true,
+        );
+        assert!(
+            matches!(csr_err, Err(StorageError::Corrupt { .. })),
+            "out-of-range CSR count must fail closed: {csr_err:?}"
+        );
+
+        // SegmentReader::validate_hand_player_rec rejects player_id=0, duplicate seat_idx/seat_no, bad seat_no
+        let hand_rec = seg.hands()[0];
+        let mut rec0 = clean_rec;
+        rec0.player_id = 0;
+        let mut s_idx = 0u32;
+        let mut s_no = 0u32;
+        let mut pids = [0u64; 32];
+        let mut np = 0usize;
+        assert!(matches!(
+            seg.validate_hand_player_rec(&hand_rec, 0, &rec0, &mut s_idx, &mut s_no, &mut pids, &mut np),
+            Err(StorageError::Corrupt { .. })
+        ));
+    }
+
+    #[test]
+    fn v5109_duplicate_player_id_distinct_seats_readable_while_dup_seat_csr_rejected() {
+        let dir = TempDbDir::new("pd_v5109_dup_pid");
+        let hand_dup = make_sample_hand(
+            Room::PokerStars,
+            "9910901",
+            1_797_100_000,
+            "AnonSeat",
+            "As Ks",
+            "AnonSeat",
+            "Qd Qc",
+            "OtherSeat",
+            "",
+            "PokerStars Hand #9910901: Hold'em No Limit ($1/$2)".to_string(),
+        );
+        let hand_norm = make_sample_hand(
+            Room::PokerStars,
+            "9910902",
+            1_797_100_060,
+            "AnonSeat",
+            "Ah Kh",
+            "ThirdSeat",
+            "Jc Jd",
+            "",
+            "",
+            "PokerStars Hand #9910902: Hold'em No Limit ($1/$2)".to_string(),
+        );
+
+        let dup_pid = {
+            let mut db = Database::open_or_create(&dir.0).unwrap();
+            db.ingest_hands("dup.txt", vec![hand_dup, hand_norm], vec![])
+                .unwrap();
+            db.resolve_player_id(Room::PokerStars, "AnonSeat")
+                .unwrap()
+                .unwrap()
+        };
+
+        let ro = Database::open_read_only(&dir.0).unwrap();
+        let stored = ro.get_hand_by_uid(1).unwrap().unwrap();
+        assert_eq!(stored.players.len(), 3);
+        assert_eq!(stored.players[0].player_id, dup_pid);
+        assert_eq!(stored.players[1].player_id, dup_pid);
+        assert_ne!(stored.players[0].seat_idx, stored.players[1].seat_idx);
+
+        let report = ro.verify_restore_integrity().unwrap();
+        assert!(report.ok && report.errors.is_empty(), "{report:?}");
+
+        let seg = &ro.segments()[0];
+        seg.ensure_no_hp_fallback_valid().unwrap();
+        let owned = seg.read_player_hands(dup_pid).unwrap();
+        assert_eq!(owned.len(), 3);
+        assert_eq!(owned[0].hand_local_idx, 0);
+        assert_eq!(owned[1].hand_local_idx, 0);
+        assert_ne!(owned[0].seat_idx, owned[1].seat_idx);
+
+        let eph = seg.read_player_hands_ephemeral(dup_pid).unwrap();
+        assert_eq!(eph.len(), 3);
+
+        let multi_cnt = std::sync::atomic::AtomicUsize::new(0);
+        seg.read_multi_player_hands_ephemeral_cancellable(
+            &[(dup_pid, None, None)],
+            0,
+            false,
+            None,
+            |_, _, _| {
+                multi_cnt.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                true
+            },
+        )
+        .unwrap();
+        assert_eq!(multi_cnt.load(std::sync::atomic::Ordering::Relaxed), 3);
+
+        let mut visit_cnt = 0usize;
+        seg.try_for_each_player_hand_rec_while(dup_pid, |_| {
+            visit_cnt += 1;
+            Ok(true)
+        })
+        .unwrap();
+        assert_eq!(visit_cnt, 3);
+
+        // Low-level validation allows distinct seats sharing player_id in the same hand,
+        // while rejecting duplicate seat_idx or seat_no in the same hand.
+        let hand_rec = seg.hands()[0];
+        let mut seen_seat_idxs = 0u32;
+        let mut seen_seat_nos = 0u32;
+        let mut seen_pids = [0u64; 32];
+        let mut seen_cnt = 0usize;
+        seg.validate_hand_player_rec(
+            &hand_rec,
+            0,
+            &owned[0],
+            &mut seen_seat_idxs,
+            &mut seen_seat_nos,
+            &mut seen_pids,
+            &mut seen_cnt,
+        )
+        .unwrap();
+        seg.validate_hand_player_rec(
+            &hand_rec,
+            0,
+            &owned[1],
+            &mut seen_seat_idxs,
+            &mut seen_seat_nos,
+            &mut seen_pids,
+            &mut seen_cnt,
+        )
+        .unwrap();
+        let dup_seat_err = seg.validate_hand_player_rec(
+            &hand_rec,
+            0,
+            &owned[0],
+            &mut seen_seat_idxs,
+            &mut seen_seat_nos,
+            &mut seen_pids,
+            &mut seen_cnt,
+        );
+        assert!(matches!(dup_seat_err, Err(StorageError::Corrupt { .. })));
+    }
+
+    #[test]
+    fn v5100_b1_inactive_uuid_and_b2_strict_storage_guards() {
+        fn copy_dir_rec(src: &Path, dst: &Path) {
+            fs::create_dir_all(dst).unwrap();
+            for entry in fs::read_dir(src).unwrap().flatten() {
+                let p = entry.path();
+                let name = entry.file_name();
+                let name_str = name.to_string_lossy();
+                if name_str == ".write.lock" {
+                    continue;
+                }
+                let out = dst.join(&name);
+                if p.is_dir() {
+                    copy_dir_rec(&p, &out);
+                } else {
+                    fs::copy(&p, &out).unwrap();
+                }
+            }
+        }
+        fn rewrite_single_player_block(seg_dir: &Path, recs: &[PlayerHandRec]) {
+            let comp = segment::compress_block(bytemuck::cast_slice(recs), 3).unwrap();
+            let blk_entry = segment::PlayerBlockEntry {
+                first_rec_idx: 0,
+                rec_count: recs.len() as u32,
+                compressed_len: comp.len() as u32,
+                block_offset: 0,
+            };
+            fs::write(seg_dir.join("player_hands.zst"), &comp).unwrap();
+            fs::write(seg_dir.join("player_blocks.idx"), bytemuck::bytes_of(&blk_entry)).unwrap();
+        }
+        fn corrupt_csr_entry<F: FnMut(&mut pd_model::PlayerCsrEntry)>(
+            seg_dir: &Path,
+            target_pid: u64,
+            mut f: F,
+        ) {
+            let idx_path = seg_dir.join("player_csr.idx");
+            let mut idx_bytes = fs::read(&idx_path).unwrap();
+            let sz = std::mem::size_of::<pd_model::PlayerCsrEntry>();
+            for chunk in idx_bytes.chunks_exact_mut(sz) {
+                let mut csr: pd_model::PlayerCsrEntry = *bytemuck::from_bytes(chunk);
+                if csr.player_id == target_pid {
+                    f(&mut csr);
+                    chunk.copy_from_slice(bytemuck::bytes_of(&csr));
+                }
+            }
+            fs::write(&idx_path, idx_bytes).unwrap();
+        }
+
+        let orig = TempDbDir::new("pd_v5100_b1b2_orig");
+        let h1 = make_sample_hand(
+            Room::PokerStars,
+            "920001",
+            1_797_100_010,
+            "Alpha",
+            "As Ks",
+            "Bravo",
+            "Qd Qc",
+            "Charlie",
+            "",
+            "PokerStars Hand #920001: Hold'em No Limit ($1/$2)".to_string(),
+        );
+        let h2 = make_sample_hand(
+            Room::PokerStars,
+            "920002",
+            1_797_100_020,
+            "Alpha",
+            "Ac Kc",
+            "Bravo",
+            "Jh Jd",
+            "Charlie",
+            "",
+            "PokerStars Hand #920002: Hold'em No Limit ($1/$2)".to_string(),
+        );
+        let h3_gg = make_sample_hand(
+            Room::GGPoker,
+            "HD920003",
+            1_797_100_030,
+            "DeltaGG",
+            "Ah Ad",
+            "BravoGG",
+            "Tc Ts",
+            "EchoGG",
+            "",
+            "Poker Hand #HD920003: Hold'em No Limit ($1/$2)".to_string(),
+        );
+
+        let (bravo_pid, charlie_pid, gg_pid, orig_recs, h1_uid) = {
+            let mut db = Database::open_or_create(&orig.0).unwrap();
+            db.ingest_hands("b2.txt", vec![h1, h2, h3_gg], vec![]).unwrap();
+            let b = db.resolve_player_id(Room::PokerStars, "Bravo").unwrap().unwrap();
+            let c = db.resolve_player_id(Room::PokerStars, "Charlie").unwrap().unwrap();
+            let g = db.resolve_player_id(Room::GGPoker, "DeltaGG").unwrap().unwrap();
+            let seg = &db.segments()[0];
+            let mut all_recs = Vec::new();
+            seg.try_for_each_all_player_hands(|r| all_recs.push(r)).unwrap();
+            let uid1 = seg.hands()[0].hand_uid;
+            (b, c, g, all_recs, uid1)
+        };
+
+        // Б1: inactive read_lightweight_summary returns path-bound distinct db_uuid on copy without opening DB
+        let inactive_copy = TempDbDir::new("pd_v5100_b1_inactive_copy");
+        copy_dir_rec(&orig.0, &inactive_copy.0);
+        let s_orig = Database::read_lightweight_summary(&orig.0).unwrap();
+        let s_copy = Database::read_lightweight_summary(&inactive_copy.0).unwrap();
+        assert_ne!(s_orig.db_uuid, s_copy.db_uuid);
+        assert_eq!(s_orig.stats.total_hands, s_copy.stats.total_hands);
+
+        // Б2.1: shrinking CSR count (2 -> 1), zero count (2 -> 0), or PID key mismatch fails closed
+        for (tag, mut_fn) in [
+            ("shrink", Box::new(|c: &mut pd_model::PlayerCsrEntry| c.count = 1) as Box<dyn FnMut(&mut pd_model::PlayerCsrEntry)>),
+            ("zero", Box::new(|c: &mut pd_model::PlayerCsrEntry| c.count = 0)),
+            ("pid_swap", Box::new(|c: &mut pd_model::PlayerCsrEntry| c.player_id = charlie_pid + 999)),
+        ] {
+            let d = TempDbDir::new(&format!("pd_v5100_csr_{tag}"));
+            copy_dir_rec(&orig.0, &d.0);
+            let seg_dir = d.0.join("segments").join(segment_dir_name(1));
+            corrupt_csr_entry(&seg_dir, bravo_pid, mut_fn);
+            let seg = SegmentReader::open(&seg_dir).unwrap();
+            let err_ephem = seg.read_player_hands_ephemeral(bravo_pid);
+            assert!(matches!(err_ephem, Err(StorageError::Corrupt { .. })), "{tag} eph: {err_ephem:?}");
+            let err_multi = seg.read_multi_player_hands_ephemeral(&[(bravo_pid, None, None)], 0, false, |_, _, _| true);
+            assert!(matches!(err_multi, Err(StorageError::Corrupt { .. })), "{tag} multi: {err_multi:?}");
+            let err_visit = seg.try_for_each_player_hand_rec_while(bravo_pid, |_| Ok(true));
+            assert!(matches!(err_visit, Err(StorageError::Corrupt { .. })), "{tag} visit: {err_visit:?}");
+        }
+
+        // Б2.2: corrupt seat_idx dup (cross-peer via hand_players / verify_restore_integrity), seat_idx OOB, bad hand_local_idx, and seat_no=7 on PS 6-max
+        let mutate_bravo_rec = |tag: &str, f: &dyn Fn(&mut PlayerHandRec), remove_hp_idx: bool, peer_only_dup: bool| {
+            let d = TempDbDir::new(&format!("pd_v5100_rec_{tag}"));
+            copy_dir_rec(&orig.0, &d.0);
+            let seg_dir = d.0.join("segments").join(segment_dir_name(1));
+            let mut recs = orig_recs.clone();
+            let target_pos = recs.iter().position(|r| r.player_id == bravo_pid).unwrap();
+            f(&mut recs[target_pos]);
+            rewrite_single_player_block(&seg_dir, &recs);
+            if remove_hp_idx {
+                let _ = fs::remove_file(seg_dir.join("hand_players.idx"));
+            }
+            let seg = SegmentReader::open(&seg_dir).unwrap();
+            if peer_only_dup {
+                // Deep peer duplicate check lives in verify_restore_integrity / point lookup / legacy hp visitor, not fast hot scan.
+                let ro = Database::open_read_only(&d.0).unwrap();
+                assert!(
+                    matches!(ro.get_hand_by_uid(h1_uid), Err(StorageError::Corrupt { .. })),
+                    "{tag} get_hand_by_uid must reject"
+                );
+                assert!(
+                    !ro.verify_restore_integrity().unwrap().ok,
+                    "{tag} verify_restore_integrity must reject"
+                );
+            } else {
+                assert!(
+                    matches!(seg.read_player_hands_ephemeral(bravo_pid), Err(StorageError::Corrupt { .. })),
+                    "{tag} read_player_hands_ephemeral must reject"
+                );
+            }
+            assert!(
+                matches!(seg.try_for_each_player_hand_rec_while(bravo_pid, |_| Ok(true)), Err(StorageError::Corrupt { .. })),
+                "{tag} try_for_each_player_hand_rec_while must reject"
+            );
+            if remove_hp_idx {
+                assert!(
+                    matches!(seg.ensure_no_hp_fallback_valid(), Err(StorageError::Corrupt { .. })),
+                    "{tag} ensure_no_hp_fallback_valid must reject"
+                );
+            }
+        };
+        mutate_bravo_rec("seat_idx_dup", &|r| r.seat_idx = 0, false, true);
+        mutate_bravo_rec("seat_idx_oob", &|r| r.seat_idx = 9, false, false);
+        mutate_bravo_rec("bad_local_idx", &|r| r.hand_local_idx = 99, false, false);
+        mutate_bravo_rec("seat_no_0", &|r| r.seat_no = 0, false, false);
+        mutate_bravo_rec("seat_no_11", &|r| r.seat_no = 11, false, false);
+        mutate_bravo_rec("seat_no_31", &|r| r.seat_no = 31, false, false);
+        mutate_bravo_rec("missing_hp_bad_seat", &|r| r.seat_no = 11, true, false);
+        mutate_bravo_rec("missing_hp_bad_idx", &|r| r.hand_local_idx = 99, true, false);
+
+        // Clean missing hand_players.idx must still pass without error
+        let clean_no_hp = TempDbDir::new("pd_v5100_clean_no_hp");
+        copy_dir_rec(&orig.0, &clean_no_hp.0);
+        let clean_seg_dir = clean_no_hp.0.join("segments").join(segment_dir_name(1));
+        fs::remove_file(clean_seg_dir.join("hand_players.idx")).unwrap();
+        let clean_seg = SegmentReader::open(&clean_seg_dir).unwrap();
+        assert_eq!(clean_seg.read_player_hands_ephemeral(bravo_pid).unwrap().len(), 2);
+        assert!(clean_seg.try_for_each_player_hand_rec_while(bravo_pid, |_| Ok(true)).is_ok());
+
+        // Б2.3: cross-room PID (GG player_id placed in PS hand record) rejected by get_hand_by_uid & validate_player_room
+        let cross_dir = TempDbDir::new("pd_v5100_cross_room_pid");
+        copy_dir_rec(&orig.0, &cross_dir.0);
+        let cross_db_pre = Database::open_read_only(&cross_dir.0).unwrap();
+        assert!(cross_db_pre.validate_player_room(gg_pid, Room::PokerStars as u8, "test_cross").is_err());
+        drop(cross_db_pre);
+        let cross_seg_dir = cross_dir.0.join("segments").join(segment_dir_name(1));
+        let hands_path = cross_seg_dir.join("hands.bin");
+        let mut hand_bytes = fs::read(&hands_path).unwrap();
+        let hands_mut: &mut [HandRec] = bytemuck::cast_slice_mut(&mut hand_bytes);
+        // Flip the GG hand's room_id to PokerStars so its GG player records fail room validation!
+        hands_mut[2].room_id = Room::PokerStars as u8;
+        fs::write(&hands_path, &hand_bytes).unwrap();
+        let cross_db = Database::open_read_only(&cross_dir.0).unwrap();
+        let gg_uid = cross_db.segments()[0].hands()[2].hand_uid;
+        assert!(
+            matches!(cross_db.get_hand_by_uid(gg_uid), Err(StorageError::Corrupt { .. })),
+            "cross-room PID in hand must fail get_hand_by_uid"
+        );
+        // PS hand remains readable when intact
+        assert!(cross_db.get_hand_by_uid(h1_uid).unwrap().is_some());
+    }
+
+    #[test]
+    fn v5100_large_csr_o_log_p_corruption_rejected() {
+        fn copy_dir_rec(src: &Path, dst: &Path) {
+            fs::create_dir_all(dst).unwrap();
+            for entry in fs::read_dir(src).unwrap().flatten() {
+                let p = entry.path();
+                let name = entry.file_name();
+                if name.to_string_lossy() == ".write.lock" {
+                    continue;
+                }
+                let out = dst.join(&name);
+                if p.is_dir() {
+                    copy_dir_rec(&p, &out);
+                } else {
+                    fs::copy(&p, &out).unwrap();
+                }
+            }
+        }
+
+        let orig = TempDbDir::new("pd_v5100_large_csr_orig");
+        let mut hands = Vec::with_capacity(130);
+        for g in 0..65usize {
+            let p1 = format!("LReg_{:03}_A", g);
+            let p2 = format!("LReg_{:03}_B", g);
+            let p3 = format!("LReg_{:03}_C", g);
+            for rep in 0..2usize {
+                let idx = g * 2 + rep;
+                let id_str = format!("940{:03}", idx);
+                let ts = 1_797_200_000 + (idx as i64) * 10;
+                hands.push(make_sample_hand(
+                    Room::PokerStars,
+                    &id_str,
+                    ts,
+                    &p1,
+                    "As Ks",
+                    &p2,
+                    "Qd Qc",
+                    &p3,
+                    "",
+                    format!("PokerStars Hand #{id_str}: Hold'em No Limit ($1/$2)"),
+                ));
+            }
+        }
+        assert_eq!(hands.len(), 130);
+
+        let (mid_pid, next_pid, mid_count) = {
+            let mut db = Database::open_or_create(&orig.0).unwrap();
+            db.ingest_hands("large_csr.txt", hands, vec![]).unwrap();
+            let seg = &db.segments()[0];
+            let csr = seg.player_csr();
+            assert!(
+                csr.len() > 170,
+                "expected > 170 CSR entries to hit Bloom-first O(log P) path, got {}",
+                csr.len()
+            );
+            let mid = csr.len() / 2;
+            let mid_e = csr[mid];
+            let nxt_e = csr[mid + 1];
+            assert!(mid_e.count >= 2);
+            assert!(seg.checked_player_csr_entry(mid_e.player_id).unwrap().is_some());
+            assert_eq!(
+                seg.read_player_hands_ephemeral(mid_e.player_id).unwrap().len(),
+                mid_e.count as usize
+            );
+            assert!(seg.checked_player_csr_entry(u64::MAX - 17).unwrap().is_none());
+            (mid_e.player_id, nxt_e.player_id, mid_e.count)
+        };
+
+        let cases: [(&str, Box<dyn Fn(&mut pd_model::PlayerCsrEntry)>); 5] = [
+            ("count_minus_1", Box::new(move |c| c.count = mid_count - 1)),
+            ("count_zero", Box::new(|c| c.count = 0)),
+            ("count_plus_10", Box::new(|c| c.count = c.count.saturating_add(10))),
+            ("offset_plus_1", Box::new(|c| c.offset = c.offset.saturating_add(1))),
+            ("dup_next_pid", Box::new(move |c| c.player_id = next_pid)),
+        ];
+
+        for (tag, mutator) in cases {
+            let d = TempDbDir::new(&format!("pd_v5100_lcsr_{tag}"));
+            copy_dir_rec(&orig.0, &d.0);
+            let seg_dir = d.0.join("segments").join(segment_dir_name(1));
+            let idx_path = seg_dir.join("player_csr.idx");
+            let mut bytes = fs::read(&idx_path).unwrap();
+            let sz = std::mem::size_of::<pd_model::PlayerCsrEntry>();
+            let mut patched = false;
+            for chunk in bytes.chunks_exact_mut(sz) {
+                let mut entry: pd_model::PlayerCsrEntry = *bytemuck::from_bytes(chunk);
+                if entry.player_id == mid_pid {
+                    mutator(&mut entry);
+                    chunk.copy_from_slice(bytemuck::bytes_of(&entry));
+                    patched = true;
+                    break;
+                }
+            }
+            assert!(patched, "{tag}: mid_pid missing in player_csr.idx");
+            fs::write(&idx_path, bytes).unwrap();
+
+            let seg = SegmentReader::open(&seg_dir).unwrap();
+            assert!(
+                matches!(seg.checked_player_csr_entry(mid_pid), Err(StorageError::Corrupt { .. })),
+                "{tag}: checked_player_csr_entry(mid_pid) must fail with Corrupt"
+            );
+            assert!(
+                matches!(seg.read_player_hands_ephemeral(mid_pid), Err(StorageError::Corrupt { .. })),
+                "{tag}: read_player_hands_ephemeral(mid_pid) must fail with Corrupt"
+            );
+            if tag == "dup_next_pid" {
+                assert!(
+                    matches!(seg.checked_player_csr_entry(next_pid), Err(StorageError::Corrupt { .. })),
+                    "{tag}: checked_player_csr_entry(next_pid) must also reject duplicate pid"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn r8_p1_13_post_manifest_publish_commit_error_preserves_resources_on_restore_failure() {
+        let h1 = make_sample_hand(
+            Room::PokerStars,
+            "R8-P1-13-SEED",
+            1_700_800_000,
+            "Alice",
+            "Ah Ad",
+            "Bob",
+            "",
+            "Charlie",
+            "",
+            "seed".into(),
+        );
+        let h2 = make_sample_hand(
+            Room::PokerStars,
+            "R8-P1-13-CH2",
+            1_700_800_010,
+            "Alice",
+            "Kh Kd",
+            "Bob",
+            "",
+            "Charlie",
+            "",
+            "ch2".into(),
+        );
+        let q_bad = (
+            "pokerstars".to_string(),
+            "PokerStars Hand #9913001: broken".to_string(),
+            QuarantineReason::ParseError("bad13".into()),
+        );
+
+        // 1) Post-publish SQLite failure with successful manifest restoration:
+        //    old manifest stays published, logs roll back cleanly, and uncommitted segment dir is deleted.
+        {
+            let tmp = TempDbDir::new("r8_p1_13_restore_ok");
+            let mut db = Database::open_or_create(tmp.path()).unwrap();
+            db.ingest_hands("u1.txt", vec![h1.clone()], vec![]).unwrap();
+            let seg1_dir = tmp.path().join("segments").join(segment_dir_name(2));
+
+            let uid2 = db.begin_streaming_upload("u2_fail.txt", IngestOptions::default()).unwrap();
+            let mf_before = fs::read(tmp.path().join("manifest.json")).unwrap();
+            let dedup_len_before = fs::metadata(tmp.path().join("dedup.idx")).unwrap().len();
+            let prep = db
+                .prepare_upload_chunk(uid2, vec![h2.clone()], vec![q_bad.clone()])
+                .unwrap();
+            let built = prep.build_segment().unwrap();
+            db.meta
+                .fail_after_manifest_publish_once
+                .store(true, Ordering::Release);
+            let err = db.commit_prepared_chunk(built);
+            assert!(err.is_err(), "injected SQLite error after publish must fail");
+            assert_eq!(fs::read(tmp.path().join("manifest.json")).unwrap(), mf_before);
+            assert_eq!(
+                fs::metadata(tmp.path().join("dedup.idx")).unwrap().len(),
+                dedup_len_before
+            );
+            assert!(!seg1_dir.exists(), "restored manifest must drop uncommitted segment dir");
+            assert!(!db.pending_commit_recovery_required);
+            assert_eq!(db.count_quarantine().unwrap(), 0);
+        }
+
+        // 2) Post-publish SQLite failure + failed manifest restoration (R8-P1-13):
+        //    next_manifest stays published on disk; logs, quarantine JSONL, and new segment MUST be preserved,
+        //    further writes on the dirty handle must fail with Busy, and reopening recovers all state.
+        {
+            let tmp = TempDbDir::new("r8_p1_13_restore_fail");
+            let mut db = Database::open_or_create(tmp.path()).unwrap();
+            db.ingest_hands("u1.txt", vec![h1], vec![]).unwrap();
+            let uid2 = db.begin_streaming_upload("u2_fail2.txt", IngestOptions::default()).unwrap();
+            let mf_before = fs::read(tmp.path().join("manifest.json")).unwrap();
+            let dedup_len_before = fs::metadata(tmp.path().join("dedup.idx")).unwrap().len();
+            let prep = db
+                .prepare_upload_chunk(uid2, vec![h2.clone()], vec![q_bad])
+                .unwrap();
+            let built = prep.build_segment().unwrap();
+            let new_seg_dir = built.reader.as_ref().unwrap().dir().to_path_buf();
+            db.meta
+                .fail_after_manifest_publish_once
+                .store(true, Ordering::Release);
+            db.fail_manifest_restore_once = true;
+            let err = db.commit_prepared_chunk(built);
+            assert!(err.is_err(), "injected SQLite error after publish must fail");
+
+            let mf_after = fs::read(tmp.path().join("manifest.json")).unwrap();
+            assert_ne!(mf_after, mf_before, "failed restoration must leave next_manifest published");
+            assert!(new_seg_dir.is_dir(), "must preserve new segment referenced by published manifest");
+            assert!(
+                fs::metadata(tmp.path().join("dedup.idx")).unwrap().len() > dedup_len_before,
+                "must preserve appended dedup.idx entries referenced by published manifest"
+            );
+            let q_jsonl = tmp
+                .path()
+                .join("quarantine")
+                .join(format!("upload_{uid2:06}.jsonl"));
+            assert!(q_jsonl.is_file() && fs::metadata(&q_jsonl).unwrap().len() > 0);
+            assert!(db.pending_commit_recovery_required);
+            assert!(matches!(
+                db.begin_streaming_upload("u3_blocked.txt", IngestOptions::default()),
+                Err(StorageError::Busy(_))
+            ));
+            drop(db);
+
+            // Reopen recovers upload row, quarantine log, and both hands cleanly!
+            let rec = Database::open_or_create(tmp.path()).unwrap();
+            assert_eq!(rec.fast_live_hand_count(), 2);
+            let up2 = rec.get_upload(uid2).unwrap().expect("upload 2 recovered");
+            assert_eq!(up2.hands_inserted, 1);
+            assert_eq!(up2.hands_quarantined, 1);
+            assert_eq!(rec.count_quarantine().unwrap(), 1);
+            assert!(rec
+                .get_hand_by_dedup_key(h2.hand_rec.dedup_key)
+                .unwrap()
+                .is_some());
+        }
+    }
+
+    #[test]
+    fn r8_p2_03_pending_compaction_over_scan_limit_returns_busy_not_empty() {
+        let tmp = TempDbDir::new("r8_p2_03_busy");
+        let mut db = Database::open_or_create(tmp.path()).unwrap();
+        let h1 = make_sample_hand(
+            Room::PokerStars,
+            "R8-P2-03-1",
+            1_700_810_000,
+            "Alice",
+            "Ah Ad",
+            "Bob",
+            "",
+            "Charlie",
+            "",
+            "p1".into(),
+        );
+        let h2 = make_sample_hand(
+            Room::PokerStars,
+            "R8-P2-03-2",
+            1_700_810_010,
+            "Alice",
+            "Kh Kd",
+            "Bob",
+            "",
+            "Charlie",
+            "",
+            "p2".into(),
+        );
+        db.ingest_hands("u1.txt", vec![h1.clone(), h2], vec![]).unwrap();
+        let keys = HashSet::from([h1.hand_rec.dedup_key]);
+
+        // Unloaded dedup over scan limit (1 < 2 live hands) must return Busy, never Ok(empty).
+        db.dedup.unload_dedup_index();
+        assert!(matches!(
+            db.lookup_hand_uids_by_dedup_keys_with_scan_limit(&keys, 1),
+            Err(StorageError::Busy(_))
+        ));
+
+        // Even with dedup loaded in RAM, pending compaction + over scan limit must return Busy.
+        db.dedup.ensure_dedup_loaded().unwrap();
+        db.manifest.compaction_dedup_pending = true;
+        let err = db.lookup_hand_uids_by_dedup_keys_with_scan_limit(&keys, 1);
+        assert!(matches!(err, Err(StorageError::Busy(_))), "got {err:?}");
+
+        // Within scan limit, fallback linear scan still succeeds cleanly.
+        let ok = db
+            .lookup_hand_uids_by_dedup_keys_with_scan_limit(&keys, 10)
+            .unwrap();
+        assert_eq!(ok.get(&h1.hand_rec.dedup_key).copied(), Some(1));
+    }
+
+    #[test]
+    fn r9_p1_12_log_rollback_failure_latches_recovery_required_both_branches() {
+        let h1 = make_sample_hand(
+            Room::PokerStars,
+            "R9-P1-12-1",
+            1_700_820_000,
+            "Alice",
+            "Ah Ad",
+            "Bob",
+            "",
+            "Charlie",
+            "",
+            "h1".into(),
+        );
+        let h2 = make_sample_hand(
+            Room::PokerStars,
+            "R9-P1-12-2",
+            1_700_820_010,
+            "Alice",
+            "Kh Kd",
+            "Bob",
+            "",
+            "Charlie",
+            "",
+            "h2".into(),
+        );
+        let q_bad = (
+            "PokerStars".to_string(),
+            "bad".to_string(),
+            pd_model::QuarantineReason::ParseError("synthetic".into()),
+        );
+
+        // 1) Pre-publish failure + logs.rollback() failure: must latch pending_commit_recovery_required
+        //    and block further mutations until reopen.
+        {
+            let tmp = TempDbDir::new("r9_p1_12_pre_pub_rb_fail");
+            let mut db = Database::open_or_create(tmp.path()).unwrap();
+            db.ingest_hands("u1.txt", vec![h1.clone()], vec![]).unwrap();
+            let uid2 = db
+                .begin_streaming_upload("u2_rb1.txt", IngestOptions::default())
+                .unwrap();
+            let built = db
+                .prepare_upload_chunk(uid2, vec![h2.clone()], vec![q_bad.clone()])
+                .unwrap()
+                .build_segment()
+                .unwrap();
+            let blocking_tmp_dir = tmp.path().join("manifest.json.tmp");
+            fs::create_dir(&blocking_tmp_dir).unwrap();
+            db.fail_log_rollback_once = true;
+            let err = db.commit_prepared_chunk(built);
+            assert!(
+                matches!(err, Err(StorageError::Corrupt { .. })),
+                "expected Corrupt on rollback failure, got {err:?}"
+            );
+            assert!(db.pending_commit_recovery_required);
+            assert!(matches!(
+                db.begin_streaming_upload("u3_blocked.txt", IngestOptions::default()),
+                Err(StorageError::Busy(_))
+            ));
+            drop(db);
+            let _ = fs::remove_dir_all(&blocking_tmp_dir);
+
+            let rec = Database::open_or_create(tmp.path()).unwrap();
+            assert_eq!(rec.fast_live_hand_count(), 1);
+            assert!(rec
+                .get_hand_by_dedup_key(h1.hand_rec.dedup_key)
+                .unwrap()
+                .is_some());
+        }
+
+        // 2) Post-publish failure + manifest restore OK + logs.rollback() failure: must also latch.
+        {
+            let tmp = TempDbDir::new("r9_p1_12_post_pub_rb_fail");
+            let mut db = Database::open_or_create(tmp.path()).unwrap();
+            db.ingest_hands("u1.txt", vec![h1.clone()], vec![]).unwrap();
+            let uid2 = db
+                .begin_streaming_upload("u2_rb2.txt", IngestOptions::default())
+                .unwrap();
+            let built = db
+                .prepare_upload_chunk(uid2, vec![h2], vec![q_bad])
+                .unwrap()
+                .build_segment()
+                .unwrap();
+            db.meta
+                .fail_after_manifest_publish_once
+                .store(true, Ordering::Release);
+            db.fail_log_rollback_once = true;
+            let err = db.commit_prepared_chunk(built);
+            assert!(
+                matches!(err, Err(StorageError::Corrupt { .. })),
+                "expected Corrupt on post-publish rollback failure, got {err:?}"
+            );
+            assert!(db.pending_commit_recovery_required);
+            assert!(matches!(
+                db.begin_streaming_upload("u3_blocked.txt", IngestOptions::default()),
+                Err(StorageError::Busy(_))
+            ));
+            drop(db);
+
+            let rec = Database::open_or_create(tmp.path()).unwrap();
+            assert_eq!(rec.fast_live_hand_count(), 1);
+        }
+    }
+
+    #[test]
+    fn r10_p1_12_ev_overlay_rollback_and_backfill_recovery_latch() {
+        let mk_turn_3way = |hand_id: &str,
+                            c1: &str,
+                            c2: &str,
+                            c3: &str,
+                            raw_text: String|
+         -> CanonicalHand {
+            let mut boards = BoardSet::EMPTY;
+            let bc: Vec<Card> = ["2c", "7d", "9h", "Jc", "3s"]
+                .into_iter()
+                .map(|s| Card::parse(s).unwrap())
+                .collect();
+            boards.set_board(0, &bc);
+            let raw = RawParsedHand {
+                room: Room::PokerStars,
+                room_hand_id: hand_id.to_string(),
+                tournament_id: None,
+                table_name: "T3Way".into(),
+                game_type: GameType::Nlh,
+                format: GameFormat::Cash,
+                currency: Currency::Usd,
+                table_max: 6,
+                button_seat: 1,
+                timestamp_utc: 1_700_900_000,
+                sb_units: 5_000,
+                bb_units: 10_000,
+                ante_units: 0,
+                straddle_units: 0,
+                buyin_cents: 0,
+                bounty_pool_cents: 0,
+                tournament_level: 0,
+                rake_units: 0,
+                splash_fee_units: 0,
+                splash_dropped_units: 0,
+                jackpot_units: 0,
+                cashout_fee_units: 0,
+                total_pot_reported: Some(300_000),
+                is_rit: false,
+                is_two_boards: false,
+                is_bomb_pot: false,
+                buyin_currency: Currency::Usd,
+                buyin_known: false,
+                fixed_short_bb: false,
+                seats: vec![
+                    RawSeat {
+                        seat_no: 1,
+                        player_name: "Alice3".into(),
+                        starting_stack: 100_000,
+                        bounty: 0,
+                        hole_cards: HoleCards::parse_tokens(c1),
+                        is_hero: !c1.is_empty(),
+                        is_sitting_out: false,
+                        showed_hand: !c1.is_empty(),
+                        mucked_hand: false,
+                    },
+                    RawSeat {
+                        seat_no: 2,
+                        player_name: "Bob3".into(),
+                        starting_stack: 100_000,
+                        bounty: 0,
+                        hole_cards: HoleCards::parse_tokens(c2),
+                        is_hero: !c2.is_empty(),
+                        is_sitting_out: false,
+                        showed_hand: !c2.is_empty(),
+                        mucked_hand: false,
+                    },
+                    RawSeat {
+                        seat_no: 3,
+                        player_name: "Charlie3".into(),
+                        starting_stack: 100_000,
+                        bounty: 0,
+                        hole_cards: HoleCards::parse_tokens(c3),
+                        is_hero: !c3.is_empty(),
+                        is_sitting_out: false,
+                        showed_hand: !c3.is_empty(),
+                        mucked_hand: false,
+                    },
+                ],
+                events: vec![
+                    RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, 5_000),
+                    RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, 10_000),
+                    RawEvent::simple(1, Street::Preflop, ActionKind::Call, 10_000),
+                    RawEvent::simple(2, Street::Preflop, ActionKind::Call, 5_000),
+                    RawEvent::simple(3, Street::Preflop, ActionKind::Check, 0),
+                    RawEvent::simple(2, Street::Flop, ActionKind::Check, 0),
+                    RawEvent::simple(3, Street::Flop, ActionKind::Check, 0),
+                    RawEvent::simple(1, Street::Flop, ActionKind::Check, 0),
+                    RawEvent::simple(2, Street::Turn, ActionKind::Check, 0),
+                    RawEvent::simple(3, Street::Turn, ActionKind::Check, 0),
+                    RawEvent {
+                        actor_seat: 1,
+                        street: Street::Turn,
+                        action: ActionKind::Bet,
+                        amount: 90_000,
+                        is_raise_to: false,
+                        is_allin_marked: true,
+                        board_idx: 0,
+                        time_ms: 1000,
+                        synthesized: false,
+                    },
+                    RawEvent {
+                        actor_seat: 2,
+                        street: Street::Turn,
+                        action: ActionKind::Call,
+                        amount: 90_000,
+                        is_raise_to: false,
+                        is_allin_marked: true,
+                        board_idx: 0,
+                        time_ms: 1000,
+                        synthesized: false,
+                    },
+                    RawEvent {
+                        actor_seat: 3,
+                        street: Street::Turn,
+                        action: ActionKind::Call,
+                        amount: 90_000,
+                        is_raise_to: false,
+                        is_allin_marked: true,
+                        board_idx: 0,
+                        time_ms: 1000,
+                        synthesized: false,
+                    },
+                    RawEvent::simple(1, Street::Showdown, ActionKind::Collect, 300_000),
+                ],
+                boards,
+                raw_text,
+            };
+            let mut ch = canonicalize_and_verify(raw, 1, 1).unwrap();
+            pd_equity::enrich_hand(&mut ch);
+            let _ = pd_equity::compute_allin_ev_in_place(&mut ch);
+            ch
+        };
+
+        // 1) `rollback_upload` writing replacement EV records: SQLite commit failure + log
+        //    rollback failure must return Corrupt, latch pending_commit_recovery_required,
+        //    block further mutations (including backfill & another rollback), and truncate the
+        //    aborted EV overlay tail cleanly on reopen so unrelated later EV appends never absorb it.
+        {
+            let tmp = TempDbDir::new("r10_p1_12_rollback_ev_latch");
+            let h1 = mk_turn_3way("991201", "Ah Ad", "", "", "h1\n".into());
+            let h2 = mk_turn_3way("991201", "", "Kh Kd", "", "h2\n".into());
+            let h3 = mk_turn_3way("991201", "", "", "Qd Qc", "h3\n".into());
+            let dedup_key = h1.hand_rec.dedup_key;
+
+            let mut db = Database::open_or_create(tmp.path()).unwrap();
+            db.ingest_hands("u1.txt", vec![h1], vec![]).unwrap();
+            let u2 = db.ingest_hands("u2.txt", vec![h2], vec![]).unwrap().upload_id;
+            db.ingest_hands("u3.txt", vec![h3], vec![]).unwrap();
+
+            let ev_len_before = fs::metadata(tmp.path().join("ev_overlay.log")).unwrap().len();
+            let ev_cnt_before = db.dedup.on_disk_ev_overlay_count();
+            assert_eq!(ev_cnt_before, 6);
+            let stored_before = db.get_hand_by_dedup_key(dedup_key).unwrap().unwrap();
+            assert_ne!(
+                stored_before.hand.flags & pd_model::hand_flags::HAS_ALLIN_EQUITY,
+                0
+            );
+            let ev_before_units = stored_before.players[0].ev_net_units;
+
+            db.fail_ev_overlay_commit_once = true;
+            db.fail_log_rollback_once = true;
+            let err = db.rollback_upload(u2);
+            assert!(
+                matches!(err, Err(StorageError::Corrupt { .. })),
+                "expected Corrupt when EV overlay rollback fails, got {err:?}"
+            );
+            assert!(db.pending_commit_recovery_required);
+            assert!(matches!(
+                db.begin_streaming_upload("blocked.txt", IngestOptions::default()),
+                Err(StorageError::Busy(_))
+            ));
+            assert!(matches!(db.rollback_upload(u2), Err(StorageError::Busy(_))));
+            assert!(matches!(
+                db.backfill_missing_ev_overlays_cancellable(true, None),
+                Err(StorageError::Busy(_))
+            ));
+            let ev_len_dirty = fs::metadata(tmp.path().join("ev_overlay.log")).unwrap().len();
+            assert!(
+                ev_len_dirty > ev_len_before,
+                "fault injection should have left aborted EV records on disk prior to reopen"
+            );
+            drop(db);
+
+            // Reopen truncates aborted tail down to committed count and allows unrelated commits safely.
+            let mut reopened = Database::open_or_create(tmp.path()).unwrap();
+            assert!(!reopened.pending_commit_recovery_required);
+            assert_eq!(
+                fs::metadata(tmp.path().join("ev_overlay.log")).unwrap().len(),
+                ev_len_before
+            );
+            assert_eq!(reopened.dedup.on_disk_ev_overlay_count(), ev_cnt_before);
+            let stored_after = reopened.get_hand_by_dedup_key(dedup_key).unwrap().unwrap();
+            assert_eq!(stored_after.players[0].ev_net_units, ev_before_units);
+
+            let h_unrel_a = mk_turn_3way("991202", "As Ac", "", "", "ha\n".into());
+            let h_unrel_b = mk_turn_3way("991202", "As Ac", "Ks Kc", "Qs Qc", "hb\n".into());
+            reopened.ingest_hands("u4.txt", vec![h_unrel_a], vec![]).unwrap();
+            reopened.ingest_hands("u5.txt", vec![h_unrel_b], vec![]).unwrap();
+            let stored_after_unrel = reopened.get_hand_by_dedup_key(dedup_key).unwrap().unwrap();
+            assert_eq!(
+                stored_after_unrel.players[0].ev_net_units, ev_before_units,
+                "unrelated later EV append must not absorb aborted rollback tail"
+            );
+        }
+
+        // 2) `backfill_missing_ev_overlays_cancellable`: SQLite failure + log rollback failure
+        //    must also latch pending_commit_recovery_required and truncate safely on reopen.
+        {
+            let tmp = TempDbDir::new("r10_p1_12_backfill_ev_latch");
+            let h1 = mk_turn_3way("991211", "Ah Ad", "", "", "bf1\n".into());
+            let h2 = mk_turn_3way("991211", "Ah Ad", "Kh Kd", "Qd Qc", "bf2\n".into());
+            {
+                let mut db = Database::open_or_create(tmp.path()).unwrap();
+                db.ingest_hands("u1.txt", vec![h1], vec![]).unwrap();
+                db.ingest_hands("u2.txt", vec![h2], vec![]).unwrap();
+            }
+            // Simulate legacy DB with live card overlays (`ev_overlay.log` truncated to 16B header, committed=0).
+            {
+                let f = fs::OpenOptions::new()
+                    .write(true)
+                    .open(tmp.path().join("ev_overlay.log"))
+                    .unwrap();
+                f.set_len(16).unwrap();
+            }
+            {
+                let conn = rusqlite::Connection::open(tmp.path().join("meta.sqlite")).unwrap();
+                conn.execute(
+                    "DELETE FROM db_settings WHERE key = 'ev_overlay_committed_for_gen'",
+                    [],
+                )
+                .unwrap();
+            }
+            {
+                let mf_path = tmp.path().join("manifest.json");
+                let mut mf: DbManifest =
+                    serde_json::from_slice(&fs::read(&mf_path).unwrap()).unwrap();
+                mf.ev_overlay_committed_count = Some(0);
+                mf.ev_overlay_backfill_pending = false;
+                fs::write(&mf_path, serde_json::to_vec_pretty(&mf).unwrap()).unwrap();
+            }
+            let mut db = Database::open_or_create(tmp.path()).unwrap();
+            assert_eq!(db.dedup.on_disk_ev_overlay_count(), 0);
+            db.manifest.ev_overlay_backfill_pending = true;
+            db.fail_ev_overlay_commit_once = true;
+            db.fail_log_rollback_once = true;
+            let err = db.backfill_missing_ev_overlays_cancellable(true, None);
+            assert!(
+                matches!(err, Err(StorageError::Corrupt { .. })),
+                "expected Corrupt when backfill EV log rollback fails, got {err:?}"
+            );
+            assert!(db.pending_commit_recovery_required);
+            assert!(matches!(
+                db.backfill_missing_ev_overlays_cancellable(true, None),
+                Err(StorageError::Busy(_))
+            ));
+            drop(db);
+
+            let mut reopened = Database::open_or_create(tmp.path()).unwrap();
+            assert!(!reopened.pending_commit_recovery_required);
+            assert_eq!(reopened.dedup.on_disk_ev_overlay_count(), 0);
+            reopened.manifest.ev_overlay_backfill_pending = true;
+            let added = reopened
+                .backfill_missing_ev_overlays_cancellable(true, None)
+                .unwrap();
+            assert_eq!(added, 3);
+            assert_eq!(reopened.dedup.on_disk_ev_overlay_count(), 3);
+        }
+
+        // 3) `commit_ev_overlays_append`: `Ok(false)` + rollback failure AND count mismatch guard.
+        {
+            let tmp = TempDbDir::new("r10_p1_12_direct_ev_writer");
+            let mut db = Database::open_or_create(tmp.path()).unwrap();
+            let rec = EvOverlayRec {
+                hand_uid: 1,
+                ev_net_units: 42,
+                upload_id: 1,
+                seat_no: 1,
+                flags: 1,
+                flop_hand_class: 0,
+                turn_hand_class: 0,
+                river_hand_class: 0,
+                _pad: [0; 3],
+                ev_seq: 0,
+            };
+            assert!(matches!(
+                db.dedup.commit_ev_overlays_append(&[rec], Some(99), false, |_| Ok(true)),
+                Err(dedup::EvOverlayCommitError::Storage(StorageError::Corrupt { .. }))
+            ));
+            assert!(matches!(
+                db.dedup.commit_ev_overlays_append(&[rec], Some(0), true, |_| Ok(false)),
+                Err(dedup::EvOverlayCommitError::RollbackFailed {
+                    commit_err: None,
+                    ..
+                })
+            ));
+        }
+    }
+
+    #[test]
+    fn r11_p1_12_carry_sqlite_ev_count_across_generation_bump_after_manifest_failure() {
+        let mk_turn_3way = |hand_id: &str, c1: &str, c2: &str, c3: &str| -> pd_model::CanonicalHand {
+            use pd_model::{
+                canonicalize_and_verify, ActionKind, BoardSet, Card, Currency, GameFormat,
+                GameType, HoleCards, RawEvent, RawParsedHand, RawSeat, Street,
+            };
+            let parse_cards = |s: &str| -> Vec<Card> {
+                if s.trim().is_empty() {
+                    Vec::new()
+                } else {
+                    s.split_whitespace()
+                        .map(|tok| Card::parse(tok).unwrap())
+                        .collect()
+                }
+            };
+            let mut boards = BoardSet::EMPTY;
+            boards.set_board(0, &parse_cards("2c 7d 9h Js"));
+            let raw = RawParsedHand {
+                room: Room::PokerStars,
+                room_hand_id: hand_id.into(),
+                tournament_id: None,
+                table_name: "R11EvDur".into(),
+                game_type: GameType::Nlh,
+                format: GameFormat::Cash,
+                currency: Currency::Usd,
+                table_max: 6,
+                button_seat: 1,
+                timestamp_utc: 1_797_300_000,
+                sb_units: 5_000,
+                bb_units: 10_000,
+                ante_units: 0,
+                straddle_units: 0,
+                buyin_cents: 0,
+                bounty_pool_cents: 0,
+                buyin_currency: Currency::Usd,
+                buyin_known: false,
+                tournament_level: 0,
+                rake_units: 0,
+                splash_fee_units: 0,
+                splash_dropped_units: 0,
+                jackpot_units: 0,
+                cashout_fee_units: 0,
+                total_pot_reported: Some(300_000),
+                is_rit: false,
+                is_two_boards: false,
+                is_bomb_pot: false,
+                fixed_short_bb: false,
+                seats: vec![
+                    RawSeat {
+                        seat_no: 1,
+                        player_name: "P1".into(),
+                        starting_stack: 100_000,
+                        bounty: 0,
+                        hole_cards: HoleCards::parse_tokens(c1),
+                        is_hero: true,
+                        is_sitting_out: false,
+                        showed_hand: !c1.is_empty(),
+                        mucked_hand: false,
+                    },
+                    RawSeat {
+                        seat_no: 2,
+                        player_name: "P2".into(),
+                        starting_stack: 100_000,
+                        bounty: 0,
+                        hole_cards: HoleCards::parse_tokens(c2),
+                        is_hero: false,
+                        is_sitting_out: false,
+                        showed_hand: !c2.is_empty(),
+                        mucked_hand: false,
+                    },
+                    RawSeat {
+                        seat_no: 3,
+                        player_name: "P3".into(),
+                        starting_stack: 100_000,
+                        bounty: 0,
+                        hole_cards: HoleCards::parse_tokens(c3),
+                        is_hero: false,
+                        is_sitting_out: false,
+                        showed_hand: !c3.is_empty(),
+                        mucked_hand: false,
+                    },
+                ],
+                events: vec![
+                    RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, 5_000),
+                    RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, 10_000),
+                    RawEvent::simple(1, Street::Preflop, ActionKind::Call, 10_000),
+                    RawEvent::simple(2, Street::Preflop, ActionKind::Call, 5_000),
+                    RawEvent::simple(3, Street::Preflop, ActionKind::Check, 0),
+                    RawEvent::simple(2, Street::Flop, ActionKind::Check, 0),
+                    RawEvent::simple(3, Street::Flop, ActionKind::Check, 0),
+                    RawEvent::simple(1, Street::Flop, ActionKind::Check, 0),
+                    RawEvent {
+                        actor_seat: 1,
+                        street: Street::Turn,
+                        action: ActionKind::Bet,
+                        amount: 90_000,
+                        is_raise_to: false,
+                        is_allin_marked: true,
+                        board_idx: 0,
+                        time_ms: 1000,
+                        synthesized: false,
+                    },
+                    RawEvent {
+                        actor_seat: 2,
+                        street: Street::Turn,
+                        action: ActionKind::Call,
+                        amount: 90_000,
+                        is_raise_to: false,
+                        is_allin_marked: true,
+                        board_idx: 0,
+                        time_ms: 1000,
+                        synthesized: false,
+                    },
+                    RawEvent {
+                        actor_seat: 3,
+                        street: Street::Turn,
+                        action: ActionKind::Call,
+                        amount: 90_000,
+                        is_raise_to: false,
+                        is_allin_marked: true,
+                        board_idx: 0,
+                        time_ms: 1000,
+                        synthesized: false,
+                    },
+                    RawEvent::simple(1, Street::Showdown, ActionKind::Collect, 300_000),
+                ],
+                boards,
+                raw_text: String::new(),
+            };
+            let mut ch = canonicalize_and_verify(raw, 1, 1).unwrap();
+            pd_equity::enrich_hand(&mut ch);
+            let _ = pd_equity::compute_allin_ev_in_place(&mut ch);
+            ch
+        };
+
+        let mk_ordinary = |hand_id: &str| -> pd_model::CanonicalHand {
+            use pd_model::{
+                canonicalize_and_verify, ActionKind, BoardSet, Currency, GameFormat, GameType,
+                HoleCards, RawEvent, RawParsedHand, RawSeat, Street,
+            };
+            let raw = RawParsedHand {
+                room: Room::PokerStars,
+                room_hand_id: hand_id.into(),
+                tournament_id: None,
+                table_name: "R11Ord".into(),
+                game_type: GameType::Nlh,
+                format: GameFormat::Cash,
+                currency: Currency::Usd,
+                table_max: 6,
+                button_seat: 1,
+                timestamp_utc: 1_797_300_100,
+                sb_units: 5_000,
+                bb_units: 10_000,
+                ante_units: 0,
+                straddle_units: 0,
+                buyin_cents: 0,
+                bounty_pool_cents: 0,
+                buyin_currency: Currency::Usd,
+                buyin_known: false,
+                tournament_level: 0,
+                rake_units: 0,
+                splash_fee_units: 0,
+                splash_dropped_units: 0,
+                jackpot_units: 0,
+                cashout_fee_units: 0,
+                total_pot_reported: Some(15_000),
+                is_rit: false,
+                is_two_boards: false,
+                is_bomb_pot: false,
+                fixed_short_bb: false,
+                seats: vec![
+                    RawSeat {
+                        seat_no: 1,
+                        player_name: "OrdA".into(),
+                        starting_stack: 100_000,
+                        bounty: 0,
+                        hole_cards: HoleCards::EMPTY,
+                        is_hero: true,
+                        is_sitting_out: false,
+                        showed_hand: false,
+                        mucked_hand: false,
+                    },
+                    RawSeat {
+                        seat_no: 2,
+                        player_name: "OrdB".into(),
+                        starting_stack: 100_000,
+                        bounty: 0,
+                        hole_cards: HoleCards::EMPTY,
+                        is_hero: false,
+                        is_sitting_out: false,
+                        showed_hand: false,
+                        mucked_hand: false,
+                    },
+                ],
+                events: vec![
+                    RawEvent::simple(1, Street::Preflop, ActionKind::PostSb, 5_000),
+                    RawEvent::simple(2, Street::Preflop, ActionKind::PostBb, 10_000),
+                    RawEvent::simple(1, Street::Preflop, ActionKind::Fold, 0),
+                    RawEvent::simple(2, Street::Preflop, ActionKind::UncalledReturn, 5_000),
+                    RawEvent::simple(2, Street::Showdown, ActionKind::Collect, 10_000),
+                ],
+                boards: BoardSet::EMPTY,
+                raw_text: String::new(),
+            };
+            let mut ch = canonicalize_and_verify(raw, 1, 1).unwrap();
+            pd_equity::enrich_hand(&mut ch);
+            ch
+        };
+
+        // Case A: rollback_upload post-commit manifest.json.tmp failure -> blocker removed ->
+        // ordinary chunk advances manifest_generation G -> G+1 -> reopen must NOT truncate EV!
+        for same_handle in [false, true] {
+            let tmp = TempDbDir::new(if same_handle {
+                "r11_p1_12_rb_same_handle"
+            } else {
+                "r11_p1_12_rb_reopen"
+            });
+            let h1 = mk_turn_3way("991301", "Ah Ad", "", "");
+            let h2 = mk_turn_3way("991301", "", "Kh Kd", "");
+            let h3 = mk_turn_3way("991301", "", "", "Qd Qc");
+            let dedup_key = h1.hand_rec.dedup_key;
+
+            let mut db = Database::open_or_create(tmp.path()).unwrap();
+            db.ingest_hands("u1.txt", vec![h1], vec![]).unwrap();
+            let u2 = db.ingest_hands("u2.txt", vec![h2], vec![]).unwrap().upload_id;
+            db.ingest_hands("u3.txt", vec![h3], vec![]).unwrap();
+            let ev_expected_units = db
+                .get_hand_by_dedup_key(dedup_key)
+                .unwrap()
+                .unwrap()
+                .players[0]
+                .ev_net_units;
+            assert_eq!(db.dedup.on_disk_ev_overlay_count(), 6);
+
+            let blocking_tmp_dir = tmp.path().join("manifest.json.tmp");
+            fs::create_dir(&blocking_tmp_dir).unwrap();
+            let rb_res = db.rollback_upload(u2);
+            assert!(rb_res.is_err(), "manifest.json.tmp blocker must fail rollback manifest publish");
+            assert!(!db.pending_commit_recovery_required);
+            let ev_after_rb = db.dedup.on_disk_ev_overlay_count();
+            assert_eq!(ev_after_rb, 9);
+            let gen_before = db.manifest_generation();
+
+            fs::remove_dir_all(&blocking_tmp_dir).unwrap();
+            if same_handle {
+                db.ingest_hands("ord.txt", vec![mk_ordinary("991302")], vec![]).unwrap();
+                assert!(db.manifest_generation() > gen_before);
+                assert_eq!(db.manifest.ev_overlay_committed_count, Some(ev_after_rb));
+                drop(db);
+            } else {
+                drop(db);
+                let mut reopened1 = Database::open_or_create(tmp.path()).unwrap();
+                assert_eq!(reopened1.dedup.on_disk_ev_overlay_count(), ev_after_rb);
+                reopened1
+                    .ingest_hands("ord.txt", vec![mk_ordinary("991302")], vec![])
+                    .unwrap();
+                assert!(reopened1.manifest_generation() > gen_before);
+                assert_eq!(reopened1.manifest.ev_overlay_committed_count, Some(ev_after_rb));
+                drop(reopened1);
+            }
+
+            let reopened2 = Database::open_or_create(tmp.path()).unwrap();
+            assert_eq!(
+                reopened2.dedup.on_disk_ev_overlay_count(),
+                ev_after_rb,
+                "rollback EV overlays must survive generation bump and reopen without truncation"
+            );
+            assert_eq!(
+                reopened2.get_hand_by_dedup_key(dedup_key).unwrap().unwrap().players[0].ev_net_units,
+                ev_expected_units
+            );
+        }
+
+        // Case B: backfill post-commit manifest.json.tmp failure (both manifest Some(0)/None and same_handle/reopen) ->
+        // ordinary chunk advances G -> G+1 -> reopen must preserve all backfilled EV records!
+        for manifest_some_zero in [true, false] {
+            for same_handle in [false, true] {
+                let tmp = TempDbDir::new(match (manifest_some_zero, same_handle) {
+                    (true, false) => "r11_p1_12_bf_some0",
+                    (true, true) => "r11_p1_12_bf_some0_same",
+                    (false, false) => "r11_p1_12_bf_none",
+                    (false, true) => "r11_p1_12_bf_none_same",
+                });
+                let h1 = mk_turn_3way("991311", "Ah Ad", "", "");
+                let h2 = mk_turn_3way("991311", "", "Kh Kd", "Qd Qc");
+                let dedup_key = h1.hand_rec.dedup_key;
+                let expected_ev_units;
+                {
+                    let mut db = Database::open_or_create(tmp.path()).unwrap();
+                    db.ingest_hands("u1.txt", vec![h1], vec![]).unwrap();
+                    db.ingest_hands("u2.txt", vec![h2], vec![]).unwrap();
+                    expected_ev_units = db
+                        .get_hand_by_dedup_key(dedup_key)
+                        .unwrap()
+                        .unwrap()
+                        .players[0]
+                        .ev_net_units;
+                }
+                {
+                    let f = fs::OpenOptions::new()
+                        .write(true)
+                        .open(tmp.path().join("ev_overlay.log"))
+                        .unwrap();
+                    f.set_len(16).unwrap();
+                }
+                {
+                    let conn = rusqlite::Connection::open(tmp.path().join("meta.sqlite")).unwrap();
+                    conn.execute(
+                        "DELETE FROM db_settings WHERE key = 'ev_overlay_committed_for_gen'",
+                        [],
+                    )
+                    .unwrap();
+                }
+                {
+                    let mf_path = tmp.path().join("manifest.json");
+                    let mut mf: DbManifest =
+                        serde_json::from_slice(&fs::read(&mf_path).unwrap()).unwrap();
+                    mf.ev_overlay_committed_count = manifest_some_zero.then_some(0);
+                    mf.ev_overlay_backfill_pending = false;
+                    fs::write(&mf_path, serde_json::to_vec_pretty(&mf).unwrap()).unwrap();
+                }
+
+                let mut db = Database::open_or_create(tmp.path()).unwrap();
+                db.manifest.ev_overlay_backfill_pending = true;
+                let gen_before = db.manifest_generation();
+                let blocking_tmp_dir = tmp.path().join("manifest.json.tmp");
+                fs::create_dir(&blocking_tmp_dir).unwrap();
+                let bf_err = db.backfill_missing_ev_overlays_cancellable(true, None);
+                assert!(bf_err.is_err(), "manifest.json.tmp blocker must fail backfill publish");
+                assert_eq!(db.dedup.on_disk_ev_overlay_count(), 3);
+                fs::remove_dir_all(&blocking_tmp_dir).unwrap();
+                if same_handle {
+                    db.ingest_hands("ord.txt", vec![mk_ordinary("991312")], vec![])
+                        .unwrap();
+                    assert!(db.manifest_generation() > gen_before);
+                    assert_eq!(db.manifest.ev_overlay_committed_count, Some(3));
+                    drop(db);
+                } else {
+                    drop(db);
+                    let mut reopened1 = Database::open_or_create(tmp.path()).unwrap();
+                    assert_eq!(reopened1.dedup.on_disk_ev_overlay_count(), 3);
+                    reopened1
+                        .ingest_hands("ord.txt", vec![mk_ordinary("991312")], vec![])
+                        .unwrap();
+                    assert!(reopened1.manifest_generation() > gen_before);
+                    assert_eq!(reopened1.manifest.ev_overlay_committed_count, Some(3));
+                    drop(reopened1);
+                }
+
+                let reopened2 = Database::open_or_create(tmp.path()).unwrap();
+                assert_eq!(reopened2.dedup.on_disk_ev_overlay_count(), 3);
+                assert_eq!(reopened2.manifest.ev_overlay_committed_count, Some(3));
+                assert_eq!(
+                    reopened2.get_hand_by_dedup_key(dedup_key).unwrap().unwrap().players[0].ev_net_units,
+                    expected_ev_units
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn v5106_batch_no_raw_tournament_slice_and_max_pid_parity() {
+        let tmp = TempDbDir::new("v5106_batch_no_raw");
+        let mut db = Database::open_or_create(tmp.path()).unwrap();
+        let h1 = make_sample_hand(
+            Room::PokerStars,
+            "992001",
+            1_797_300_000,
+            "Alpha",
+            "Ah Ad",
+            "Bravo",
+            "",
+            "Charlie",
+            "",
+            "raw_hand_992001".to_string(),
+        );
+        let h2 = make_sample_hand(
+            Room::PokerStars,
+            "992002",
+            1_797_300_060,
+            "Alpha",
+            "Kh Kd",
+            "Bravo",
+            "Qh Qd",
+            "Charlie",
+            "",
+            "raw_hand_992002".to_string(),
+        );
+        let h3 = make_sample_hand(
+            Room::PokerStars,
+            "992003",
+            1_797_300_120,
+            "Alpha",
+            "Jh Js",
+            "Bravo",
+            "",
+            "Charlie",
+            "",
+            "raw_hand_992003".to_string(),
+        );
+        let r1 = db.ingest_hands("u1.txt", vec![h1, h2], vec![]).unwrap();
+        let r2 = db.ingest_hands("u2.txt", vec![h3], vec![]).unwrap();
+        // Overlay on u1's first hand via duplicate ingest, plus tombstone u2 cleanly.
+        let h1_ov = make_sample_hand(
+            Room::PokerStars,
+            "992001",
+            1_797_300_000,
+            "Alpha",
+            "",
+            "Bravo",
+            "Jh Jd",
+            "Charlie",
+            "Th Td",
+            "raw_hand_992001_ov".to_string(),
+        );
+        let _r3 = db.ingest_hands("u3.txt", vec![h1_ov], vec![]).unwrap();
+        db.rollback_upload(r2.upload_id).unwrap();
+
+        let uid_alive_1 = r1.first_hand_uid.unwrap();
+        let uid_alive_2 = uid_alive_1 + 1;
+        let uid_dead = r2.first_hand_uid.unwrap();
+        let query_uids = [uid_alive_2, 999_999_999, uid_dead, uid_alive_1, uid_alive_2];
+        let batch = db.get_hand_records_batch_no_raw(&query_uids).unwrap();
+        assert_eq!(batch.len(), query_uids.len());
+        assert!(batch[1].is_none(), "missing uid must be None");
+        assert!(batch[2].is_none(), "tombstoned uid must be None");
+
+        for (slot, uid) in [(0, uid_alive_2), (3, uid_alive_1), (4, uid_alive_2)] {
+            let expected = db.get_hand_by_uid(uid).unwrap().unwrap();
+            let got = batch[slot].as_ref().unwrap();
+            assert_eq!(got.hand.hand_uid, expected.hand.hand_uid);
+            assert_eq!(got.hand.flags, expected.hand.flags);
+            assert_eq!(got.events.len(), expected.events.len());
+            assert_eq!(got.players.len(), expected.players.len());
+            assert_eq!(got.room_hand_id_num, expected.room_hand_id_num);
+            assert!(got.raw_text.is_empty(), "batch no_raw must skip raw_text");
+            for (gp, ep) in got.players.iter().zip(expected.players.iter()) {
+                assert_eq!(gp.player_id, ep.player_id);
+                assert_eq!(gp.hole_len, ep.hole_len);
+                assert_eq!(gp.hole_cards, ep.hole_cards);
+                assert_eq!(gp.ev_net_units, ep.ev_net_units);
+            }
+        }
+
+        // Verify tournament_hashes_slice agrees with per-index tournament_hash().
+        for seg in db.segments() {
+            let expected_hashes: Vec<u64> = (0..seg.header().n_hands as u32)
+                .map(|idx| seg.tournament_hash(idx))
+                .collect();
+            if let Some(slice) = seg.tournament_hashes_slice() {
+                assert_eq!(slice, expected_hashes.as_slice());
+            } else {
+                assert!(expected_hashes.iter().all(|&v| v == 0));
+            }
+        }
+
+        // Verify max_player_id_fast matches actual max player ID.
+        let expected_max = db.list_all_player_ids().unwrap().into_iter().max().unwrap_or(0);
+        assert_eq!(db.max_player_id_fast(), expected_max);
+    }
+
+    #[test]
+    fn built_chunk_discard_removes_uncommitted_segment_dir() {
+        let tmp = TempDbDir::new("built_chunk_discard");
+        let mut db = Database::open_or_create(tmp.path()).unwrap();
+        let upload_id = db
+            .begin_streaming_upload("discard_test.txt", IngestOptions::default())
+            .unwrap();
+        let h1 = make_sample_hand(
+            Room::PokerStars,
+            "995001",
+            1_797_301_000,
+            "Alpha",
+            "As Kd",
+            "Bravo",
+            "Qh Qc",
+            "Charlie",
+            "",
+            "raw_hand_995001".to_string(),
+        );
+        let prep = db.prepare_upload_chunk(upload_id, vec![h1], vec![]).unwrap();
+        let built = prep.build_segment().unwrap();
+        let seg_dir = built
+            .segment_dir
+            .clone()
+            .expect("built chunk should hold uncommitted segment_dir");
+        assert!(seg_dir.exists(), "segment dir should exist after build_segment");
+        built.discard();
+        assert!(!seg_dir.exists(), "discard() must remove uncommitted segment dir");
+        assert_eq!(db.segments().len(), 0);
+        assert_eq!(db.fast_live_hand_count(), 0);
     }
 }

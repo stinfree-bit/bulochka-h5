@@ -40,34 +40,111 @@ pub fn parse_units(raw: &str) -> Option<Units> {
         };
     let mut s = normalized.as_ref();
     let mut neg = false;
+    let mut saw_sign = false;
     if let Some(rest) = s.strip_prefix('-') {
         neg = true;
+        saw_sign = true;
         s = rest.trim_start();
     } else if let Some(rest) = s.strip_prefix('+') {
+        saw_sign = true;
         s = rest.trim_start();
     }
+    let mut saw_leading_currency = false;
     for prefix in ["US$", "CA$", "AU$", "NZ$", "R$", "C$"] {
         if s.len() > prefix.len()
             && s.get(..prefix.len())
                 .is_some_and(|p| p.eq_ignore_ascii_case(prefix))
         {
             s = &s[prefix.len()..];
+            saw_leading_currency = true;
             break;
         }
     }
+
+    // European decimal comma support (`9,50€` -> 9.50, `10,5€` -> 10.50):
+    // when there is NO '.' and exactly one ',' followed by 1..=2 digits (and >=1 digits before it),
+    // interpret ',' as a decimal separator rather than a thousands separator (`1,500`).
+    let comma_is_decimal = {
+        let mut n_dots = 0usize;
+        let mut n_commas = 0usize;
+        let mut digits_before_comma = 0usize;
+        let mut digits_after_comma = 0usize;
+        for ch in s.chars() {
+            match ch {
+                '.' => n_dots += 1,
+                ',' => n_commas += 1,
+                '0'..='9' => {
+                    if n_commas == 0 {
+                        digits_before_comma += 1;
+                    } else {
+                        digits_after_comma += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        n_dots == 0
+            && n_commas == 1
+            && digits_before_comma >= 1
+            && (digits_after_comma == 1 || digits_after_comma == 2)
+    };
 
     let mut int_part: i64 = 0;
     let mut frac_part: i64 = 0;
     let mut frac_digits: u32 = 0;
     let mut in_frac = false;
     let mut saw_digit = false;
+    let mut saw_trailing_currency = false;
+    let mut saw_frac_space = false;
+    let mut pending_int_space = false;
+    let mut digits_since_int_space: usize = 0;
+    let mut pending_int_comma = false;
+    let mut digits_since_int_comma: usize = 0;
+    let mut saw_thousands_comma = false;
+    let mut first_group_digits: usize = 0;
+    let mut first_digit_was_zero = false;
+    let mut saw_first_thousands = false;
 
     for ch in s.chars() {
         match ch {
-            '-' if !saw_digit => neg = true,
-            '+' if !saw_digit => {}
+            '-' if !saw_digit && !saw_sign && !in_frac => {
+                neg = true;
+                saw_sign = true;
+            }
+            '+' if !saw_digit && !saw_sign && !in_frac => {
+                saw_sign = true;
+            }
             '0'..='9' => {
+                if saw_trailing_currency || saw_frac_space {
+                    return None;
+                }
+                if pending_int_space {
+                    if saw_thousands_comma {
+                        return None;
+                    }
+                    if !saw_first_thousands {
+                        if !(1..=3).contains(&first_group_digits) || first_digit_was_zero {
+                            return None;
+                        }
+                        saw_first_thousands = true;
+                    }
+                    digits_since_int_space += 1;
+                    if digits_since_int_space > 3 {
+                        return None;
+                    }
+                } else if !in_frac && !saw_first_thousands {
+                    if !saw_digit {
+                        first_digit_was_zero = ch == '0';
+                    }
+                    first_group_digits += 1;
+                }
                 saw_digit = true;
+                if pending_int_comma {
+                    digits_since_int_comma += 1;
+                    if digits_since_int_comma > 3 {
+                        return None;
+                    }
+                }
                 let d = (ch as u8 - b'0') as i64;
                 if in_frac {
                     if frac_digits < 4 {
@@ -85,14 +162,109 @@ pub fn parse_units(raw: &str) -> Option<Units> {
                 }
             }
             '.' => {
-                if in_frac {
+                if in_frac || saw_trailing_currency || saw_frac_space {
                     return None;
                 }
+                if pending_int_space && digits_since_int_space != 3 {
+                    return None;
+                }
+                if pending_int_comma && digits_since_int_comma != 3 {
+                    return None;
+                }
+                pending_int_space = false;
+                digits_since_int_space = 0;
+                pending_int_comma = false;
+                digits_since_int_comma = 0;
                 in_frac = true;
             }
-            ',' | '$' | '€' | '£' | '¥' | '₮' | '₽' | ' ' | '\u{00a0}' => {}
+            ',' if comma_is_decimal => {
+                if in_frac || saw_trailing_currency || saw_frac_space {
+                    return None;
+                }
+                if pending_int_space && digits_since_int_space != 3 {
+                    return None;
+                }
+                if pending_int_comma && digits_since_int_comma != 3 {
+                    return None;
+                }
+                pending_int_space = false;
+                digits_since_int_space = 0;
+                pending_int_comma = false;
+                digits_since_int_comma = 0;
+                in_frac = true;
+            }
+            ',' => {
+                if !saw_digit
+                    || in_frac
+                    || saw_trailing_currency
+                    || pending_int_space
+                    || saw_frac_space
+                    || (pending_int_comma && digits_since_int_comma != 3)
+                {
+                    return None;
+                }
+                if !saw_first_thousands {
+                    if !(1..=3).contains(&first_group_digits) || first_digit_was_zero {
+                        return None;
+                    }
+                    saw_first_thousands = true;
+                }
+                pending_int_comma = true;
+                digits_since_int_comma = 0;
+                saw_thousands_comma = true;
+            }
+            '$' | '€' | '£' | '¥' | '₮' | '₽' => {
+                if saw_trailing_currency {
+                    return None;
+                }
+                if !saw_digit {
+                    if saw_leading_currency || in_frac {
+                        return None;
+                    }
+                    saw_leading_currency = true;
+                } else {
+                    if saw_leading_currency {
+                        return None;
+                    }
+                    if pending_int_space && digits_since_int_space != 0 && digits_since_int_space != 3 {
+                        return None;
+                    }
+                    if pending_int_comma && digits_since_int_comma != 3 {
+                        return None;
+                    }
+                    pending_int_space = false;
+                    digits_since_int_space = 0;
+                    pending_int_comma = false;
+                    digits_since_int_comma = 0;
+                    saw_trailing_currency = true;
+                }
+            }
+            ' ' | '\u{00a0}' => {
+                if !saw_digit || saw_trailing_currency {
+                    // Leading space or trailing space after trailing currency
+                } else if in_frac {
+                    saw_frac_space = true;
+                } else {
+                    if pending_int_comma && digits_since_int_comma != 3 {
+                        return None;
+                    }
+                    pending_int_comma = false;
+                    digits_since_int_comma = 0;
+                    if pending_int_space && digits_since_int_space != 0 && digits_since_int_space != 3 {
+                        return None;
+                    }
+                    pending_int_space = true;
+                    digits_since_int_space = 0;
+                }
+            }
             _ => return None,
         }
+    }
+    if pending_int_space && digits_since_int_space != 0 && digits_since_int_space != 3 {
+        return None;
+    }
+    if pending_int_comma && digits_since_int_comma != 3 {
+        return None;
     }
     if !saw_digit {
         return None;
@@ -122,9 +294,15 @@ pub enum Room {
     Suprema = 11,
     ClawPoker = 12,
     PartyPoker = 13,
+    PPPoker = 14,
+    Pokerdom = 15,
+    XPoker = 16,
+    VBet = 17,
 }
 
 impl Room {
+    pub const MAX_VALID_ID: u8 = 17;
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Unknown => "unknown",
@@ -141,6 +319,10 @@ impl Room {
             Self::Suprema => "suprema",
             Self::ClawPoker => "clawpoker",
             Self::PartyPoker => "partypoker",
+            Self::PPPoker => "pppoker",
+            Self::Pokerdom => "pokerdom",
+            Self::XPoker => "xpoker",
+            Self::VBet => "vbet",
         }
     }
 
@@ -159,6 +341,10 @@ impl Room {
             11 => Self::Suprema,
             12 => Self::ClawPoker,
             13 => Self::PartyPoker,
+            14 => Self::PPPoker,
+            15 => Self::Pokerdom,
+            16 => Self::XPoker,
+            17 => Self::VBet,
             _ => Self::Unknown,
         }
     }
@@ -230,6 +416,19 @@ impl GameFormat {
         matches!(self, Self::Mtt | Self::Pko | Self::MysteryBounty)
     }
 
+    /// Strict chip conservation / pot rounding tolerance (`Units`):
+    /// - Cash / SnapZoom / cash AoF: at most 1 cent (`100` units) for odd-cent split rounding.
+    /// - Chip tournaments / Spins: at most 1 tournament chip (`UNIT_SCALE`), capped at 1% BB on tiny blinds.
+    pub const fn chip_tolerance(self, bb_units: Units) -> Units {
+        if self.is_tournament() {
+            let pct = bb_units / 100;
+            let cap = if pct < UNIT_SCALE { pct } else { UNIT_SCALE };
+            if cap > 100 { cap } else { 100 }
+        } else {
+            100
+        }
+    }
+
     pub const fn from_u8(v: u8) -> Self {
         match v {
             1 => Self::Mtt,
@@ -243,6 +442,53 @@ impl GameFormat {
             9 => Self::Flipout,
             10 => Self::BattleRoyale,
             _ => Self::Cash,
+        }
+    }
+}
+
+/// Canonical Battle Royale stage derived from table geometry (`table_max`).
+#[repr(u8)]
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BattleRoyaleStage {
+    Rush = 1,
+    Flipout = 2,
+    MysteryFt = 3,
+}
+
+impl BattleRoyaleStage {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Rush => "rush",
+            Self::Flipout => "flipout",
+            Self::MysteryFt => "mystery_ft",
+        }
+    }
+
+    pub const fn bit(self) -> u8 {
+        1u8 << (self as u8)
+    }
+
+    pub const fn has_bounty(self) -> bool {
+        matches!(self, Self::MysteryFt)
+    }
+
+    pub const fn from_table_max(table_max: u8) -> Self {
+        if table_max >= 6 {
+            Self::MysteryFt
+        } else if table_max == 5 {
+            Self::Rush
+        } else {
+            Self::Flipout
+        }
+    }
+
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            1 => Some(Self::Rush),
+            2 => Some(Self::Flipout),
+            3 => Some(Self::MysteryFt),
+            _ => None,
         }
     }
 }

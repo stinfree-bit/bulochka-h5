@@ -588,7 +588,7 @@ fn process_one_raw_hand_with_dedup_and_obs(
                 if let Some(prefilter) = dedup {
                     if !raw_hand.room_hand_id.is_empty() {
                         let dkey = compute_hand_dedup_key(raw_hand.room, &raw_hand.room_hand_id);
-                        let mut incoming_any_mask: u16 = 0;
+                        let mut incoming_any_mask: u64 = 0;
                         for s in &raw_hand.seats {
                             if !s.hole_cards.is_empty() {
                                 incoming_any_mask |= seat_exposed_bit(s.seat_no);
@@ -725,15 +725,18 @@ fn process_hand_chunk_full(
                 source_hint,
                 obs_ref,
             ) {
-                WorkerHandOutcome::Canonical(ch) => canonical.push(ch),
+                WorkerHandOutcome::Canonical(ch) => {
+                    canonical.push(ch);
+                    local_done += 1;
+                }
                 WorkerHandOutcome::FastDeduped(r) => {
                     local_fd += 1;
                     total_fd += 1;
                     fd_rooms.insert(r);
+                    local_done += 1;
                 }
                 WorkerHandOutcome::Quarantined(q) => quarantined.push(q),
             }
-            local_done += 1;
             if local_done >= 128 {
                 if let Some(ref c) = counter {
                     c.fetch_add(local_done, Ordering::Relaxed);
@@ -850,6 +853,8 @@ pub trait ImportLiveObserver: Send + Sync {
     fn on_file_started(&self, file_label: &str);
     fn on_file_finished(&self, files_done: u64);
     fn on_warning(&self, msg: String);
+    fn on_no_hands_recognised(&self, _msg: &str) {}
+    fn on_archive_entry_failed(&self, _msg: &str) {}
     fn on_entry_error(&self, _source: &str, _msg: &str) {}
     fn on_tournament_summary(&self, _summary: ParsedTournamentSummary) {}
 }
@@ -897,10 +902,27 @@ pub fn enrich_chunk_from_summaries(
         let Some(sum) = known.get(&(ch.hand_rec.room_id, th)) else {
             continue;
         };
-        if sum.format_code == Some(GameFormat::BlastSpin as u8)
-            && ch.hand_rec.format == GameFormat::Mtt as u8
-        {
-            ch.hand_rec.format = GameFormat::BlastSpin as u8;
+        if ch.hand_rec.format == GameFormat::Mtt as u8 {
+            if let Some(sf) = sum.format_code.map(GameFormat::from_u8) {
+                if matches!(
+                    sf,
+                    GameFormat::Pko
+                        | GameFormat::MysteryBounty
+                        | GameFormat::Satellite
+                        | GameFormat::Sng
+                        | GameFormat::BlastSpin
+                        | GameFormat::Flipout
+                ) || (sf == GameFormat::BattleRoyale && ch.hand_rec.room_id == Room::GGPoker as u8)
+                {
+                    ch.hand_rec.format = sf as u8;
+                    if matches!(
+                        sf,
+                        GameFormat::Pko | GameFormat::MysteryBounty | GameFormat::BattleRoyale
+                    ) {
+                        ch.hand_rec.flags |= hand_flags::HAS_PKO;
+                    }
+                }
+            }
         }
         if let Some(sbi) = sum.buyin_cents {
             if sbi > 0 {
@@ -981,6 +1003,12 @@ impl ImportLiveObserver for SummaryCollector<'_> {
     fn on_warning(&self, msg: String) {
         self.inner.on_warning(msg);
     }
+    fn on_no_hands_recognised(&self, msg: &str) {
+        self.inner.on_no_hands_recognised(msg);
+    }
+    fn on_archive_entry_failed(&self, msg: &str) {
+        self.inner.on_archive_entry_failed(msg);
+    }
     fn on_entry_error(&self, source: &str, msg: &str) {
         self.inner.on_entry_error(source, msg);
     }
@@ -1008,14 +1036,66 @@ impl ImportLiveObserver for SummaryCollector<'_> {
     }
 }
 
+struct TrackingObserver<'a> {
+    inner: &'a dyn ImportLiveObserver,
+    saw_summary: AtomicBool,
+}
+
+impl ImportLiveObserver for TrackingObserver<'_> {
+    fn on_phase(&self, phase: &str, current_file: Option<&str>) {
+        self.inner.on_phase(phase, current_file);
+    }
+    fn on_discovered(&self, files_total: u64, bytes_total: u64) {
+        self.inner.on_discovered(files_total, bytes_total);
+    }
+    fn on_file_started(&self, file_label: &str) {
+        self.inner.on_file_started(file_label);
+    }
+    fn on_file_finished(&self, files_done: u64) {
+        self.inner.on_file_finished(files_done);
+    }
+    fn on_warning(&self, msg: String) {
+        self.inner.on_warning(msg);
+    }
+    fn on_no_hands_recognised(&self, msg: &str) {
+        self.inner.on_no_hands_recognised(msg);
+    }
+    fn on_archive_entry_failed(&self, msg: &str) {
+        self.inner.on_archive_entry_failed(msg);
+    }
+    fn on_entry_error(&self, source: &str, msg: &str) {
+        self.inner.on_entry_error(source, msg);
+    }
+    fn on_tournament_summary(&self, summary: ParsedTournamentSummary) {
+        self.saw_summary.store(true, Ordering::Relaxed);
+        self.inner.on_tournament_summary(summary);
+    }
+}
+
+fn format_archive_entry_display(file_path: &Path, archive_ctx: Option<(&str, &Path)>) -> String {
+    if let Some((parent_label, root_dir)) = archive_ctx {
+        if let Ok(rel) = file_path.strip_prefix(root_dir) {
+            let rel_clean = rel.to_string_lossy().replace('\\', "/");
+            if !rel_clean.is_empty() {
+                return format!("{parent_label}::{rel_clean}");
+            }
+        }
+        if let Some(fname) = file_path.file_name().and_then(|n| n.to_str()) {
+            return format!("{parent_label}::{fname}");
+        }
+        return parent_label.to_string();
+    }
+    strip_windows_unc_prefix_str(&file_path.display().to_string())
+}
+
 fn report_archive_entry_err(
     observer: &dyn ImportLiveObserver,
-    file_path: &Path,
+    source_label: &str,
     entry_name: &str,
     msg_prefix: &str,
     e: &io::Error,
 ) -> (String, String) {
-    let source = format!("{}::{entry_name}", file_path.display());
+    let source = format!("{source_label}::{entry_name}");
     let msg = format!("{msg_prefix} {entry_name}: {e}");
     observer.on_warning(msg.clone());
     observer.on_entry_error(&source, &msg);
@@ -1107,14 +1187,17 @@ impl<'a> WorkerBatchSink<'a> {
             source_hint,
             Some(self.observer),
         ) {
-            WorkerHandOutcome::Canonical(ch) => self.local_ok.push(ch),
+            WorkerHandOutcome::Canonical(ch) => {
+                self.local_ok.push(ch);
+                self.local_live_pending += 1;
+            }
             WorkerHandOutcome::FastDeduped(room) => {
                 self.local_fd_pending += 1;
                 self.local_fd_rooms.insert(room);
+                self.local_live_pending += 1;
             }
             WorkerHandOutcome::Quarantined(q) => self.local_q.push(q),
         }
-        self.local_live_pending += 1;
         if self.local_live_pending >= 128 {
             if let Some(c) = self.live_hands {
                 c.fetch_add(self.local_live_pending, Ordering::Relaxed);
@@ -1196,6 +1279,7 @@ impl Drop for WorkerBatchSink<'_> {
 #[allow(clippy::too_many_arguments)]
 fn process_non_external_file_in_worker(
     file_path: &Path,
+    display_label: &str,
     file_size: u64,
     credit_bytes: u64,
     read_buf: &mut Vec<u8>,
@@ -1205,7 +1289,7 @@ fn process_non_external_file_in_worker(
     cancel: &Arc<AtomicBool>,
     observer: &dyn ImportLiveObserver,
     sink: &mut WorkerBatchSink<'_>,
-) -> io::Result<()> {
+) -> io::Result<(usize, bool, bool)> {
     if cancel.load(Ordering::Relaxed) || sink.stopped {
         return Err(io::Error::new(io::ErrorKind::Interrupted, "import cancelled"));
     }
@@ -1219,6 +1303,7 @@ fn process_non_external_file_in_worker(
     let file_hint = pd_parsers::detect_source_format_hint(&file_path.to_string_lossy());
     let file_counted = Arc::new(AtomicU64::new(0));
     let mut entry_errors: Vec<(String, String)> = Vec::new();
+    let mut saw_summary_file = false;
     let res: io::Result<usize> = if lower.ends_with(".zip") {
         let f = open_sequential_fast(file_path)?;
         let reader = CountingCancelReader::new(
@@ -1241,11 +1326,14 @@ fn process_non_external_file_in_worker(
                     pd_parsers::detect_source_ref_format_hint(&src).or(file_hint),
                 )
             },
-            &mut |s| observer.on_tournament_summary(s),
+            &mut |s| {
+                saw_summary_file = true;
+                observer.on_tournament_summary(s);
+            },
             &mut |entry_name, e| {
                 let (_, msg) = report_archive_entry_err(
                     observer,
-                    file_path,
+                    display_label,
                     entry_name,
                     "Ошибка в записи архива",
                     e,
@@ -1282,11 +1370,14 @@ fn process_non_external_file_in_worker(
                     pd_parsers::detect_source_ref_format_hint(&src).or(file_hint),
                 )
             },
-            &mut |s| observer.on_tournament_summary(s),
+            &mut |s| {
+                saw_summary_file = true;
+                observer.on_tournament_summary(s);
+            },
             &mut |entry_name, e| {
                 let (_, msg) = report_archive_entry_err(
                     observer,
-                    file_path,
+                    display_label,
                     entry_name,
                     "Ошибка в записи 7z-архива",
                     e,
@@ -1318,11 +1409,14 @@ fn process_non_external_file_in_worker(
                         pd_parsers::detect_source_ref_format_hint(&src).or(file_hint),
                     )
                 },
-                &mut |s| observer.on_tournament_summary(s),
+                &mut |s| {
+                    saw_summary_file = true;
+                    observer.on_tournament_summary(s);
+                },
                 &mut |entry_name, e| {
                     let (_, msg) = report_archive_entry_err(
                         observer,
-                        file_path,
+                        display_label,
                         entry_name,
                         "Ошибка в записи архива",
                         e,
@@ -1334,7 +1428,10 @@ fn process_non_external_file_in_worker(
             split_hands_and_summaries_stream(
                 gz,
                 |h| sink.push_raw_hand_with_hint(&h, file_hint),
-                |s| observer.on_tournament_summary(s),
+                |s| {
+                    saw_summary_file = true;
+                    observer.on_tournament_summary(s);
+                },
             )
         }
     } else if file_size <= SMALL_TEXT_FILE_BYTES {
@@ -1348,7 +1445,10 @@ fn process_non_external_file_in_worker(
         let r = split_hands_and_summaries_stream(
             Cursor::new(read_buf.as_slice()),
             |h| sink.push_raw_hand_with_hint(&h, file_hint),
-            |s| observer.on_tournament_summary(s),
+            |s| {
+                saw_summary_file = true;
+                observer.on_tournament_summary(s);
+            },
         );
         if read_buf.capacity() > MAX_RETAINED_READ_BUF_BYTES {
             read_buf.clear();
@@ -1367,14 +1467,18 @@ fn process_non_external_file_in_worker(
         split_hands_and_summaries_stream(
             BufReader::with_capacity(1024 * 1024, reader),
             |h| sink.push_raw_hand_with_hint(&h, file_hint),
-            |s| observer.on_tournament_summary(s),
+            |s| {
+                saw_summary_file = true;
+                observer.on_tournament_summary(s);
+            },
         )
     };
 
+    let had_entry_errors = !entry_errors.is_empty();
     for (entry_name, msg) in entry_errors {
         sink.push_quarantine(
             "archive".to_string(),
-            format!("{}::{entry_name}", file_path.display()),
+            format!("{display_label}::{entry_name}"),
             QuarantineReason::ParseError(msg),
         );
     }
@@ -1387,7 +1491,7 @@ fn process_non_external_file_in_worker(
         }
     }
 
-    res.map(|_| ())
+    res.map(|raw_hands| (raw_hands, saw_summary_file, had_entry_errors))
 }
 
 /// Process a single large non-RAR file (e.g. an 8 GB `.txt`, 2 GB `.zip`, or solid `.7z`) by
@@ -1496,9 +1600,10 @@ fn process_single_large_file_parallel(
             },
             &mut |s| observer.on_tournament_summary(s),
             &mut |entry_name, e| {
+                let clean_fp = strip_windows_unc_prefix_str(&file_path.display().to_string());
                 let (source, msg) = report_archive_entry_err(
                     observer,
-                    file_path,
+                    &clean_fp,
                     entry_name,
                     "Ошибка в записи архива",
                     e,
@@ -1535,9 +1640,10 @@ fn process_single_large_file_parallel(
             },
             &mut |s| observer.on_tournament_summary(s),
             &mut |entry_name, e| {
+                let clean_fp = strip_windows_unc_prefix_str(&file_path.display().to_string());
                 let (source, msg) = report_archive_entry_err(
                     observer,
-                    file_path,
+                    &clean_fp,
                     entry_name,
                     "Ошибка в записи 7z-архива",
                     e,
@@ -1576,9 +1682,10 @@ fn process_single_large_file_parallel(
                 },
                 &mut |s| observer.on_tournament_summary(s),
                 &mut |entry_name, e| {
+                    let clean_fp = strip_windows_unc_prefix_str(&file_path.display().to_string());
                     let (source, msg) = report_archive_entry_err(
                         observer,
-                        file_path,
+                        &clean_fp,
                         entry_name,
                         "Ошибка в записи архива",
                         e,
@@ -1632,6 +1739,8 @@ fn process_single_large_file_parallel(
 /// files!), fanning out across `sub_threads` workers when multiple inner files are present.
 #[allow(clippy::too_many_arguments)]
 fn process_extracted_archive_files(
+    archive_label: &str,
+    extract_root: &Path,
     inner_files: &[(PathBuf, u64)],
     inner_bytes_total: u64,
     archive_file_size: u64,
@@ -1688,14 +1797,30 @@ fn process_extracted_archive_files(
                 .and_then(|n| n.to_str())
                 .unwrap_or("")
                 .to_ascii_lowercase();
+            let entry_label = format_archive_entry_display(p, Some((archive_label, extract_root)));
             if is_external_archive_name(&lower) {
-                match extract_external_archive_to_dir(p, extract_base_dir, Some(cancel.as_ref())) {
+                let nested_res =
+                    extract_external_archive_to_dir(p, extract_base_dir, Some(cancel.as_ref()));
+                if let Ok(nested) = &nested_res {
+                    for name in nested.failed_entries() {
+                        observer.on_entry_error(
+                            &entry_label,
+                            &format!("{name}: entry failed to extract (damaged archive entry)"),
+                        );
+                        observer.on_archive_entry_failed(&format!(
+                            "Ошибка в записи архива {name}: entry failed to extract (damaged archive entry)"
+                        ));
+                    }
+                }
+                match nested_res {
                     Ok(nested) => match discover_import_files_cancellable(
                         &[nested.path().to_path_buf()],
                         Some(cancel.as_ref()),
                     ) {
                         Ok((nf, nb)) => {
                             if let Err(e) = process_extracted_archive_files(
+                                &entry_label,
+                                nested.path(),
                                 &nf,
                                 nb,
                                 credit,
@@ -1716,20 +1841,20 @@ fn process_extracted_archive_files(
                                 if e.kind() == io::ErrorKind::Interrupted && cancel.load(Ordering::Relaxed) {
                                     return Err(e);
                                 }
-                                let msg = format!("Ошибка обработки вложенного архива {}: {e}", p.display());
+                                let msg = format!("Ошибка обработки вложенного архива {entry_label}: {e}");
                                 observer.on_warning(msg.clone());
-                                observer.on_entry_error(&p.display().to_string(), &msg);
-                                sink.push_quarantine("archive".into(), p.display().to_string(), QuarantineReason::ParseError(msg));
+                                observer.on_entry_error(&entry_label, &msg);
+                                sink.push_quarantine("archive".into(), entry_label.clone(), QuarantineReason::ParseError(msg));
                             }
                         }
                         Err(e) => {
                             if e.kind() == io::ErrorKind::Interrupted && cancel.load(Ordering::Relaxed) {
                                 return Err(e);
                             }
-                            let msg = format!("Ошибка обхода вложенного архива {}: {e}", p.display());
+                            let msg = format!("Ошибка обхода вложенного архива {entry_label}: {e}");
                             observer.on_warning(msg.clone());
-                            observer.on_entry_error(&p.display().to_string(), &msg);
-                            sink.push_quarantine("archive".into(), p.display().to_string(), QuarantineReason::ParseError(msg));
+                            observer.on_entry_error(&entry_label, &msg);
+                            sink.push_quarantine("archive".into(), entry_label.clone(), QuarantineReason::ParseError(msg));
                         }
                     },
                     Err(e) => {
@@ -1737,17 +1862,17 @@ fn process_extracted_archive_files(
                             return Err(e);
                         }
                         let msg = format!(
-                            "Не удалось распаковать вложенный архив {}: {e}",
-                            p.file_name().and_then(|n| n.to_str()).unwrap_or("")
+                            "Не удалось распаковать вложенный архив {entry_label}: {e}"
                         );
                         observer.on_warning(msg.clone());
-                        observer.on_entry_error(&p.display().to_string(), &msg);
-                        sink.push_quarantine("archive".into(), p.display().to_string(), QuarantineReason::ParseError(msg));
+                        observer.on_entry_error(&entry_label, &msg);
+                        sink.push_quarantine("archive".into(), entry_label.clone(), QuarantineReason::ParseError(msg));
                     }
                 }
             } else {
                 let res = process_non_external_file_in_worker(
                     p,
+                    &entry_label,
                     *sz,
                     credit,
                     &mut read_buf,
@@ -1763,12 +1888,19 @@ fn process_extracted_archive_files(
                         return Err(e);
                     }
                     let msg = format!(
-                        "Не удалось прочитать файл внутри архива {}: {e}",
-                        p.file_name().and_then(|n| n.to_str()).unwrap_or("")
+                        "Не удалось прочитать файл внутри архива {entry_label}: {e}"
                     );
                     observer.on_warning(msg.clone());
-                    observer.on_entry_error(&p.display().to_string(), &msg);
-                    sink.push_quarantine("archive".into(), p.display().to_string(), QuarantineReason::ParseError(msg));
+                    observer.on_entry_error(&entry_label, &msg);
+                    sink.push_quarantine("archive".into(), entry_label.clone(), QuarantineReason::ParseError(msg));
+                } else if let Ok((0, false, false)) = res {
+                    if *sz > 0 && !cancel.load(Ordering::Relaxed) {
+                        let size_kb = (*sz + 1023) / 1024;
+                        let msg = format!(
+                            "В непустом файле внутри архива «{entry_label}» ({size_kb} КБ) не распознано ни одной раздачи: формат не поддерживается или нет поддерживаемых раздач."
+                        );
+                        observer.on_warning(msg);
+                    }
                 }
             }
             credited.fetch_add(credit, Ordering::Relaxed);
@@ -1811,18 +1943,33 @@ fn process_extracted_archive_files(
                             .and_then(|n| n.to_str())
                             .unwrap_or("")
                             .to_ascii_lowercase();
+                        let entry_label = format_archive_entry_display(p, Some((archive_label, extract_root)));
                         if is_external_archive_name(&lower) {
-                            match extract_external_archive_to_dir(
+                            let nested_res = extract_external_archive_to_dir(
                                 p,
                                 extract_base_dir,
                                 Some(cancel.as_ref()),
-                            ) {
+                            );
+                            if let Ok(nested) = &nested_res {
+                                for name in nested.failed_entries() {
+                                    observer.on_entry_error(
+                                        &entry_label,
+                                        &format!("{name}: entry failed to extract (damaged archive entry)"),
+                                    );
+                                    observer.on_archive_entry_failed(&format!(
+                                        "Ошибка в записи архива {name}: entry failed to extract (damaged archive entry)"
+                                    ));
+                                }
+                            }
+                            match nested_res {
                                 Ok(nested) => match discover_import_files_cancellable(
                                     &[nested.path().to_path_buf()],
                                     Some(cancel.as_ref()),
                                 ) {
                                     Ok((nf, nb)) => {
                                         if let Err(e) = process_extracted_archive_files(
+                                            &entry_label,
+                                            nested.path(),
                                             &nf,
                                             nb,
                                             credit,
@@ -1846,14 +1993,13 @@ fn process_extracted_archive_files(
                                                 return Err(e);
                                             }
                                             let msg = format!(
-                                                "Ошибка обработки вложенного архива {}: {e}",
-                                                p.display()
+                                                "Ошибка обработки вложенного архива {entry_label}: {e}"
                                             );
                                             observer.on_warning(msg.clone());
-                                            observer.on_entry_error(&p.display().to_string(), &msg);
+                                            observer.on_entry_error(&entry_label, &msg);
                                             sink.push_quarantine(
                                                 "archive".into(),
-                                                p.display().to_string(),
+                                                entry_label.clone(),
                                                 QuarantineReason::ParseError(msg),
                                             );
                                         }
@@ -1865,14 +2011,13 @@ fn process_extracted_archive_files(
                                             return Err(e);
                                         }
                                         let msg = format!(
-                                            "Ошибка обхода вложенного архива {}: {e}",
-                                            p.display()
+                                            "Ошибка обхода вложенного архива {entry_label}: {e}"
                                         );
                                         observer.on_warning(msg.clone());
-                                        observer.on_entry_error(&p.display().to_string(), &msg);
+                                        observer.on_entry_error(&entry_label, &msg);
                                         sink.push_quarantine(
                                             "archive".into(),
-                                            p.display().to_string(),
+                                            entry_label.clone(),
                                             QuarantineReason::ParseError(msg),
                                         );
                                     }
@@ -1884,46 +2029,56 @@ fn process_extracted_archive_files(
                                         return Err(e);
                                     }
                                     let msg = format!(
-                                        "Не удалось распаковать вложенный архив {}: {e}",
-                                        p.file_name().and_then(|n| n.to_str()).unwrap_or("")
+                                        "Не удалось распаковать вложенный архив {entry_label}: {e}"
                                     );
                                     observer.on_warning(msg.clone());
-                                    observer.on_entry_error(&p.display().to_string(), &msg);
+                                    observer.on_entry_error(&entry_label, &msg);
                                     sink.push_quarantine(
                                         "archive".into(),
-                                        p.display().to_string(),
+                                        entry_label.clone(),
                                         QuarantineReason::ParseError(msg),
                                     );
                                 }
                             }
-                        } else if let Err(e) = process_non_external_file_in_worker(
-                            p,
-                            sz,
-                            credit,
-                            &mut read_buf,
-                            extract_base_dir,
-                            active_7z_decoders,
-                            bytes_read_counter,
-                            cancel,
-                            observer,
-                            &mut sink,
-                        ) {
-                            if e.kind() == io::ErrorKind::Interrupted
-                                && cancel.load(Ordering::Relaxed)
-                            {
-                                return Err(e);
+                        } else {
+                            let res = process_non_external_file_in_worker(
+                                p,
+                                &entry_label,
+                                sz,
+                                credit,
+                                &mut read_buf,
+                                extract_base_dir,
+                                active_7z_decoders,
+                                bytes_read_counter,
+                                cancel,
+                                observer,
+                                &mut sink,
+                            );
+                            if let Err(e) = res {
+                                if e.kind() == io::ErrorKind::Interrupted
+                                    && cancel.load(Ordering::Relaxed)
+                                {
+                                    return Err(e);
+                                }
+                                let msg = format!(
+                                    "Не удалось прочитать файл внутри архива {entry_label}: {e}"
+                                );
+                                observer.on_warning(msg.clone());
+                                observer.on_entry_error(&entry_label, &msg);
+                                sink.push_quarantine(
+                                    "archive".into(),
+                                    entry_label.clone(),
+                                    QuarantineReason::ParseError(msg),
+                                );
+                            } else if let Ok((0, false, false)) = res {
+                                if sz > 0 && !cancel.load(Ordering::Relaxed) {
+                                    let size_kb = (sz + 1023) / 1024;
+                                    let msg = format!(
+                                        "В непустом файле внутри архива «{entry_label}» ({size_kb} КБ) не распознано ни одной раздачи: формат не поддерживается или нет поддерживаемых раздач."
+                                    );
+                                    observer.on_warning(msg);
+                                }
                             }
-                            let msg = format!(
-                                "Не удалось прочитать файл внутри архива {}: {e}",
-                                p.file_name().and_then(|n| n.to_str()).unwrap_or("")
-                            );
-                            observer.on_warning(msg.clone());
-                            observer.on_entry_error(&p.display().to_string(), &msg);
-                            sink.push_quarantine(
-                                "archive".into(),
-                                p.display().to_string(),
-                                QuarantineReason::ParseError(msg),
-                            );
                         }
                         credited.fetch_add(credit, Ordering::Relaxed);
                     }
@@ -2115,6 +2270,11 @@ where
         &StreamProgress,
     ) -> anyhow::Result<()>,
 {
+    let tracked_obs = TrackingObserver {
+        inner: observer,
+        saw_summary: AtomicBool::new(false),
+    };
+    let observer: &dyn ImportLiveObserver = &tracked_obs;
     observer.on_phase("scanning", None);
     let (mut files, bytes_total) = match discover_import_files_cancellable(paths, Some(cancel.as_ref())) {
         Ok(v) => v,
@@ -2152,6 +2312,7 @@ where
     let active_extractions = Arc::new(AtomicUsize::new(0));
     let active_7z_decoders = Arc::new(AtomicUsize::new(0));
     let fatal_err: Arc<Mutex<Option<anyhow::Error>>> = Arc::new(Mutex::new(None));
+    let unrecognized_files: Arc<Mutex<Vec<(String, u64)>>> = Arc::new(Mutex::new(Vec::new()));
     let fd_counter = fast_deduped_counter.unwrap_or_else(|| Arc::new(AtomicU64::new(0)));
     let fd_rooms: Arc<Mutex<BTreeSet<String>>> = Arc::new(Mutex::new(BTreeSet::new()));
 
@@ -2264,6 +2425,7 @@ where
                 let active_ext_w = active_extractions.clone();
                 let active_7z_w = active_7z_decoders.clone();
                 let fatal_w = fatal_err.clone();
+                let unrec_w = unrecognized_files.clone();
 
                 spawn_worker_scoped(s, &format!("pd-imp-w{wi}"), move || {
                     let mut read_buf = Vec::with_capacity(256 * 1024);
@@ -2345,6 +2507,15 @@ where
 
                             match extract_res {
                                 Ok(extracted) => {
+                                    for name in extracted.failed_entries() {
+                                        observer.on_entry_error(
+                                            &clean_name,
+                                            &format!("{name}: entry failed to extract (damaged archive entry)"),
+                                        );
+                                        observer.on_archive_entry_failed(&format!(
+                                            "Ошибка в записи архива {name}: entry failed to extract (damaged archive entry)"
+                                        ));
+                                    }
                                     match discover_import_files_cancellable(
                                         &[extracted.path().to_path_buf()],
                                         Some(cancel_w.as_ref()),
@@ -2368,7 +2539,13 @@ where
                                                 } else {
                                                     1
                                                 };
+                                                let arch_name = file_path
+                                                    .file_name()
+                                                    .and_then(|n| n.to_str())
+                                                    .unwrap_or(&clean_name);
                                                 if let Err(e) = process_extracted_archive_files(
+                                                    arch_name,
+                                                    extracted.path(),
                                                     &inner_files,
                                                     inner_bytes,
                                                     file_size,
@@ -2450,6 +2627,7 @@ where
                                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                                     process_non_external_file_in_worker(
                                         file_path,
+                                        &clean_name,
                                         file_size,
                                         file_size,
                                         &mut read_buf,
@@ -2470,35 +2648,49 @@ where
                                         ),
                                     ))
                                 });
-                            if let Err(e) = file_res {
-                                if e.kind() == io::ErrorKind::Interrupted
-                                    && cancel_w.load(Ordering::Relaxed)
-                                {
-                                    break;
-                                }
-                                let msg = format!(
-                                    "Не удалось прочитать файл {}: {e}",
-                                    file_path
-                                        .file_name()
-                                        .and_then(|n| n.to_str())
-                                        .unwrap_or(&clean_name)
-                                );
-                                if files_ref.len() == 1 {
-                                    if let Ok(mut g) = fatal_w.lock() {
-                                        if g.is_none() {
-                                            *g = Some(anyhow::anyhow!("{msg}"));
+                            match file_res {
+                                Ok((raw_hands, saw_summary_file, had_entry_errors)) => {
+                                    if !cancel_w.load(Ordering::Relaxed)
+                                        && file_size > 0
+                                        && raw_hands == 0
+                                        && !saw_summary_file
+                                        && !had_entry_errors
+                                    {
+                                        if let Ok(mut g) = unrec_w.lock() {
+                                            g.push((clean_name.clone(), file_size));
                                         }
                                     }
-                                    cancel_w.store(true, Ordering::Relaxed);
-                                    break;
                                 }
-                                observer.on_warning(msg.clone());
-                                observer.on_entry_error(&clean_name, &msg);
-                                sink.push_quarantine(
-                                    "file".to_string(),
-                                    clean_name.clone(),
-                                    QuarantineReason::ParseError(msg),
-                                );
+                                Err(e) => {
+                                    if e.kind() == io::ErrorKind::Interrupted
+                                        && cancel_w.load(Ordering::Relaxed)
+                                    {
+                                        break;
+                                    }
+                                    let msg = format!(
+                                        "Не удалось прочитать файл {}: {e}",
+                                        file_path
+                                            .file_name()
+                                            .and_then(|n| n.to_str())
+                                            .unwrap_or(&clean_name)
+                                    );
+                                    if files_ref.len() == 1 {
+                                        if let Ok(mut g) = fatal_w.lock() {
+                                            if g.is_none() {
+                                                *g = Some(anyhow::anyhow!("{msg}"));
+                                            }
+                                        }
+                                        cancel_w.store(true, Ordering::Relaxed);
+                                        break;
+                                    }
+                                    observer.on_warning(msg.clone());
+                                    observer.on_entry_error(&clean_name, &msg);
+                                    sink.push_quarantine(
+                                        "file".to_string(),
+                                        clean_name.clone(),
+                                        QuarantineReason::ParseError(msg),
+                                    );
+                                }
                             }
                         }
 
@@ -2581,16 +2773,50 @@ where
         on_file_progress(&progress);
     }
     let total_fd = fd_counter.load(Ordering::Relaxed);
-    if !cancelled && total_hands_emitted == 0 && total_fd == 0 && files_total > 0 && bytes_total > 0 {
+    let saw_summary = tracked_obs.saw_summary.load(Ordering::Relaxed);
+    let unrec_list = unrecognized_files
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    if !cancelled
+        && total_hands_emitted == 0
+        && total_fd == 0
+        && !saw_summary
+        && files_total > 0
+        && bytes_total > 0
+    {
         let first_name = files
             .first()
             .and_then(|(p, _)| p.file_name())
             .and_then(|n| n.to_str())
             .unwrap_or("file");
         let size_kb = (bytes_total + 1023) / 1024;
-        observer.on_warning(format!(
+        let msg = format!(
             "В {files_total} непустых файлах ({size_kb} КБ, например «{first_name}») не распознано ни одной раздачи: формат истории рук не поддерживается либо файлы не содержат раздач (например, summary турнира)."
-        ));
+        );
+        observer.on_warning(msg.clone());
+        observer.on_no_hands_recognised(&msg);
+    } else if !cancelled && !unrec_list.is_empty() {
+        let sample_names: Vec<String> = unrec_list
+            .iter()
+            .take(3)
+            .map(|(p, _)| {
+                Path::new(p)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(p.as_str())
+                    .to_string()
+            })
+            .collect();
+        let unrec_bytes: u64 = unrec_list.iter().map(|(_, sz)| *sz).sum();
+        let size_kb = (unrec_bytes + 1023) / 1024;
+        let msg = format!(
+            "Частичный пропуск при смешанном импорте: в {} из {} непустых файлов ({size_kb} КБ: {}) не распознано ни одной раздачи.",
+            unrec_list.len(),
+            files_total,
+            sample_names.join(", ")
+        );
+        observer.on_warning(msg);
     }
     let rooms_vec = fd_rooms
         .lock()
@@ -2794,10 +3020,10 @@ impl ImportJobHandle {
 
             let live_fd = self.fast_deduped.load(Ordering::Relaxed);
             dto.hands_deduped = dto.hands_deduped.saturating_add(live_fd);
-            let flushed_done = dto.hands_parsed + dto.hands_quarantined + live_fd;
-            let live_done = self.live_hands.load(Ordering::Relaxed);
-            let total_done = live_done.max(flushed_done);
-            dto.hands_parsed = total_done.saturating_sub(dto.hands_quarantined);
+            let flushed_parsed = dto.hands_parsed.saturating_add(live_fd);
+            let live_parsed = self.live_hands.load(Ordering::Relaxed);
+            dto.hands_parsed = flushed_parsed.max(live_parsed);
+            let total_done = dto.hands_parsed.saturating_add(dto.hands_quarantined);
             dto.hands_per_sec = if elapsed > 0.05 {
                 total_done as f64 / elapsed
             } else {
@@ -2905,7 +3131,11 @@ impl ImportJobHandle {
                 dto.bytes_read = dto.bytes_total;
                 dto.files_done = dto.files_total;
                 dto.current_file = None;
-                if dto.files_total > 0 && total_done == 0 && dto.warnings.is_empty() {
+                if dto.files_total > 0
+                    && total_done == 0
+                    && dto.summaries_imported == 0
+                    && dto.warnings.is_empty()
+                {
                     dto.warnings.push(
                         "В выбранных файлах не найдено распознанных раздач.".to_string(),
                     );
@@ -2949,6 +3179,10 @@ impl ImportLiveObserver for ImportJobHandle {
 
     fn on_warning(&self, msg: String) {
         self.add_warning(msg);
+    }
+
+    fn on_archive_entry_failed(&self, msg: &str) {
+        self.add_warning(msg.to_string());
     }
 }
 
@@ -3045,7 +3279,7 @@ impl ImportJobManager {
     pub fn cancel_all(&self) {
         if let Ok(map) = self.jobs.read() {
             for h in map.values() {
-                h.cancel.store(true, Ordering::Relaxed);
+                h.cancel.store(true, Ordering::Release);
             }
         }
     }
@@ -3387,6 +3621,133 @@ Board [2s 7c Jd 4h 9c]
         assert_eq!(h_gg_b.buyin_cents, 5000);
         let h_ps_b = d2.get_hand_by_uid(2).unwrap().unwrap().hand;
         assert_eq!(h_ps_b.format, GameFormat::BlastSpin as u8);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v5119_wpn_pt4_summary_enriches_hands_in_both_orders_and_on_reimport() {
+        let dir = std::env::temp_dir().join(format!(
+            "pd_v5119_wpn_pt4_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let hh_dir = dir.join("hh");
+        let sum_dir = dir.join("sum");
+        let db_a = dir.join("a.pddb");
+        let db_b = dir.join("b.pddb");
+        fs::create_dir_all(&hh_dir).unwrap();
+        fs::create_dir_all(&sum_dir).unwrap();
+
+        let wpn_hh = "\
+Winning Poker Network Hand #2743443319:  Tournament #34478243, Hold'em No Limit - Level XI (1000/2000 - Ante 250) - 2026/12/03 22:10:00 UTC
+Table '34478243 1' 8-max Seat #1 is the button
+Seat 1: Hero (50000 in chips)
+Seat 2: Villain (50000 in chips)
+Hero: posts the ante 250
+Villain: posts the ante 250
+Hero: posts small blind 1000
+Villain: posts big blind 2000
+*** HOLE CARDS ***
+Dealt to Hero [As Kd]
+Hero: folds
+Uncalled bet (1000) returned to Villain
+Villain collected 2500 from pot
+*** SUMMARY ***
+Total pot 2500 | Rake 0
+Seat 1: Hero (small blind) folded before Flop
+Seat 2: Villain (big blind) collected (2500)
+";
+        let pt4_sum = "\
+PokerTracker 4 Tournament Summary
+Site: Winning Poker Network
+Game: Holdem
+Tournament #: 34478243
+Started: 2026/12/03 22:00:00
+Buyin: $60.00
+Fee: $6.00
+Prize Pool: $30000.00
+Table Type: MTT (8 max) BOUNTY
+Tourney Type: No Limit
+Players: 500
+Place: 1, Player: Villain, Won: $5000.00, Bounty: $500.00,
+";
+        fs::write(hh_dir.join("wpn.txt"), wpn_hh).unwrap();
+        // Also place a duplicate copy of the WPN HH inside `sum_dir` to reproduce real Issue #14 re-import.
+        fs::write(sum_dir.join("wpn.txt"), wpn_hh).unwrap();
+        fs::write(sum_dir.join("T#34478243 - $60+$6 - 20260312 - Summary.txt"), pt4_sum).unwrap();
+
+        let run_import = |db: &mut pd_storage::Database, path: &Path| -> (usize, u64) {
+            let obs = NoopObserver;
+            let collector = SummaryCollector::new(&obs);
+            let known = db.get_tournament_summaries_map().unwrap_or_default();
+            let dedup = Arc::new(db.prepare_dedup_prefilter().unwrap());
+            let cancel = Arc::new(AtomicBool::new(false));
+            let bytes = Arc::new(AtomicU64::new(0));
+            let upload_id = db
+                .begin_streaming_upload(
+                    &path.display().to_string(),
+                    pd_storage::IngestOptions {
+                        store_raw_text: true,
+                    },
+                )
+                .unwrap();
+            let (cancelled, fast_deduped, _) = stream_process_paths_with_dedup_in_dir(
+                &[path.to_path_buf()],
+                true,
+                2,
+                None,
+                cancel,
+                bytes,
+                None,
+                None,
+                Some(dedup),
+                &collector,
+                |_| {},
+                |mut hands, q, _| {
+                    enrich_chunk_from_summaries(&mut hands, &known);
+                    let prep = db.prepare_upload_chunk(upload_id, hands, q)?;
+                    let built = prep.build_segment()?;
+                    db.commit_prepared_chunk(built)?;
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert!(!cancelled);
+            let sums = collector.take_summaries();
+            let (saved, _) = finalize_import_summaries(db, sums).unwrap();
+            db.finish_streaming_upload(upload_id).unwrap();
+            (saved, fast_deduped)
+        };
+
+        // 1. HH first -> then re-import folder containing duplicate HH + PT4 Summary
+        let mut d1 = pd_storage::Database::open_or_create(&db_a).unwrap();
+        assert_eq!(run_import(&mut d1, &hh_dir), (0, 0));
+        let h_before = d1.get_hand_by_uid(1).unwrap().unwrap().hand;
+        assert_eq!(h_before.format, GameFormat::Mtt as u8);
+        assert!(!h_before.buyin_is_known());
+
+        assert_eq!(run_import(&mut d1, &sum_dir), (1, 1));
+        assert!(d1.list_quarantine(None, 10, 0).unwrap().is_empty());
+        assert_eq!(d1.stats_summary().unwrap().total_hands, 1);
+        let h_after = d1.get_hand_by_uid(1).unwrap().unwrap().hand;
+        assert_eq!(h_after.format, GameFormat::Pko as u8);
+        assert_ne!(h_after.flags & hand_flags::HAS_PKO, 0);
+        assert!(h_after.buyin_is_known());
+        assert_eq!(h_after.buyin_cents, 6600);
+        assert_eq!(h_after.buyin_currency, pd_model::Currency::Usd as u8);
+
+        // 2. Summary folder (with HH) fresh import -> already enriched immediately
+        let mut d2 = pd_storage::Database::open_or_create(&db_b).unwrap();
+        assert_eq!(run_import(&mut d2, &sum_dir), (1, 0));
+        assert_eq!(run_import(&mut d2, &hh_dir), (0, 1));
+        let h_b = d2.get_hand_by_uid(1).unwrap().unwrap().hand;
+        assert_eq!(h_b.format, GameFormat::Pko as u8);
+        assert_ne!(h_b.flags & hand_flags::HAS_PKO, 0);
+        assert!(h_b.buyin_is_known());
+        assert_eq!(h_b.buyin_cents, 6600);
 
         let _ = fs::remove_dir_all(&dir);
     }

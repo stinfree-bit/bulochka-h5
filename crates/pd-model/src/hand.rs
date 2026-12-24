@@ -44,6 +44,8 @@ pub enum Position {
     Hj = 7,
     Co = 8,
     Btn = 9,
+    // Note: bit 10 in `pd_stats::pos_bit` is reserved for `STRADDLE_POS_BIT`.
+    Ep = 11,
 }
 
 impl Position {
@@ -58,6 +60,7 @@ impl Position {
             7 => Self::Hj,
             8 => Self::Co,
             9 => Self::Btn,
+            11 => Self::Ep,
             _ => Self::Unknown,
         }
     }
@@ -67,9 +70,10 @@ impl Position {
             Self::Unknown => "UNK",
             Self::Sb => "SB",
             Self::Bb => "BB",
-            Self::Utg => "UTG",
-            Self::Utg1 => "UTG+1",
-            Self::Utg2 => "UTG+2",
+            Self::Ep => "EP",
+            Self::Utg => "EP1",
+            Self::Utg1 => "EP2",
+            Self::Utg2 => "MP",
             Self::Lj => "LJ",
             Self::Hj => "HJ",
             Self::Co => "CO",
@@ -94,6 +98,8 @@ pub mod hand_flags {
     pub const FIXED_SHORT_BB: u32 = 1 << 11;
     pub const HAS_TIMINGS: u32 = 1 << 12;
     pub const BUYIN_KNOWN: u32 = 1 << 13;
+    pub const ALLIN_EV_CONFLICTING_POT: u32 = 1 << 14;
+    pub const ALLIN_EV_TOO_MANY_PLAYERS: u32 = 1 << 15;
 }
 
 /// Seat/PlayerHand position & quick-filter bitflags (`u64`).
@@ -134,7 +140,13 @@ pub mod pf_flags {
     pub const HAS_HOLE_CARDS: u64 = 1 << 33;
     pub const IS_HERO: u64 = 1 << 34;
     pub const POSTED_STRADDLE: u64 = 1 << 35;
+    /// Set by FFI iterators when EV backfill overlays are still pending and numeric EV is redacted.
+    pub const EV_PENDING: u64 = 1 << 36;
 }
+
+/// Sentinel stored in [`crate::PlayerHandRec::ev_net_units`] by FFI raw iterators when EV
+/// backfill overlays are still pending (`R15-P2-02`).
+pub const EV_NET_UNITS_PENDING: Units = i64::MIN;
 
 /// Seat data emitted by a room parser.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -207,6 +219,9 @@ pub struct HandAccounting {
     pub splash_dropped_units: Units,
     pub jackpot_units: Units,
     pub cashout_fee_units: Units,
+    /// Optional per-layer net breakdown declared in summary when fees exist and layers match.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub declared_net_layers: Vec<Units>,
     /// `total_put_in + splash_dropped - total_returned - total_collected - rake - splash_fee - jackpot - cashout_fee`.
     /// Must be `0` (or within tiny room rounding tolerance) for a clean hand.
     pub imbalance_units: Units,

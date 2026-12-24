@@ -28,6 +28,8 @@ import type {
   BulochkaStatusDto,
   EvaluatedCellDto,
   FilterSpec,
+  HandBookmarkDto,
+  HandBookmarkFolderDto,
   OpenHandFn,
   PopupCellLayout,
   PopupConflictPolicy,
@@ -84,12 +86,21 @@ interface PopupsViewProps {
   bulochkaStatus?: BulochkaStatusDto | null;
   subjectLabel?: string;
   onSendHandsToVychitka?: (handUids: number[], spotLabel: string) => void;
+  onOpenExport?: (preset: import('../api/types').ExportModalPreset) => void;
   onOpenStudySet?: (setId: string, mode: StudySetMode) => void;
   onCatalogChanged?: () => void;
   onSizingChanged?: () => void;
   onOpenSettings?: () => void;
   onOpenDatabase?: () => void;
   onOpenHand: OpenHandFn;
+  starredMap?: Map<number, HandBookmarkDto>;
+  starredFolders?: HandBookmarkFolderDto[];
+  onToggleStar?: (handUid: number, targetPlayerId?: number | null) => Promise<void> | void;
+  onAssignStarFolder?: (
+    handUid: number,
+    folderId: number | null,
+    targetPlayerId?: number | null
+  ) => Promise<void> | void;
   onActivePopupChanged?: (popupId: number | null) => void;
   onActivePageChanged?: (pageId: string | null) => void;
   onNotify: (tone: 'info' | 'good' | 'bad', msg: string) => void;
@@ -251,7 +262,8 @@ function formatStatDisplay(raw: string | null | undefined, decimals: PopupDecima
       const signPrefix = decMatch[1] ?? '';
       const num = Number(`${signPrefix === '−' ? '-' : signPrefix}${decMatch[2]}`);
       if (Number.isFinite(num)) {
-        const rounded = Math.round(num);
+        const rawRounded = num < 0 ? -Math.round(Math.abs(num)) : Math.round(num);
+        const rounded = Object.is(rawRounded, -0) ? 0 : rawRounded;
         if (rounded === 0) return '0';
         const absStr = Math.abs(rounded) >= 1000 ? fmtInt(Math.abs(rounded)) : String(Math.abs(rounded));
         if (rounded < 0) return `−${absStr}`;
@@ -1506,12 +1518,17 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
   bulochkaStatus,
   subjectLabel,
   onSendHandsToVychitka,
+  onOpenExport,
   onOpenStudySet,
   onCatalogChanged,
   onSizingChanged,
   onOpenSettings,
   onOpenDatabase,
   onOpenHand,
+  starredMap,
+  starredFolders = [],
+  onToggleStar,
+  onAssignStarFolder,
   onActivePopupChanged,
   onActivePageChanged,
   onNotify,
@@ -1720,6 +1737,12 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
   onActivePopupChangedRef.current = onActivePopupChanged;
   const onActivePageChangedRef = useRef(onActivePageChanged);
   onActivePageChangedRef.current = onActivePageChanged;
+  const onConsumedSelectPopupIdRef = useRef(onConsumedSelectPopupId);
+  onConsumedSelectPopupIdRef.current = onConsumedSelectPopupId;
+  const popupsRevRef = useRef(popupsRev);
+  popupsRevRef.current = popupsRev;
+  const lastLoadedPopupsRevRef = useRef<number | null>(null);
+  const authFailedRef = useRef(false);
 
   // Register coordinated LIFO Escape handler for inspected stat modal (AnchoredPopover handles toolbar popovers)
   useEffect(() => {
@@ -1774,8 +1797,11 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
   const loadPopupList = useCallback(
     async (selectId?: number, signal?: AbortSignal) => {
       try {
+        setPopupLoadError(null);
         const res = await api.listPopups(signal);
         if (signal?.aborted) return;
+        authFailedRef.current = false;
+        lastLoadedPopupsRevRef.current = popupsRevRef.current;
         setPopups(res.popups);
         if (selectId != null) {
           setActivePopupId(selectId);
@@ -1808,12 +1834,15 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
         }
       } catch (err: unknown) {
         if (signal?.aborted) return;
-        onNotifyRef.current(
-          'bad',
+        if (err instanceof ApiError && err.status === 401) {
+          authFailedRef.current = true;
+        }
+        const msg =
           err instanceof Error
             ? err.message
-            : trRef.current('Не удалось загрузить список попапов', 'Failed to load popups list')
-        );
+            : trRef.current('Не удалось загрузить список попапов', 'Failed to load popups list');
+        setPopupLoadError(msg);
+        onNotifyRef.current('bad', msg);
       } finally {
         if (!signal?.aborted) setPopupsLoaded(true);
       }
@@ -1822,13 +1851,18 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
   );
 
   useEffect(() => {
+    if (authFailedRef.current) return;
+    if (lastLoadedPopupsRevRef.current === popupsRev) return;
     const ac = new AbortController();
-    void loadPopupList(pendingSelectPopupId ?? undefined, ac.signal);
-    if (pendingSelectPopupId != null) {
-      onConsumedSelectPopupId?.();
-    }
+    void loadPopupList(undefined, ac.signal);
     return () => ac.abort();
-  }, [dbKey, popupsRev, pendingSelectPopupId, onConsumedSelectPopupId, loadPopupList]);
+  }, [popupsRev, loadPopupList]);
+
+  useEffect(() => {
+    if (pendingSelectPopupId == null) return;
+    setActivePopupId(pendingSelectPopupId);
+    onConsumedSelectPopupIdRef.current?.();
+  }, [pendingSelectPopupId]);
 
   const handleInstallStarter = async () => {
     setCreatingStarter(true);
@@ -2073,17 +2107,20 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
     return popups.filter((p) => displayPopupName(p.name).toLowerCase().includes(q));
   }, [popups, popupSearch]);
 
-  const quickJumpPages = useMemo(() => {
-    if (!popupDetail) return [];
+  const { quickJumpPages, quickJumpTotal } = useMemo(() => {
+    if (!popupDetail) return { quickJumpPages: [], quickJumpTotal: 0 };
     const q = pageSearch.trim().toLowerCase();
-    if (!q) return popupDetail.pages.slice(0, 40);
-    return popupDetail.pages
-      .filter(
-        (p) =>
-          cleanText(p.title).toLowerCase().includes(q) ||
-          cleanText(p.path).toLowerCase().includes(q)
-      )
-      .slice(0, 40);
+    const matched = !q
+      ? popupDetail.pages
+      : popupDetail.pages.filter(
+          (p) =>
+            cleanText(p.title).toLowerCase().includes(q) ||
+            cleanText(p.path).toLowerCase().includes(q)
+        );
+    return {
+      quickJumpPages: matched.slice(0, 40),
+      quickJumpTotal: matched.length,
+    };
   }, [popupDetail, pageSearch]);
 
   const rootTabPlacement: PopupTabsPlacement | 'none' = useMemo(() => {
@@ -2224,6 +2261,13 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
     async (targetId: number) => {
       try {
         await api.deletePopup(targetId);
+        try {
+          if (window.localStorage.getItem('h2n5:last-popup-id') === String(targetId)) {
+            window.localStorage.removeItem('h2n5:last-popup-id');
+          }
+        } catch {
+          // ignore storage error
+        }
         setConfirmDeletePopupId(null);
         setMoreMenuOpen(false);
         setPopupPickerOpen(false);
@@ -2407,8 +2451,9 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
       if (typeof zoomMode === 'number') {
         scale = zoomMode;
       } else if (zoomMode === 'fit-width') {
-        if (frameOuterW > 0 && availW > 0 && frameOuterW > availW) {
-          scale = Math.max(0.52, Math.min(1.0, Math.floor((availW / frameOuterW) * 1000) / 1000));
+        const rawW = frameOuterW > 0 && availW > 0 ? availW / frameOuterW : 1.0;
+        if (rawW < 0.995) {
+          scale = Math.max(0.52, Math.min(1.0, Math.floor(rawW * 1000) / 1000));
         }
       } else {
         // 'fit': fit BOTH width AND height into the popup viewport so 56×45 dashboards (TA_2026)
@@ -2416,7 +2461,7 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
         const sx = frameOuterW > 0 && availW > 0 ? availW / frameOuterW : 1.0;
         const sy = frameOuterH > 0 && availH > 0 ? availH / frameOuterH : 1.0;
         const raw = Math.min(1.0, sx, sy);
-        if (raw < 1.0) {
+        if (raw < 0.995) {
           scale = Math.max(0.52, Math.floor(raw * 1000) / 1000);
         }
       }
@@ -2436,7 +2481,7 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
         sizer.style.height = `${Math.ceil(frameOuterH * scale)}px`;
       }
       if (frame) {
-        frame.style.transform = Math.abs(scale - 1) < 0.001 ? 'none' : `scale(${scale})`;
+        frame.style.transform = Math.abs(scale - 1) < 0.005 ? 'none' : `scale(${scale})`;
       }
       const lbl = zoomLabelRef.current;
       if (lbl) {
@@ -2731,6 +2776,7 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
               visible={visible}
               mode={editorState.mode}
               popupId={editorState.popupId ?? null}
+              popups={popups}
               initialRaw={editorState.raw ?? null}
               initialTemplate={editorState.template ?? 'blocks'}
               catalog={catalog}
@@ -3024,6 +3070,17 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
                           <div className="pd-empty" style={{ padding: 10, fontSize: 12 }}>
                             {tr('Ничего не найдено', 'No tabs match')}
                           </div>
+                        ) : quickJumpTotal > quickJumpPages.length ? (
+                          <div
+                            className="faint"
+                            data-testid="pop-tabjump-truncated"
+                            style={{ padding: '6px 10px', fontSize: 11, borderTop: '1px solid var(--line)' }}
+                          >
+                            {tr(
+                              `Показано ${quickJumpPages.length} из ${quickJumpTotal} вкладок — уточните поиск`,
+                              `Showing ${quickJumpPages.length} of ${quickJumpTotal} tabs — refine search`
+                            )}
+                          </div>
                         ) : null}
                       </div>
                     </AnchoredPopover>
@@ -3241,19 +3298,6 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
                     <button
                       type="button"
                       className="pop-menu-item"
-                      disabled={openingEditor || activePopupId == null}
-                      onClick={() => {
-                        if (activePopupId != null) void openEditPopup(activePopupId);
-                      }}
-                    >
-                      <span className="pop-menu-item-left">
-                        <Pencil size={13} />
-                        {tr('Редактировать попап', 'Edit Popup')}
-                      </span>
-                    </button>
-                    <button
-                      type="button"
-                      className="pop-menu-item"
                       disabled={activePopupId == null}
                       onClick={() => {
                         if (activePopupId != null) void handleDuplicatePopup(activePopupId);
@@ -3328,19 +3372,6 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
                     <button
                       type="button"
                       className="pop-menu-item"
-                      onClick={() => {
-                        closeMoreMenu();
-                        setStatBuilderOpen(true);
-                      }}
-                    >
-                      <span className="pop-menu-item-left">
-                        <Plus size={13} />
-                        {tr('Новый стат…', 'New Stat…')}
-                      </span>
-                    </button>
-                    <button
-                      type="button"
-                      className="pop-menu-item"
                       disabled={exporting || activePopupId == null}
                       onClick={() => void handleExportXlsx()}
                     >
@@ -3394,7 +3425,9 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
                 </div>
               </div>
             </div>
-          ) : null}
+          ) : (
+            <div className="pop-toolbar" style={{ minHeight: 38, visibility: 'hidden' }} aria-hidden="true" />
+          )}
 
           {dbLoaded && totalHands === 0 && onOpenDatabase ? (
             <div
@@ -3504,9 +3537,14 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
                   );
                 })}
               </nav>
+            ) : !popupDetail && (activePopupSummary?.page_count ?? 0) > 1 ? (
+              <div className="pop-h2n-subbar root-bar" style={{ visibility: 'hidden' }} aria-hidden="true" />
             ) : null}
 
-            <div className="pop-h2n-body">
+            <div
+              key={!popupsLoaded ? 'pop-body-list-loading' : `pop-body-${rootTabPlacement}`}
+              className="pop-h2n-body"
+            >
               {popupDetail &&
                 subTabLevels.map((lvl, idx) => (
                   <nav
@@ -3539,11 +3577,27 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
                 }
               >
                 {!popupsLoaded ? (
-                  <div className="pd-empty" style={{ margin: 'auto' }}>
+                  <div key="pop-loading-list" className="pd-empty" style={{ margin: 'auto' }}>
                     {tr('Загрузка попапов...', 'Loading popups...')}
                   </div>
+                ) : popupLoadError && popups.length === 0 ? (
+                  <div key="pop-load-err" className="pop-canvas-empty">
+                    <div style={{ color: 'var(--a-allin)', fontSize: 13 }}>{popupLoadError}</div>
+                    <button
+                      type="button"
+                      className="pd-btn sm gold"
+                      onClick={() => {
+                        authFailedRef.current = false;
+                        setPopupLoadError(null);
+                        void loadPopupList();
+                      }}
+                    >
+                      <RotateCcw size={13} />
+                      {tr('Повторить', 'Retry')}
+                    </button>
+                  </div>
                 ) : popups.length === 0 ? (
-                  <div className="pop-canvas-empty">
+                  <div key="pop-no-popups" className="pop-canvas-empty">
                     <div className="pop-canvas-empty-icon">
                       <LayoutGrid size={22} />
                     </div>
@@ -3597,31 +3651,20 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
                       <button
                         type="button"
                         className="pd-btn ghost"
-                        onClick={() => openImportModal(Boolean(h2nConfigPath.trim()))}
+                        onClick={() => openImportModal(false)}
                       >
                         <FolderInput size={15} />
                         {tr('Подключить Hand2Note 3 Config', 'Connect Hand2Note 3 Config')}
                       </button>
                     </div>
                   </div>
-                ) : popupLoadError ? (
-                  <div className="pop-canvas-empty">
-                    <div style={{ color: 'var(--a-allin)', fontSize: 13 }}>{popupLoadError}</div>
-                    <button
-                      type="button"
-                      className="pd-btn sm gold"
-                      onClick={() => setLocalPopupRev((v) => v + 1)}
-                    >
-                      <RotateCcw size={13} />
-                      {tr('Повторить', 'Retry')}
-                    </button>
-                  </div>
                 ) : !activePage || !pageCanvas ? (
-                  <div className="pd-empty" style={{ margin: 'auto' }}>
+                  <div key="pop-loading-layout" className="pd-empty" style={{ margin: 'auto' }}>
                     {tr('Загрузка макета попапа...', 'Loading popup layout...')}
                   </div>
                 ) : (
                   <div
+                    key="pop-sheet-sizer"
                     ref={sheetSizerRef}
                     className="pop-sheet-sizer"
                     style={{
@@ -3755,10 +3798,15 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
                 wide={inspectorWide}
                 onToggleWide={toggleInspectorWide}
                 onSendHandsToVychitka={onSendHandsToVychitka}
+                onOpenExport={onOpenExport}
                 onOpenStudySet={onOpenStudySet}
                 onNotify={onNotify}
                 onClose={() => setInspected(null)}
                 onOpenHand={onOpenHand}
+                starredMap={starredMap}
+                starredFolders={starredFolders}
+                onToggleStar={onToggleStar}
+                onAssignStarFolder={onAssignStarFolder}
               />
             </div>
           </>

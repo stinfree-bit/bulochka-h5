@@ -20,11 +20,12 @@ use std::os::windows::process::CommandExt;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 use crate::tournament_meta::{
-    parse_gg_tournament_summary, parse_ipoker_xml_tournament_summary, ParsedTournamentSummary,
+    parse_gg_summary_block, parse_ipoker_xml_tournament_summary, parse_pt4_summary_block,
+    ParsedTournamentSummary,
 };
 use encoding_rs::{Encoding, UTF_16BE, UTF_16LE, UTF_8, WINDOWS_1252};
 use flate2::read::MultiGzDecoder;
-use memchr::memchr2;
+use memchr::memchr;
 use pd_model::{QuarantineReason, RawParsedHand};
 use rayon::prelude::*;
 use sevenz_rust2::{ArchiveReader as SevenZArchiveReader, EntryDecision, Password as SevenZPassword};
@@ -144,7 +145,7 @@ pub fn decode_text_bytes(bytes: &[u8]) -> String {
 
 fn normalize_newlines_owned(s: String) -> String {
     let bytes = s.as_bytes();
-    if memchr2(b'\r', b'\r', bytes).is_none() && !s.starts_with('\u{FEFF}') {
+    if memchr(b'\r', bytes).is_none() && !s.starts_with('\u{FEFF}') {
         return s;
     }
     let mut out = String::with_capacity(s.len());
@@ -249,6 +250,100 @@ fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
     false
 }
 
+/// Wraps a stream and records whether any non-whitespace, non-NUL content beyond BOM bytes was seen.
+struct NonWsSniffRead<R> {
+    inner: R,
+    head: [u8; 4],
+    head_len: usize,
+    saw_non_ws_after_head: bool,
+}
+
+impl<R> NonWsSniffRead<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            head: [0u8; 4],
+            head_len: 0,
+            saw_non_ws_after_head: false,
+        }
+    }
+
+    fn saw_meaningful_bytes(&self) -> bool {
+        let h = &self.head[..self.head_len];
+        let bom_len = if h.starts_with(&[0x00, 0x00, 0xFE, 0xFF])
+            || h.starts_with(&[0xFF, 0xFE, 0x00, 0x00])
+        {
+            4
+        } else if h.starts_with(&[0xEF, 0xBB, 0xBF]) {
+            3
+        } else if h.starts_with(&[0xFF, 0xFE]) || h.starts_with(&[0xFE, 0xFF]) {
+            2
+        } else {
+            0
+        };
+        self.saw_non_ws_after_head
+            || h[bom_len..]
+                .iter()
+                .any(|&b| !b.is_ascii_whitespace() && b != 0)
+    }
+}
+
+impl<R: Read> Read for NonWsSniffRead<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        let mut idx = 0usize;
+        if self.head_len < 4 {
+            let take = (4 - self.head_len).min(n);
+            self.head[self.head_len..self.head_len + take].copy_from_slice(&buf[..take]);
+            self.head_len += take;
+            idx = take;
+        }
+        if !self.saw_non_ws_after_head
+            && idx < n
+            && buf[idx..n].iter().any(|&b| !b.is_ascii_whitespace() && b != 0)
+        {
+            self.saw_non_ws_after_head = true;
+        }
+        Ok(n)
+    }
+}
+
+fn split_sniffed_archive_stream<R: Read, F, FS, FE>(
+    inner: R,
+    container_path: &Path,
+    full_inner: &str,
+    on_hand: &mut F,
+    on_summary: &mut FS,
+    on_entry_err: &mut FE,
+) -> io::Result<usize>
+where
+    F: FnMut(&SourceRef, String),
+    FS: FnMut(ParsedTournamentSummary),
+    FE: FnMut(&str, &io::Error),
+{
+    let src_ref = SourceRef::archive_entry(container_path, full_inner.to_owned());
+    let mut sniff = NonWsSniffRead::new(inner);
+    let mut entry_summaries = 0usize;
+    let res = split_hands_and_summaries_stream(
+        &mut sniff,
+        |h| on_hand(&src_ref, h),
+        |s| {
+            entry_summaries += 1;
+            on_summary(s);
+        },
+    );
+    if matches!(res, Ok(0)) && entry_summaries == 0 && sniff.saw_meaningful_bytes() {
+        on_entry_err(
+            full_inner,
+            &io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unrecognized hand history format in archive entry",
+            ),
+        );
+    }
+    res
+}
+
 /// Nested `.zip` / `.7z` / `.zip.gz` streams up to 16 MiB decode purely in RAM; larger ones spill
 /// automatically to a self-cleaning temp file inside `extract_base_dir` (never causing multi-GB RAM spikes).
 const NESTED_ARCHIVE_INMEM_LIMIT: usize = 16 * 1024 * 1024;
@@ -337,7 +432,7 @@ impl<R: Read> StreamingLineReader<R> {
                     self.encoding,
                     Some(DetectedEncoding::Utf8 | DetectedEncoding::Windows1252)
                 ) && slice.len() >= 256
-                    && slice.iter().filter(|&&b| b == 0).count() >= 16;
+                    && memchr::memchr_iter(0, slice).nth(15).is_some();
                 if is_binary_junk {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -355,7 +450,7 @@ impl<R: Read> StreamingLineReader<R> {
                 self.encoding,
                 Some(DetectedEncoding::Utf8 | DetectedEncoding::Windows1252)
             ) && n >= 256
-                && raw_buf[..n].iter().filter(|&&b| b == 0).count() >= 16;
+                && memchr::memchr_iter(0, &raw_buf[..n]).nth(15).is_some();
             if is_binary_junk {
                 self.raw_buf = raw_buf;
                 return Err(io::Error::new(
@@ -463,7 +558,7 @@ impl<R: Read> StreamingLineReader<R> {
         }
         let mut i = start;
         while i < bytes.len() {
-            if let Some(rel) = memchr2(b'\r', b'\r', &bytes[i..]) {
+            if let Some(rel) = memchr(b'\r', &bytes[i..]) {
                 let cr = i + rel;
                 if cr > i {
                     self.text_buf.push_str(&s[i..cr]);
@@ -486,9 +581,9 @@ impl<R: Read> StreamingLineReader<R> {
         }
     }
 
-    /// Reads the next `\n`-delimited line (without trailing `\n`) into `out`.
-    /// Returns `Ok(false)` at EOF, or `Err(InvalidData)` if a single line exceeds `MAX_SINGLE_LINE_BYTES`.
-    fn read_line(&mut self, out: &mut String) -> io::Result<bool> {
+    /// Borrow a complete line from the decoder buffer. Only copy into scratch
+    /// storage when a line crosses a refill or the final newline is absent.
+    fn read_line<'a>(&'a mut self, out: &'a mut String) -> io::Result<Option<&'a str>> {
         out.clear();
         loop {
             if self.text_pos < self.text_buf.len() {
@@ -500,9 +595,13 @@ impl<R: Read> StreamingLineReader<R> {
                             "line exceeds 128 KiB safety limit (binary or corrupted file)",
                         ));
                     }
-                    out.push_str(&self.text_buf[self.text_pos..self.text_pos + nl]);
+                    let line = &self.text_buf[self.text_pos..self.text_pos + nl];
                     self.text_pos += nl + 1;
-                    return Ok(true);
+                    if out.is_empty() {
+                        return Ok(Some(line));
+                    }
+                    out.push_str(line);
+                    return Ok(Some(out));
                 } else {
                     let avail = self.text_buf.len() - self.text_pos;
                     if out.len().saturating_add(avail) > MAX_SINGLE_LINE_BYTES {
@@ -516,7 +615,7 @@ impl<R: Read> StreamingLineReader<R> {
                 }
             }
             if !self.refill()? {
-                return Ok(!out.is_empty());
+                return Ok((!out.is_empty()).then_some(out.as_str()));
             }
         }
     }
@@ -529,7 +628,88 @@ enum BoundaryKind {
     P888Banner,
     ClubGgBanner,
     ClubGgDetail,
+    ClubGgTitle,
+    ClubGgRound,
     Standard,
+}
+
+fn is_numeric_id(id: &str) -> bool {
+    !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())
+}
+
+// Positive structural checks for ClubGG ROUND headers (`ROUND #<id>: <game> - YYYY-MM-DD HH:MM:SS`)
+// and player action/event suffix checks for ClubGG title lines (`#<id> · <table>`).
+fn looks_like_clubgg_round_body(game: &str) -> bool {
+    game.contains(" - ") && crate::group_b::common::parse_timestamp_utc(game) > 0
+}
+
+fn looks_like_player_action_line(after_id: &str) -> bool {
+    let trimmed = after_id.trim_start();
+    if let Some((_, rhs)) = trimmed.split_once(':') {
+        let rhs = rhs.trim_start();
+        let verb = rhs.split_whitespace().next().unwrap_or("");
+        if matches!(
+            verb,
+            "posts"
+                | "folds"
+                | "checks"
+                | "bets"
+                | "calls"
+                | "raises"
+                | "shows"
+                | "mucks"
+                | "collected"
+                | "cashed"
+                | "doesn't"
+                | "sits"
+                | "is"
+                | "has"
+                | "leaves"
+                | "discards"
+                | "wins"
+                | "finished"
+                | "did"
+                | "STRADDLE"
+                | "ALLIN"
+                | "RETURN"
+                | "Fold"
+                | "Check"
+                | "Call"
+                | "Bet"
+                | "Raise"
+                | "Post"
+                | "said,"
+        ) {
+            return true;
+        }
+    }
+    const UNCOLONED_TAILS: &[&str] = &[
+        " posts ",
+        " folds",
+        " checks",
+        " bets ",
+        " raises ",
+        " shows ",
+        " mucks",
+        " collected ",
+        " cashed out",
+        " doesn't show",
+        " sits out",
+        " is sitting out",
+        " has timed out",
+        " is disconnected",
+        " leaves the table",
+        " discards",
+        " finished the tournament",
+        " did not show",
+        " is all-In",
+        " showed ",
+        " mucked",
+        " wins ",
+        " won ",
+        " said,",
+    ];
+    UNCOLONED_TAILS.iter().any(|p| after_id.contains(p))
 }
 
 /// Check if a line starts a new text-format hand across all 10+ supported rooms.
@@ -539,6 +719,40 @@ fn detect_text_boundary(raw_line: &str) -> Option<(BoundaryKind, Option<&str>)> 
 }
 
 /// Fast path for [`detect_text_boundary`] when the caller already scanned `line[1..]` for `#`.
+#[inline]
+fn find_ascii_ci_after(haystack: &str, needle_lower: &[u8]) -> Option<usize> {
+    let hb = haystack.as_bytes();
+    let nl = needle_lower.len();
+    if nl == 0 || hb.len() < nl {
+        return None;
+    }
+    hb.windows(nl)
+        .position(|w| w.eq_ignore_ascii_case(needle_lower))
+        .map(|idx| idx + nl)
+}
+
+#[inline]
+fn is_xml_game_start(s: &str) -> bool {
+    s.strip_prefix("<game").is_some_and(|after| {
+        after
+            .as_bytes()
+            .first()
+            .is_none_or(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n' | b'>'))
+    })
+}
+
+fn find_xml_game_open(rest: &str) -> Option<usize> {
+    let mut from = 0usize;
+    while let Some(rel) = rest[from..].find("<game") {
+        let pos = from + rel;
+        if is_xml_game_start(&rest[pos..]) {
+            return Some(pos);
+        }
+        from = pos + 5;
+    }
+    None
+}
+
 fn detect_text_boundary_hint(
     raw_line: &str,
     has_mid_hash: Option<bool>,
@@ -557,11 +771,8 @@ fn detect_text_boundary_hint(
         }
     }
     if line.starts_with("*****") {
-        if let Some(idx) = line
-            .find("Hand History For Game ")
-            .or_else(|| line.find("Hand History for Game "))
-        {
-            let after = &line[idx + "Hand History For Game ".len()..];
+        if let Some(after_idx) = find_ascii_ci_after(line, b"hand history for game ") {
+            let after = &line[after_idx..];
             let id = after.split_whitespace().next();
             return Some((BoundaryKind::P888Banner, id));
         }
@@ -576,6 +787,21 @@ fn detect_text_boundary_hint(
     }
     if line == "Hand Detail" {
         return Some((BoundaryKind::ClubGgDetail, None));
+    }
+    // Native ClubGG exports can start at the title or directly at ROUND.
+    if let Some(title) = line.strip_prefix('#')
+        && let Some((id, table)) = title.split_once('·')
+        && is_numeric_id(id.trim())
+        && !looks_like_player_action_line(table)
+    {
+        return Some((BoundaryKind::ClubGgTitle, None));
+    }
+    if let Some(round) = line.strip_prefix("ROUND #")
+        && let Some((id, game)) = round.split_once(':')
+        && is_numeric_id(id.trim())
+        && looks_like_clubgg_round_body(game)
+    {
+        return Some((BoundaryKind::ClubGgRound, None));
     }
 
     // Fast first-byte prefilter for all remaining text headers
@@ -596,7 +822,20 @@ fn detect_text_boundary_hint(
                 || line.starts_with("PokerStars Home Game Hand #")
                 || line.starts_with("PokerStars Game #")
                 || line.starts_with("Poker Hand #")
+                || line.starts_with("PokerOK Hand #")
+                || line.starts_with("PPPoker Hand #")
+                || line.starts_with("Pokerdom Hand #")
             {
+                return Some((BoundaryKind::Standard, None));
+            }
+        }
+        b'V' => {
+            if line.starts_with("VBet Hand #") {
+                return Some((BoundaryKind::Standard, None));
+            }
+        }
+        b'X' => {
+            if line.starts_with("XPoker Hand #") {
                 return Some((BoundaryKind::Standard, None));
             }
         }
@@ -729,6 +968,10 @@ const EMBEDDED_ROOM_HASH_PREFIXES: &[&str] = &[
     "WPT Global Hand ",
     "WPTGlobal Hand ",
     "CoinPoker Hand ",
+    "PPPoker Hand ",
+    "Pokerdom Hand ",
+    "XPoker Hand ",
+    "VBet Hand ",
     "ClawPoker Hand ",
     "BetOnline Hand ",
     "GGPoker Hand ",
@@ -737,6 +980,7 @@ const EMBEDDED_ROOM_HASH_PREFIXES: &[&str] = &[
     "IPoker Hand ",
     "iPoker Hand ",
     "Chico Hand ",
+    "PokerOK Hand ",
     "Poker Hand ",
     "Game Hand ",
     "WPTG Hand ",
@@ -876,8 +1120,7 @@ fn find_embedded_hand_boundary_with_hash(
                 if bytes[idx - 1] != b'*'
                     && (bytes[idx..].starts_with(b"***** 888poker")
                         || bytes[idx..].starts_with(b"***** Cassava")
-                        || line[idx..].contains("Hand History For Game ")
-                        || line[idx..].contains("Hand History for Game "))
+                        || find_ascii_ci_after(&line[idx..], b"hand history for game ").is_some())
                     && !is_inside_chat_quote(&line[..idx])
                     && detect_text_boundary(&line[idx..]).is_some()
                 {
@@ -1230,12 +1473,7 @@ fn split_ipoker_xml_stream<R: Read, F: FnMut(String), FS: FnMut(ParsedTournament
             let p_sess = rest.find("<session");
             let p_root = rest.find("<root>");
             let p_gen = rest.find("<general>");
-            let p_game = rest.find("<game ");
-            let p_game2 = rest.find("<game>");
-            let p_any_game = match (p_game, p_game2) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (a, b) => a.or(b),
-            };
+            let p_any_game = find_xml_game_open(rest);
 
             let earliest = [
                 p_sess.map(|p| (p, 0u8)),
@@ -1283,9 +1521,9 @@ fn split_ipoker_xml_stream<R: Read, F: FnMut(String), FS: FnMut(ParsedTournament
     };
 
     process_line(first_line);
-    let mut line = String::new();
-    while lines.read_line(&mut line)? {
-        process_line(&line);
+    let mut scratch = String::new();
+    while let Some(line) = lines.read_line(&mut scratch)? {
+        process_line(line);
     }
     if in_game {
         emit_xml_game(
@@ -1308,11 +1546,11 @@ pub fn split_hands_and_summaries_stream<R: Read, F: FnMut(String), FS: FnMut(Par
     mut on_summary: FS,
 ) -> io::Result<usize> {
     let mut lines = StreamingLineReader::new(reader);
-    let mut line = String::with_capacity(256);
+    let mut scratch = String::new();
 
     // Peek first non-empty line to detect XML vs text stream.
     let mut first_non_empty = None;
-    while lines.read_line(&mut line)? {
+    while let Some(line) = lines.read_line(&mut scratch)? {
         let clean = line.trim_start_matches('\u{FEFF}').trim();
         if !clean.is_empty() {
             first_non_empty = Some(line.trim_start_matches('\u{FEFF}').to_owned());
@@ -1327,36 +1565,69 @@ pub fn split_hands_and_summaries_stream<R: Read, F: FnMut(String), FS: FnMut(Par
     if trimmed_first.starts_with("<?xml")
         || trimmed_first.starts_with("<session")
         || trimmed_first.starts_with("<root")
-        || trimmed_first.starts_with("<game ")
-        || trimmed_first.starts_with("<game>")
+        || is_xml_game_start(trimmed_first)
     {
         return split_ipoker_xml_stream(&first, &mut lines, &mut on_hand, &mut on_summary);
     }
 
     const MAX_GG_SUMMARY_BYTES: usize = 64 * 1024;
+    // Large tournament payout lists can run past the ordinary buffer.
+    // Allow only the Hero row and finish sentence a small bounded tail.
+    const MAX_GG_RESULT_BYTES: usize = 1024;
+    const TRUNCATED_MARKER: &str = "\n*** PD_ERR_TRUNCATED_HAND_EXCEEDS_512K ***";
     let mut emitted = 0usize;
     let mut cur = String::with_capacity(4096);
     let mut cur_kind: Option<BoundaryKind> = None;
     let mut cur_p888_id: Option<String> = None;
     let mut cur_non_empty_lines = 0usize;
-    let mut in_gg_summary = false;
-    let mut gg_summary_buf = String::new();
+    let mut cur_truncated = false;
+    #[derive(Copy, Clone, Eq, PartialEq)]
+    enum SummaryBlockKind {
+        Gg,
+        Pt4,
+    }
+    let mut summary_buf = String::new();
+    let mut summary_kind: Option<SummaryBlockKind> = None;
+    let mut summary_truncated = false;
 
-    let mut flush_gg_summary = |in_gg: &mut bool, buf: &mut String| {
-        if *in_gg {
-            if let Some(summary) = parse_gg_tournament_summary(buf) {
-                on_summary(summary);
+    let mut flush_summary = |buf: &mut String,
+                             kind: &mut Option<SummaryBlockKind>,
+                             truncated: &mut bool| {
+        if let Some(k) = kind.take() {
+            if !buf.is_empty() {
+                let parsed = match k {
+                    SummaryBlockKind::Gg => parse_gg_summary_block(buf, *truncated),
+                    SummaryBlockKind::Pt4 => parse_pt4_summary_block(buf),
+                };
+                if let Some(summary) = parsed {
+                    on_summary(summary);
+                }
+                buf.clear();
             }
-            buf.clear();
-            *in_gg = false;
+            *truncated = false;
         }
     };
 
-    let mut flush = |cur: &mut String, cur_kind: &mut Option<BoundaryKind>, cur_p888_id: &mut Option<String>, cur_non_empty: &mut usize| {
+    let mut flush = |cur: &mut String,
+                     cur_kind: &mut Option<BoundaryKind>,
+                     cur_p888_id: &mut Option<String>,
+                     cur_non_empty: &mut usize,
+                     cur_trunc: &mut bool| {
         if cur_kind.is_some() {
             let trimmed_len = cur.trim_end().len();
             if trimmed_len > 0 {
                 cur.truncate(trimmed_len);
+                if *cur_trunc {
+                    let max_prefix = MAX_SINGLE_HAND_BYTES.saturating_sub(TRUNCATED_MARKER.len());
+                    if cur.len() > max_prefix {
+                        let mut cut = max_prefix;
+                        while !cur.is_char_boundary(cut) {
+                            cut -= 1;
+                        }
+                        cur.truncate(cut);
+                    }
+                    cur.push_str(TRUNCATED_MARKER);
+                }
                 let hand = std::mem::take(cur);
                 on_hand(hand);
                 emitted += 1;
@@ -1366,29 +1637,82 @@ pub fn split_hands_and_summaries_stream<R: Read, F: FnMut(String), FS: FnMut(Par
             *cur_kind = None;
             *cur_p888_id = None;
             *cur_non_empty = 0;
+            *cur_trunc = false;
         }
     };
 
     let mut feed_segment = |clean_seg: &str, has_mid_hash: Option<bool>| {
         // Skip non-hand tournament summary blocks (e.g. Winamax `*_summary.txt`) so they never pollute quarantine.
         if clean_seg.starts_with("Winamax Poker - Tournament summary") {
-            flush_gg_summary(&mut in_gg_summary, &mut gg_summary_buf);
-            flush(&mut cur, &mut cur_kind, &mut cur_p888_id, &mut cur_non_empty_lines);
+            flush_summary(&mut summary_buf, &mut summary_kind, &mut summary_truncated);
+            flush(&mut cur, &mut cur_kind, &mut cur_p888_id, &mut cur_non_empty_lines, &mut cur_truncated);
+            return;
+        }
+
+        let tr_seg = clean_seg.trim_start_matches('\u{FEFF}').trim_start();
+        // PokerTracker 4 exported Tournament Summary (`T#<id> - <buyin> - <date> - Summary.txt`).
+        // Must run BEFORE GG `Tournament #` check so `Tournament #: <id>` inside PT4 stays in this block.
+        if tr_seg.starts_with("PokerTracker 4 Tournament Summary")
+            || tr_seg.starts_with("PokerTracker Tournament Summary")
+        {
+            flush(&mut cur, &mut cur_kind, &mut cur_p888_id, &mut cur_non_empty_lines, &mut cur_truncated);
+            flush_summary(&mut summary_buf, &mut summary_kind, &mut summary_truncated);
+            summary_kind = Some(SummaryBlockKind::Pt4);
+            summary_buf.push_str(tr_seg);
+            summary_buf.push('\n');
             return;
         }
 
         // GG Tournament Summary (`Tournament #<id>, ...` without `Hand #`): parse cleanly with zero quarantine.
-        let tr_seg = clean_seg.trim_start_matches('\u{FEFF}').trim_start();
-        if cur_kind.is_none() && tr_seg.starts_with("Tournament #") && !tr_seg.contains("Hand #") {
-            flush_gg_summary(&mut in_gg_summary, &mut gg_summary_buf);
-            in_gg_summary = true;
-            gg_summary_buf.push_str(tr_seg);
-            gg_summary_buf.push('\n');
+        if summary_kind != Some(SummaryBlockKind::Pt4)
+            && let Some(tournament) = tr_seg.strip_prefix("Tournament #")
+            && !tr_seg.contains("Hand #")
+            && (cur_kind.is_none()
+                // A standalone GG summary can immediately follow a finished hand.
+                // Keep 888 tournament metadata and action lines inside their hand.
+                || (tournament.split_once(',').is_some_and(|(id, _)| is_numeric_id(id))
+                    && cur.contains("\n*** SUMMARY ***")))
+        {
+            flush(&mut cur, &mut cur_kind, &mut cur_p888_id, &mut cur_non_empty_lines, &mut cur_truncated);
+            flush_summary(&mut summary_buf, &mut summary_kind, &mut summary_truncated);
+            summary_kind = Some(SummaryBlockKind::Gg);
+            summary_buf.push_str(tr_seg);
+            summary_buf.push('\n');
             return;
         }
 
         if let Some((kind, id_opt)) = detect_text_boundary_hint(clean_seg, has_mid_hash) {
-            flush_gg_summary(&mut in_gg_summary, &mut gg_summary_buf);
+            // Treat `#<id> · ...` inside an open non-ClubGG hand body as a nickname unless a summary already closed it.
+            let is_mid_non_clubgg_title = kind == BoundaryKind::ClubGgTitle
+                && matches!(
+                    cur_kind,
+                    Some(k)
+                        if !matches!(
+                            k,
+                            BoundaryKind::ClubGgBanner
+                                | BoundaryKind::ClubGgDetail
+                                | BoundaryKind::ClubGgTitle
+                                | BoundaryKind::ClubGgRound
+                        )
+                )
+                && !cur.contains("\n*** SUMMARY ***")
+                && !cur.contains("\n** Summary **")
+                && !cur.contains("\nSUMMARY\n");
+            if is_mid_non_clubgg_title {
+                if cur.len().saturating_add(clean_seg.len() + 1) <= MAX_SINGLE_HAND_BYTES {
+                    if !cur.is_empty() {
+                        cur.push('\n');
+                    }
+                    cur.push_str(clean_seg);
+                    if !clean_seg.trim().is_empty() {
+                        cur_non_empty_lines += 1;
+                    }
+                } else {
+                    cur_truncated = true;
+                }
+                return;
+            }
+            flush_summary(&mut summary_buf, &mut summary_kind, &mut summary_truncated);
             // Special merge 1: 888 "***** ... Game <ID> *****" immediately following "#Game No : <ID>"
             let merge_888 = kind == BoundaryKind::P888Banner
                 && cur_kind == Some(BoundaryKind::P888GameNo)
@@ -1397,21 +1721,42 @@ pub fn split_hands_and_summaries_stream<R: Read, F: FnMut(String), FS: FnMut(Par
                     (Some(a), Some(b)) => a == b,
                     _ => true,
                 };
-            // Special merge 2: ClubGG "Hand Detail" right after "====== <ID> ======" banner
-            let merge_clubgg = kind == BoundaryKind::ClubGgDetail
-                && cur_kind == Some(BoundaryKind::ClubGgBanner)
-                && cur_non_empty_lines <= 1;
+            // Optional ClubGG banner, Hand Detail and title precede ROUND;
+            // observer lines may appear before ROUND too. A second ROUND
+            // always starts a new hand.
+            use BoundaryKind::{ClubGgBanner, ClubGgDetail, ClubGgRound, ClubGgTitle};
+            let merge_clubgg = match (cur_kind, kind) {
+                (Some(ClubGgBanner), ClubGgDetail) => cur_non_empty_lines <= 1,
+                (Some(ClubGgBanner | ClubGgDetail), ClubGgTitle)
+                | (Some(ClubGgBanner | ClubGgDetail | ClubGgTitle), ClubGgRound) => true,
+                _ => false,
+            };
 
-            if !merge_888 && !merge_clubgg {
-                flush(&mut cur, &mut cur_kind, &mut cur_p888_id, &mut cur_non_empty_lines);
+            if merge_clubgg {
+                cur_kind = Some(kind);
+            } else if !merge_888 {
+                flush(&mut cur, &mut cur_kind, &mut cur_p888_id, &mut cur_non_empty_lines, &mut cur_truncated);
                 cur_kind = Some(kind);
                 cur_p888_id = id_opt.map(str::to_owned);
             }
-        } else if in_gg_summary && cur_kind.is_none() {
-            if gg_summary_buf.len().saturating_add(clean_seg.len() + 1) <= MAX_GG_SUMMARY_BYTES {
-                gg_summary_buf.push_str(clean_seg);
-                gg_summary_buf.push('\n');
+        } else if let Some(sk) = summary_kind
+            && cur_kind.is_none()
+        {
+            let new_len = summary_buf.len().saturating_add(clean_seg.len() + 1);
+            if new_len > MAX_GG_SUMMARY_BYTES {
+                let result_line = sk == SummaryBlockKind::Gg
+                    && (clean_seg.trim_start().starts_with("You finished in ")
+                        || clean_seg
+                            .split_once(':')
+                            .and_then(|(_, rhs)| rhs.split_once(','))
+                            .is_some_and(|(name, _)| name.trim().eq_ignore_ascii_case("Hero")));
+                if !result_line || new_len > MAX_GG_SUMMARY_BYTES + MAX_GG_RESULT_BYTES {
+                    summary_truncated = true;
+                    return;
+                }
             }
+            summary_buf.push_str(clean_seg);
+            summary_buf.push('\n');
             return;
         }
 
@@ -1424,6 +1769,8 @@ pub fn split_hands_and_summaries_stream<R: Read, F: FnMut(String), FS: FnMut(Par
                 if !clean_seg.trim().is_empty() {
                     cur_non_empty_lines += 1;
                 }
+            } else {
+                cur_truncated = true;
             }
         }
     };
@@ -1449,11 +1796,11 @@ pub fn split_hands_and_summaries_stream<R: Read, F: FnMut(String), FS: FnMut(Par
     };
 
     feed_line(&first);
-    while lines.read_line(&mut line)? {
-        feed_line(&line);
+    while let Some(line) = lines.read_line(&mut scratch)? {
+        feed_line(line);
     }
-    flush_gg_summary(&mut in_gg_summary, &mut gg_summary_buf);
-    flush(&mut cur, &mut cur_kind, &mut cur_p888_id, &mut cur_non_empty_lines);
+    flush_summary(&mut summary_buf, &mut summary_kind, &mut summary_truncated);
+    flush(&mut cur, &mut cur_kind, &mut cur_p888_id, &mut cur_non_empty_lines, &mut cur_truncated);
     Ok(emitted)
 }
 
@@ -1682,6 +2029,7 @@ pub fn available_archive_backends(is_rar: bool) -> Vec<ExternalArchiveBackend> {
 pub struct ExtractedArchiveDir {
     dir: PathBuf,
     backend_label: &'static str,
+    failed_entries: Vec<String>,
 }
 
 impl ExtractedArchiveDir {
@@ -1691,6 +2039,11 @@ impl ExtractedArchiveDir {
 
     pub fn backend_label(&self) -> &'static str {
         self.backend_label
+    }
+
+    /// Entries reported by the extractor as damaged/failed (removed from temp dir); remaining entries were kept.
+    pub fn failed_entries(&self) -> &[String] {
+        &self.failed_entries
     }
 }
 
@@ -1708,13 +2061,46 @@ fn resolve_extract_root(base_dir: Option<&Path>) -> io::Result<PathBuf> {
     Ok(root)
 }
 
+/// Evaluates non-zero 7-Zip exit codes (1/2) for partial extraction: accepted only when every
+/// stderr line names an entry via `ERROR: ... : <name>` / `WARNING: ... : <name>`, path components
+/// are strictly normal (no traversal), no password failure occurred, and at least one healthy file
+/// remains in `dest_dir`. Removes failed entries from `dest_dir` and returns their names.
+fn accept_seven_zip_partial(code: Option<i32>, err_text: &str, dest_dir: &Path) -> Option<Vec<String>> {
+    if !matches!(code, Some(1 | 2)) {
+        return None;
+    }
+    let mut failed: Vec<String> = Vec::new();
+    for line in err_text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let rest = line
+            .strip_prefix("ERROR: ")
+            .or_else(|| line.strip_prefix("WARNING: "))?;
+        let (msg, name) = rest.split_once(" : ")?;
+        let name = name.trim();
+        let safe = !name.is_empty()
+            && Path::new(name)
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_)));
+        if !safe || msg.to_ascii_lowercase().contains("password") {
+            return None;
+        }
+        failed.push(name.to_string());
+    }
+    if failed.is_empty() {
+        return None;
+    }
+    for name in &failed {
+        let _ = std::fs::remove_file(dest_dir.join(name));
+    }
+    dir_has_any_file(dest_dir).then_some(failed)
+}
+
 fn run_extractor_with_cancel(
     backend: &ExternalArchiveBackend,
     archive_path: &Path,
     dest_dir: &Path,
     err_root: &Path,
     cancel: Option<&AtomicBool>,
-) -> io::Result<()> {
+) -> io::Result<Vec<String>> {
     static ERR_SEQ: AtomicU64 = AtomicU64::new(1);
     let err_seq = ERR_SEQ.fetch_add(1, Ordering::Relaxed);
     let err_log_path = err_root.join(format!(
@@ -1823,7 +2209,12 @@ fn run_extractor_with_cancel(
     let _ = std::fs::remove_file(&err_log_path);
 
     if status.success() {
-        Ok(())
+        Ok(Vec::new())
+    } else if let Some(failed) = matches!(backend, ExternalArchiveBackend::SevenZip(_))
+        .then(|| accept_seven_zip_partial(status.code(), &err_text, dest_dir))
+        .flatten()
+    {
+        Ok(failed)
     } else {
         let snippet: String = err_text
             .lines()
@@ -1908,7 +2299,7 @@ pub fn extract_external_archive_to_dir(
         let dir = root.join(format!("h2n5_extract_{}_{seq}", std::process::id()));
         std::fs::create_dir_all(&dir)?;
         match run_extractor_with_cancel(backend, archive_path, &dir, &root, cancel) {
-            Ok(()) => {
+            Ok(failed_entries) => {
                 if archive_len > 0 && !dir_has_any_file(&dir) {
                     let _ = std::fs::remove_dir_all(&dir);
                     last_err = Some(io::Error::new(
@@ -1924,6 +2315,7 @@ pub fn extract_external_archive_to_dir(
                 return Ok(ExtractedArchiveDir {
                     dir,
                     backend_label: backend.label(),
+                    failed_entries,
                 });
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {
@@ -1945,12 +2337,37 @@ pub fn extract_external_archive_to_dir(
     }))
 }
 
+fn report_failed_entries<FE: FnMut(&str, &io::Error)>(
+    dir: &ExtractedArchiveDir,
+    on_entry_err: &mut FE,
+) {
+    for name in dir.failed_entries() {
+        on_entry_err(
+            name,
+            &io::Error::new(
+                io::ErrorKind::InvalidData,
+                "entry failed to extract (damaged archive entry)",
+            ),
+        );
+    }
+}
+
 /// Extract a `.rar` (or fallback `.7z`) archive into the OS temporary directory.
 pub fn extract_external_archive_to_temp(
     archive_path: &Path,
     cancel: Option<&AtomicBool>,
 ) -> io::Result<ExtractedArchiveDir> {
     extract_external_archive_to_dir(archive_path, None, cancel)
+}
+
+fn format_archive_open_err(prefix: &str, err: &dyn std::fmt::Display) -> String {
+    let raw = err.to_string();
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("password") || lower.contains("encrypt") || lower.contains("decrypt") {
+        format!("{prefix}: archive is password protected ({raw})")
+    } else {
+        format!("{prefix}: {raw}")
+    }
 }
 
 /// Stream all hands from a `.7z` archive completely in memory using pure-Rust `sevenz-rust2`
@@ -2012,7 +2429,7 @@ pub fn stream_hands_and_summaries_from_7z_reader_with_cancel<
     let mut archive = SevenZArchiveReader::new(reader, SevenZPassword::empty()).map_err(|e| {
         io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("7z open failed: {e}"),
+            format_archive_open_err("7z open failed", &e),
         )
     })?;
     // Keep decoding bounded to 1 thread per reader so multi-worker imports never oversubscribe CPU.
@@ -2095,6 +2512,7 @@ pub fn stream_hands_and_summaries_from_7z_reader_with_cancel<
                 drop(f);
                 let extracted =
                     extract_external_archive_to_dir(&tmp_arch, extract_base_dir, cancel)?;
+                report_failed_entries(&extracted, on_entry_err);
                 stream_hands_and_summaries_from_extracted_dir(
                     extracted.path(),
                     container_path,
@@ -2148,7 +2566,7 @@ pub fn stream_hands_and_summaries_from_7z_reader_with_cancel<
     if let Err(e) = iter_res {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("7z decode failed: {e}"),
+            format_archive_open_err("7z decode failed", &e),
         ));
     }
 
@@ -2433,6 +2851,7 @@ fn stream_hands_and_summaries_from_extracted_dir<
                 } else if is_external_archive_name(&lower) {
                     extract_external_archive_to_dir(&p, extract_base_dir, cancel).and_then(
                         |nested| {
+                            report_failed_entries(&nested, on_entry_err);
                             stream_hands_and_summaries_from_extracted_dir(
                                 nested.path(),
                                 container_path,
@@ -2530,8 +2949,12 @@ pub fn stream_hands_and_summaries_from_zip_reader_in_dir<
     if depth > MAX_ZIP_NEST_DEPTH {
         return Ok(0);
     }
-    let mut archive = ZipArchive::new(reader)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("zip open failed: {e}")))?;
+    let mut archive = ZipArchive::new(reader).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format_archive_open_err("zip open failed", &e),
+        )
+    })?;
     let mut total = 0usize;
 
     for i in 0..archive.len() {
@@ -2541,7 +2964,10 @@ pub fn stream_hands_and_summaries_from_zip_reader_in_dir<
         let mut entry = match archive.by_index(i) {
             Ok(e) => e,
             Err(e) => {
-                let io_err = io::Error::new(io::ErrorKind::InvalidData, format!("zip entry {i} failed: {e}"));
+                let io_err = io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format_archive_open_err(&format!("zip entry {i} failed"), &e),
+                );
                 let label = inner_prefix
                     .map(|p| format!("{p}::entry#{i}"))
                     .unwrap_or_else(|| format!("entry#{i}"));
@@ -2552,7 +2978,20 @@ pub fn stream_hands_and_summaries_from_zip_reader_in_dir<
         if entry.is_dir() {
             continue;
         }
-        let raw_name = entry.name().to_owned();
+        let raw_name = match entry.name() {
+            Ok(name) => name.into_owned(),
+            Err(e) => {
+                let io_err = io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format_archive_open_err(&format!("zip entry {i} name decode failed"), &e),
+                );
+                let label = inner_prefix
+                    .map(|p| format!("{p}::entry#{i}"))
+                    .unwrap_or_else(|| format!("entry#{i}"));
+                on_entry_err(&label, &io_err);
+                continue;
+            }
+        };
         if is_skippable_entry_name(&raw_name) {
             continue;
         }
@@ -2611,6 +3050,7 @@ pub fn stream_hands_and_summaries_from_zip_reader_in_dir<
                 drop(f);
                 let extracted =
                     extract_external_archive_to_dir(&tmp_arch, extract_base_dir, cancel)?;
+                report_failed_entries(&extracted, on_entry_err);
                 stream_hands_and_summaries_from_extracted_dir(
                     extracted.path(),
                     container_path,
@@ -2624,20 +3064,23 @@ pub fn stream_hands_and_summaries_from_zip_reader_in_dir<
             })()
         } else if lower.ends_with(".gz") {
             let csz = entry.compressed_size();
-            let src_ref = SourceRef::archive_entry(container_path, full_inner.clone());
-            let gz = BoundedRead::new(MultiGzDecoder::new(entry), csz);
-            split_hands_and_summaries_stream(
-                gz,
-                |h| on_hand(&src_ref, h),
-                |s| on_summary(s),
+            split_sniffed_archive_stream(
+                BoundedRead::new(MultiGzDecoder::new(entry), csz),
+                container_path,
+                &full_inner,
+                on_hand,
+                on_summary,
+                on_entry_err,
             )
         } else {
             let csz = entry.compressed_size();
-            let src_ref = SourceRef::archive_entry(container_path, full_inner.clone());
-            split_hands_and_summaries_stream(
+            split_sniffed_archive_stream(
                 BoundedRead::new(entry, csz),
-                |h| on_hand(&src_ref, h),
-                |s| on_summary(s),
+                container_path,
+                &full_inner,
+                on_hand,
+                on_summary,
+                on_entry_err,
             )
         };
 
@@ -2705,7 +3148,7 @@ pub fn stream_hands_from_zip_reader<R: Read + Seek, F: FnMut(&SourceRef, String)
         depth,
         None,
         on_hand,
-        &mut |name, e| {
+        &mut |name: &str, e: &io::Error| {
             if first_err.is_none() {
                 first_err = Some(io::Error::new(e.kind(), format!("{name}: {e}")));
             }
@@ -2745,6 +3188,21 @@ fn stream_hands_from_file_ref_with_cancel<F: FnMut(&SourceRef, String)>(
     cancel: Option<&AtomicBool>,
     on_hand: &mut F,
 ) -> io::Result<usize> {
+    let mut first_err: Option<io::Error> = None;
+    let total = stream_hands_from_file_ref_core(path, cancel, on_hand, &mut |name, e| {
+        if first_err.is_none() {
+            first_err = Some(io::Error::new(e.kind(), format!("{name}: {e}")));
+        }
+    })?;
+    check_archive_first_err(total, first_err)
+}
+
+fn stream_hands_from_file_ref_core<F: FnMut(&SourceRef, String), FE: FnMut(&str, &io::Error)>(
+    path: &Path,
+    cancel: Option<&AtomicBool>,
+    on_hand: &mut F,
+    on_entry_err: &mut FE,
+) -> io::Result<usize> {
     if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
         return Err(io::Error::new(io::ErrorKind::Interrupted, "import cancelled"));
     }
@@ -2756,26 +3214,19 @@ fn stream_hands_from_file_ref_with_cancel<F: FnMut(&SourceRef, String)>(
 
     if lower.ends_with(".zip") {
         let file = File::open(path)?;
-        let mut first_err: Option<io::Error> = None;
-        let total = stream_hands_from_zip_reader_with_cancel(
+        return stream_hands_from_zip_reader_with_cancel(
             BufReader::new(file),
             path,
             None,
             0,
             cancel,
             on_hand,
-            &mut |name, e| {
-                if first_err.is_none() {
-                    first_err = Some(io::Error::new(e.kind(), format!("{name}: {e}")));
-                }
-            },
-        )?;
-        return check_archive_first_err(total, first_err);
+            on_entry_err,
+        );
     }
     if lower.ends_with(".7z") {
         let file = File::open(path)?;
-        let mut first_err: Option<io::Error> = None;
-        let total = stream_hands_from_7z_reader_with_cancel(
+        return stream_hands_from_7z_reader_with_cancel(
             BufReader::new(file),
             path,
             None,
@@ -2783,18 +3234,13 @@ fn stream_hands_from_file_ref_with_cancel<F: FnMut(&SourceRef, String)>(
             None,
             cancel,
             on_hand,
-            &mut |name, e| {
-                if first_err.is_none() {
-                    first_err = Some(io::Error::new(e.kind(), format!("{name}: {e}")));
-                }
-            },
-        )?;
-        return check_archive_first_err(total, first_err);
+            on_entry_err,
+        );
     }
     if is_external_archive_name(&lower) {
         let extracted = extract_external_archive_to_temp(path, cancel)?;
-        let mut first_err: Option<io::Error> = None;
-        let total = stream_hands_and_summaries_from_extracted_dir(
+        report_failed_entries(&extracted, on_entry_err);
+        return stream_hands_and_summaries_from_extracted_dir(
             extracted.path(),
             path,
             0,
@@ -2802,13 +3248,8 @@ fn stream_hands_from_file_ref_with_cancel<F: FnMut(&SourceRef, String)>(
             cancel,
             on_hand,
             &mut |_| {},
-            &mut |name, e| {
-                if first_err.is_none() {
-                    first_err = Some(io::Error::new(e.kind(), format!("{name}: {e}")));
-                }
-            },
-        )?;
-        return check_archive_first_err(total, first_err);
+            on_entry_err,
+        );
     }
     if lower.ends_with(".gz") {
         let file = File::open(path)?;
@@ -2818,8 +3259,7 @@ fn stream_hands_from_file_ref_with_cancel<F: FnMut(&SourceRef, String)>(
             reads: 0,
         }));
         if lower.ends_with(".zip.gz") {
-            let mut first_err: Option<io::Error> = None;
-            let total = stream_hands_from_zip_gz_reader_in_dir(
+            return stream_hands_from_zip_gz_reader_in_dir(
                 gz,
                 path,
                 None,
@@ -2827,13 +3267,8 @@ fn stream_hands_from_file_ref_with_cancel<F: FnMut(&SourceRef, String)>(
                 None,
                 cancel,
                 on_hand,
-                &mut |name, e| {
-                    if first_err.is_none() {
-                        first_err = Some(io::Error::new(e.kind(), format!("{name}: {e}")));
-                    }
-                },
-            )?;
-            return check_archive_first_err(total, first_err);
+                on_entry_err,
+            );
         }
         let src_ref = SourceRef::file(path);
         return split_hands_stream(gz, |h| on_hand(&src_ref, h));
@@ -2868,12 +3303,37 @@ pub fn stream_hands_from_path_with_cancel<F: FnMut(&SourceRef, String)>(
     cancel: Option<&AtomicBool>,
     mut on_hand: F,
 ) -> io::Result<usize> {
+    let mut first_err: Option<io::Error> = None;
+    let total = stream_hands_from_path_with_errors(
+        path,
+        cancel,
+        &mut on_hand,
+        &mut |name: &str, e: &io::Error| {
+            if first_err.is_none() {
+                first_err = Some(io::Error::new(e.kind(), format!("{name}: {e}")));
+            }
+        },
+    )?;
+    check_archive_first_err(total, first_err)
+}
+
+/// Stream all hands from a file or directory while reporting every failing archive entry even when
+/// other entries in the same container succeed.
+pub fn stream_hands_from_path_with_errors<
+    F: FnMut(&SourceRef, String),
+    FE: FnMut(&str, &io::Error),
+>(
+    path: &Path,
+    cancel: Option<&AtomicBool>,
+    mut on_hand: F,
+    mut on_entry_err: FE,
+) -> io::Result<usize> {
     const MAX_DIR_DEPTH: usize = 32;
     if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
         return Err(io::Error::new(io::ErrorKind::Interrupted, "import cancelled"));
     }
     if path.is_file() {
-        return stream_hands_from_file_ref_with_cancel(path, cancel, &mut on_hand);
+        return stream_hands_from_file_ref_core(path, cancel, &mut on_hand, &mut on_entry_err);
     }
     let mut visited: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
     let mut stack: Vec<(PathBuf, usize)> = vec![(path.to_path_buf(), 0usize)];
@@ -2907,7 +3367,7 @@ pub fn stream_hands_from_path_with_cancel<F: FnMut(&SourceRef, String)>(
             } else if meta.is_file() {
                 let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
                 if !is_skippable_entry_name(name) {
-                    total += stream_hands_from_file_ref_with_cancel(&p, cancel, &mut on_hand)?;
+                    total += stream_hands_from_file_ref_core(&p, cancel, &mut on_hand, &mut on_entry_err)?;
                 }
             }
         }
@@ -2969,6 +3429,28 @@ mod tests {
         // Windows-1252 (0x80 = €)
         let w1252 = b"Winamax Poker - buyIn: 18\x80 + 2\x80\r\n";
         assert_eq!(decode_text_bytes(w1252), "Winamax Poker - buyIn: 18€ + 2€\n");
+    }
+
+    #[test]
+    fn streaming_lines_cross_chunks_without_losing_text_or_limits() {
+        let chunk = StreamingLineReader::<&[u8]>::CHUNK_SIZE;
+        let first = "a".repeat(chunk - 1);
+        let second = "b".repeat(chunk - 2);
+        // First boundary splits CRLF, second splits the UTF-8 euro symbol.
+        let input = format!("{first}\r\n{second}€\n\nlast");
+        let mut lines = StreamingLineReader::new(input.as_bytes());
+        let mut scratch = String::new();
+        assert_eq!(lines.read_line(&mut scratch).unwrap(), Some(first.as_str()));
+        assert_eq!(lines.read_line(&mut scratch).unwrap().unwrap(), format!("{second}€"));
+        assert_eq!(lines.read_line(&mut scratch).unwrap(), Some(""));
+        assert_eq!(lines.read_line(&mut scratch).unwrap(), Some("last"));
+        assert_eq!(lines.read_line(&mut scratch).unwrap(), None);
+
+        let long = "z".repeat(MAX_SINGLE_LINE_BYTES);
+        let input = format!("{long}\n{long}!\n");
+        let mut lines = StreamingLineReader::new(input.as_bytes());
+        assert_eq!(lines.read_line(&mut scratch).unwrap(), Some(long.as_str()));
+        assert_eq!(lines.read_line(&mut scratch).unwrap_err().kind(), io::ErrorKind::InvalidData);
     }
 
     #[test]
@@ -3380,8 +3862,8 @@ You finished in 1st place.
         let xml = r#"<session sessioncode="777">
 <general><nickname>Hero</nickname><tournamentcode>T7</tournamentcode><tournamentname>Twister 5</tournamentname><gametype>Holdem NL</gametype><buyin>5</buyin><currency>EUR</currency><tablesize>3</tablesize></general>
 <game gamecode="1001"><general><startdate>2026-01-01 12:00:00</startdate><players>
-<player seat="1" name="Hero" chips="1490" dealer="1" win="90" bet="40"/>
-<player seat="2" name="V1" chips="10" dealer="0" win="0" bet="50"/>
+<player seat="1" name="Hero" chips="1490" dealer="1" win="90" bet="35"/>
+<player seat="2" name="V1" chips="60" dealer="0" win="0" bet="60"/>
 </players></general>
 <round no="0"><action no="1" player="Hero" type="15" sum="10"/><action no="2" player="V1" type="15" sum="10"/><action no="3" player="Hero" type="1" sum="25"/><action no="4" player="V1" type="2" sum="50"/></round>
 <round no="1"><cards type="Pocket" player="Hero">SA HK</cards><cards type="Pocket" player="V1">C2 D7</cards></round>
@@ -3408,5 +3890,109 @@ You finished in 1st place.
         assert_eq!(h1.bb_units, 500_000);
         assert_eq!(h2.sb_units, 250_000);
         assert_eq!(h2.bb_units, 500_000);
+    }
+
+    #[test]
+    fn v5078_k07_accept_seven_zip_partial_guards_and_windows_zip_partial() {
+        let dir = std::env::temp_dir().join(format!("pd_v5078_k07_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("healthy.txt"), b"ok").unwrap();
+        std::fs::write(dir.join("bad.txt"), b"corrupt").unwrap();
+
+        // Rejects wrong password and path traversal
+        assert!(accept_seven_zip_partial(
+            Some(2),
+            "ERROR: Data Error in encrypted file. Wrong password? : bad.txt\n",
+            &dir
+        )
+        .is_none());
+        assert!(accept_seven_zip_partial(
+            Some(2),
+            "ERROR: Data Error : ../evil.txt\n",
+            &dir
+        )
+        .is_none());
+
+        // Accepts clean entry error and deletes damaged file while keeping healthy.txt
+        let failed = accept_seven_zip_partial(Some(2), "ERROR: Data Error : bad.txt\r\n", &dir)
+            .expect("partial 7z extraction should accept single damaged entry");
+        assert_eq!(failed, vec!["bad.txt".to_string()]);
+        assert!(!dir.join("bad.txt").exists());
+        assert!(dir.join("healthy.txt").exists());
+
+        // Real Windows 7-Zip empirical check if installed
+        let seven_zip = Path::new(r"C:\Program Files\7-Zip\7z.exe");
+        if seven_zip.exists() {
+            let zpath = dir.join("partial.zip");
+            let f1 = dir.join("g1.txt");
+            let f2 = dir.join("b2.txt");
+            std::fs::write(&f1, "hello pokerdesk\n".repeat(20)).unwrap();
+            std::fs::write(&f2, "corrupt payload ".repeat(30)).unwrap();
+            let st = std::process::Command::new(seven_zip)
+                .args(["a", "-tzip"])
+                .arg(&zpath)
+                .arg(&f1)
+                .arg(&f2)
+                .status()
+                .unwrap();
+            assert!(st.success());
+            let mut raw = std::fs::read(&zpath).unwrap();
+            let second_pk = raw
+                .windows(4)
+                .enumerate()
+                .skip(4)
+                .find(|(_, w)| *w == b"PK\x03\x04")
+                .map(|(i, _)| i)
+                .unwrap();
+            for b in &mut raw[second_pk + 45..second_pk + 55] {
+                *b ^= 0xFF;
+            }
+            let corrupt_zip = dir.join("partial_corrupt.zip");
+            std::fs::write(&corrupt_zip, &raw).unwrap();
+            let backend = ExternalArchiveBackend::SevenZip(seven_zip.to_path_buf());
+            let ext_dir = dir.join("ext");
+            std::fs::create_dir_all(&ext_dir).unwrap();
+            let errs = run_extractor_with_cancel(&backend, &corrupt_zip, &ext_dir, &dir, None)
+                .expect("real Windows 7z partial extraction must succeed with failed entry list");
+            assert_eq!(errs.len(), 1);
+            assert!(dir_has_any_file(&ext_dir));
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn split_stream_parses_pt4_tournament_summary_without_breaking_on_tournament_hash() {
+        let pt4 = "\
+PokerTracker 4 Tournament Summary
+Site: Winning Poker Network
+Game: Holdem
+Tournament #: 34478243
+Started: 2026/12/03 22:00:00
+Buyin: $60.00
+Fee: $6.00
+Prize Pool: $30000.00
+Table Type: MTT (8 max) BOUNTY
+Tourney Type: No Limit
+Players: 500
+Place: 1, Player: Winner, Won: $5000.00, Bounty: $500.00,
+";
+        let mut hands = Vec::new();
+        let mut sums = Vec::new();
+        let count = split_hands_and_summaries_stream(
+            Cursor::new(pt4.as_bytes()),
+            |h| hands.push(h),
+            |s| sums.push(s),
+        )
+        .unwrap();
+        assert_eq!(count, 0);
+        assert!(hands.is_empty());
+        assert_eq!(sums.len(), 1);
+        assert_eq!(sums[0].room, pd_model::Room::Wpn);
+        assert_eq!(sums[0].tournament_id, "34478243");
+        assert_eq!(sums[0].buyin_cents, Some(6600));
+        assert_eq!(sums[0].rake_cents, Some(600));
+        assert_eq!(sums[0].format, Some(pd_model::GameFormat::Pko));
     }
 }

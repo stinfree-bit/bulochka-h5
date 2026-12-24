@@ -22,7 +22,8 @@ use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -716,9 +717,193 @@ pub async fn download_update(
     Ok(Json(build_status_dto(&state, &guard)))
 }
 
+pub(crate) const WINDOWS_UPDATE_RELAUNCH_CMD: &str = r#"@echo off
+chcp 65001 >nul
+setlocal DisableDelayedExpansion
+set /a TRIES=0
+set "TL_TMP=%TEMP%\pd_tl_%PD_WAIT_PID%.tmp"
+:wait_exit
+tasklist /FI "PID eq %PD_WAIT_PID%" /FO CSV /NH >"%TL_TMP%" 2>&1
+if errorlevel 1 goto wait_ps
+findstr /B /I /C:"ERROR:" "%TL_TMP%" >nul
+if not errorlevel 1 goto wait_ps
+findstr /C:",\"%PD_WAIT_PID%\"," "%TL_TMP%" >nul
+if errorlevel 1 goto wait_settle
+set /a TRIES+=1
+if %TRIES% GEQ 30 goto wait_settle
+ping -n 2 127.0.0.1 >nul
+goto wait_exit
+:wait_ps
+powershell -NoProfile -NonInteractive -Command "for ($i = 0; $i -lt 30; $i++) { if (-not (Get-Process -Id ([int]$env:PD_WAIT_PID) -ErrorAction SilentlyContinue)) { exit 0 }; Start-Sleep -Seconds 1 }" >nul 2>&1
+:wait_settle
+if defined TL_TMP del /q "%TL_TMP%" 2>nul
+ping -n 2 127.0.0.1 >nul
+if not defined PD_WAIT_PID goto run_verify
+"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -InputFormat None -Command "if (Get-Process -Id ([int]$env:PD_WAIT_PID) -ErrorAction SilentlyContinue) { exit 1 } else { exit 0 }" <nul >nul 2>&1
+if errorlevel 1 goto wait_timeout
+:run_verify
+call :verify_msi
+if errorlevel 1 goto cleanup
+set /a LOCK_TRIES=0
+:run_msi
+msiexec.exe /i "%PD_MSI_PATH%" /qb REBOOT=ReallySuppress /l*v "%PD_UPDATE_LOG%"
+set "MSI_RC=%ERRORLEVEL%"
+if "%MSI_RC%"=="0" goto relaunch
+if "%MSI_RC%"=="1618" goto retry_lock
+if "%MSI_RC%"=="3010" goto cleanup
+if "%MSI_RC%"=="1602" goto cleanup
+if "%MSI_RC%"=="1638" goto cleanup
+call :verify_msi
+if errorlevel 1 goto cleanup
+msiexec.exe /i "%PD_MSI_PATH%"
+set "MSI_RC=%ERRORLEVEL%"
+if "%MSI_RC%"=="0" goto relaunch
+goto cleanup
+:retry_lock
+set /a LOCK_TRIES+=1
+if %LOCK_TRIES% GEQ 3 goto fallback_ui
+ping -n 4 127.0.0.1 >nul
+call :verify_msi
+if errorlevel 1 goto cleanup
+goto run_msi
+:fallback_ui
+call :verify_msi
+if errorlevel 1 goto cleanup
+msiexec.exe /i "%PD_MSI_PATH%"
+set "MSI_RC=%ERRORLEVEL%"
+if "%MSI_RC%"=="0" goto relaunch
+goto cleanup
+:verify_msi
+if not defined PD_MSI_PATH exit /b 2
+if not defined PD_MSI_SHA256 exit /b 2
+if not defined PD_MSI_SIZE exit /b 2
+"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -InputFormat None -Command "$p=$env:PD_MSI_PATH; $it=Get-Item -LiteralPath $p -ErrorAction Stop; if ($it.Length -ne [int64]$env:PD_MSI_SIZE) { exit 2 }; $fs=[System.IO.File]::OpenRead($p); try { $sha=[System.Security.Cryptography.SHA256]::Create(); try { $h=[System.BitConverter]::ToString($sha.ComputeHash($fs)).Replace('-','').ToLowerInvariant() } finally { $sha.Dispose() } } finally { $fs.Dispose() }; if ($h -ne $env:PD_MSI_SHA256.ToLowerInvariant()) { exit 3 }" <nul >nul 2>&1
+exit /b %ERRORLEVEL%
+:relaunch
+set "PD_TARGET_EXE="
+set "PD_REG_DIR="
+for /f "tokens=2,*" %%A in ('reg query "HKCU\Software\Hand2Note5\Installer" /v InstallFolder 2^>nul ^| find /I "InstallFolder"') do set "PD_REG_DIR=%%B"
+if defined PD_REG_DIR if exist "%PD_REG_DIR%\Bulochka-h5.exe" set "PD_TARGET_EXE=%PD_REG_DIR%\Bulochka-h5.exe"
+if not defined PD_TARGET_EXE if exist "%PD_RELAUNCH_EXE%" set "PD_TARGET_EXE=%PD_RELAUNCH_EXE%"
+if not defined PD_TARGET_EXE if exist "%LOCALAPPDATA%\Programs\Bulochka-h5\Bulochka-h5.exe" set "PD_TARGET_EXE=%LOCALAPPDATA%\Programs\Bulochka-h5\Bulochka-h5.exe"
+if not defined PD_TARGET_EXE if exist "%LOCALAPPDATA%\Programs\Hand2Note 5\Bulochka-h5.exe" set "PD_TARGET_EXE=%LOCALAPPDATA%\Programs\Hand2Note 5\Bulochka-h5.exe"
+if not defined PD_TARGET_EXE goto cleanup
+set "PD_TARGET_DIR="
+for %%I in ("%PD_TARGET_EXE%") do set "PD_TARGET_DIR=%%~dpI"
+set "PD_CMD_PATH="
+set "PD_WAIT_PID="
+set "PD_MSI_PATH="
+set "PD_MSI_SHA256="
+set "PD_MSI_SIZE="
+set "PD_RELAUNCH_EXE="
+set "PD_UPDATE_LOG="
+start "" /D "%PD_TARGET_DIR%" "%PD_TARGET_EXE%"
+goto cleanup
+:wait_timeout
+if defined PD_UPDATE_LOG echo [%DATE% %TIME%] Updater abort: target PID %PD_WAIT_PID% is still running after wait timeout >>"%PD_UPDATE_LOG%" 2>nul
+:cleanup
+set "PD_MSI_SHA256="
+set "PD_MSI_SIZE="
+del /f /q "%~f0" >nul 2>&1
+"#;
+
+pub(crate) fn write_windows_update_relaunch_script(
+    updates_dir: &Path,
+    parent_pid: u32,
+) -> std::io::Result<PathBuf> {
+    fs::create_dir_all(updates_dir)?;
+    if let Ok(rd) = fs::read_dir(updates_dir) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                if name.starts_with("apply_update") && name.ends_with(".cmd") {
+                    let _ = fs::remove_file(&p);
+                }
+            }
+        }
+    }
+    let cmd_path = updates_dir.join(format!("apply_update_{parent_pid}.cmd"));
+    let crlf = WINDOWS_UPDATE_RELAUNCH_CMD
+        .replace("\r\n", "\n")
+        .replace('\n', "\r\n");
+    fs::write(&cmd_path, crlf.as_bytes())?;
+    Ok(cmd_path)
+}
+
+#[cfg(windows)]
+pub(crate) fn spawn_windows_msi_update_with_relaunch(
+    msi_path: &Path,
+    relaunch_exe: &Path,
+    updates_dir: &Path,
+    logs_dir: &Path,
+    parent_pid: u32,
+    expected_sha256: &str,
+    expected_size: u64,
+) -> std::io::Result<()> {
+    use std::os::windows::process::CommandExt;
+
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    fs::create_dir_all(logs_dir)?;
+    let log_path = logs_dir.join("msi_update.log");
+    let cmd_script_path = write_windows_update_relaunch_script(updates_dir, parent_pid)?;
+
+    let comspec = std::env::var_os("COMSPEC")
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "cmd.exe".into());
+    Command::new(comspec)
+        .current_dir(updates_dir)
+        .raw_arg("/D /S /C \"\"%PD_CMD_PATH%\"\"")
+        .env("PD_CMD_PATH", cmd_script_path.as_os_str())
+        .env("PD_WAIT_PID", parent_pid.to_string())
+        .env("PD_MSI_PATH", msi_path.as_os_str())
+        .env("PD_MSI_SHA256", expected_sha256)
+        .env("PD_MSI_SIZE", expected_size.to_string())
+        .env("PD_RELAUNCH_EXE", relaunch_exe.as_os_str())
+        .env("PD_UPDATE_LOG", log_path.as_os_str())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP)
+        .spawn()?;
+    Ok(())
+}
+
+/// Schedules a short delayed desktop exit so HTTP 200 flushes cleanly before `Bulochka-h5.exe`
+/// shuts down and releases its executable lock for Windows Installer (`msiexec.exe`).
+pub(crate) fn schedule_desktop_exit_for_update(state: &Arc<AppState>, delay: Duration) {
+    let Some(host) = state.window_host() else {
+        return;
+    };
+    tokio::spawn(async move {
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+        let _ = host.request_graceful_exit();
+    });
+}
+
 pub async fn launch_installer(
     State(state): State<Arc<AppState>>,
 ) -> ApiResult<Json<UpdateStatusDto>> {
+    if state
+        .update_launch_in_progress
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return Err(ApiError::conflict(
+            "Обновление уже запускается — дождитесь закрытия окна.",
+        ));
+    }
+    struct UpdateLaunchResetGuard<'a>(&'a std::sync::atomic::AtomicBool);
+    impl Drop for UpdateLaunchResetGuard<'_> {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
+    }
+    let mut launch_guard = Some(UpdateLaunchResetGuard(&state.update_launch_in_progress));
+
     let (msi_path, manifest) = {
         let guard = state
             .updater
@@ -746,18 +931,52 @@ pub async fn launch_installer(
     let msi_verify_path = msi_path.clone();
     let exp_size = manifest.windows_x64_msi.size_bytes;
     let exp_sha = manifest.windows_x64_msi.sha256.clone();
-    tokio::task::spawn_blocking(move || verify_file_sha256_and_size(&msi_verify_path, exp_size, &exp_sha))
+    let exp_sha_verify = exp_sha.clone();
+    tokio::task::spawn_blocking(move || verify_file_sha256_and_size(&msi_verify_path, exp_size, &exp_sha_verify))
         .await
         .map_err(|e| ApiError::internal(format!("join error: {e}")))?
         .map_err(ApiError::bad_request)?;
 
     #[cfg(windows)]
     {
-        Command::new("msiexec.exe")
-            .arg("/i")
-            .arg(&msi_path)
-            .spawn()
-            .map_err(|e| ApiError::internal(format!("failed to launch msiexec.exe: {e}")))?;
+        if state.window_host().is_some() {
+            let updates_root = updates_dir(&state);
+            let logs_dir = state
+                .config_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("."))
+                .join("logs");
+            if let Ok(relaunch_exe) = std::env::current_exe() {
+                spawn_windows_msi_update_with_relaunch(
+                    &msi_path,
+                    &relaunch_exe,
+                    &updates_root,
+                    &logs_dir,
+                    std::process::id(),
+                    &exp_sha,
+                    exp_size,
+                )
+                .map_err(|e| ApiError::internal(format!("failed to launch updater helper: {e}")))?;
+                schedule_desktop_exit_for_update(&state, Duration::from_millis(350));
+                std::mem::forget(launch_guard.take());
+            } else {
+                Command::new("msiexec.exe")
+                    .arg("/i")
+                    .arg(&msi_path)
+                    .spawn()
+                    .map_err(|e| ApiError::internal(format!("failed to launch msiexec.exe: {e}")))?;
+                schedule_desktop_exit_for_update(&state, Duration::from_millis(350));
+                std::mem::forget(launch_guard.take());
+            }
+        } else {
+            Command::new("msiexec.exe")
+                .arg("/i")
+                .arg(&msi_path)
+                .spawn()
+                .map_err(|e| ApiError::internal(format!("failed to launch msiexec.exe: {e}")))?;
+        }
     }
     #[cfg(not(windows))]
     {
@@ -766,6 +985,7 @@ pub async fn launch_installer(
         ));
     }
 
+    drop(launch_guard);
     get_status(State(state)).await
 }
 
@@ -960,5 +1180,324 @@ mod tests {
             let derived = hex_lower(&Sha256::digest(vk.as_bytes())[..4]);
             assert_eq!(*key_id, derived, "pinned key_id mismatch");
         }
+    }
+
+    #[tokio::test]
+    async fn schedule_desktop_exit_for_update_calls_host_and_skips_headless() {
+        use crate::state::{DesktopWindowHost, OpenHandWindowRequest};
+        use crate::ServerConfig;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct ExitHost {
+            calls: Arc<AtomicUsize>,
+            notify: Arc<tokio::sync::Notify>,
+        }
+
+        impl DesktopWindowHost for ExitHost {
+            fn open_hand_window(&self, _req: OpenHandWindowRequest) -> Result<u64, String> {
+                Err("unused".to_string())
+            }
+            fn set_window_always_on_top(&self, _window_id: u64, _on_top: bool) -> Result<(), String> {
+                Ok(())
+            }
+            fn resize_window(
+                &self,
+                _window_id: u64,
+                _width: u32,
+                _height: u32,
+                _mode: Option<String>,
+                _auto_fit: bool,
+            ) -> Result<(), String> {
+                Ok(())
+            }
+            fn request_graceful_exit(&self) -> Result<(), String> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                self.notify.notify_one();
+                Ok(())
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("pd_updater_exit_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let state = Arc::new(
+            AppState::new_with_config_path(ServerConfig::default(), dir.join("config.sqlite"))
+                .unwrap(),
+        );
+        // Headless server mode without DesktopWindowHost is a clean no-op
+        schedule_desktop_exit_for_update(&state, Duration::from_millis(1));
+        tokio::time::sleep(Duration::from_millis(25)).await;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let notify = Arc::new(tokio::sync::Notify::new());
+        state.set_window_host(Arc::new(ExitHost {
+            calls: Arc::clone(&calls),
+            notify: Arc::clone(&notify),
+        }));
+
+        schedule_desktop_exit_for_update(&state, Duration::from_millis(20));
+        tokio::time::timeout(Duration::from_secs(2), notify.notified())
+            .await
+            .expect("graceful desktop exit should fire promptly");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v5090_windows_update_relaunch_script_structure_and_pid_wait() {
+        assert!(WINDOWS_UPDATE_RELAUNCH_CMD.is_ascii());
+        for req in [
+            "chcp 65001",
+            "%PD_WAIT_PID%",
+            "%PD_MSI_PATH%",
+            "$env:PD_MSI_SHA256",
+            "$env:PD_MSI_SIZE",
+            "WindowsPowerShell\\v1.0\\powershell.exe",
+            "SHA256]::Create()",
+            "call :verify_msi",
+            ":verify_msi",
+            "%PD_RELAUNCH_EXE%",
+            "%PD_UPDATE_LOG%",
+            "REBOOT=ReallySuppress",
+            "\"%MSI_RC%\"==\"0\"",
+            "\"%MSI_RC%\"==\"1618\"",
+            "\"%MSI_RC%\"==\"3010\"",
+            "\"%MSI_RC%\"==\"1602\"",
+            "\"%MSI_RC%\"==\"1638\"",
+            "wait_timeout",
+            ":wait_timeout",
+            "if not defined PD_WAIT_PID goto run_verify",
+            "start \"\" /D \"%PD_TARGET_DIR%\" \"%PD_TARGET_EXE%\"",
+            "ping -n 2 127.0.0.1",
+            "findstr /C:",
+            "del /f /q \"%~f0\"",
+        ] {
+            assert!(
+                WINDOWS_UPDATE_RELAUNCH_CMD.contains(req),
+                "relaunch cmd script must contain {req}"
+            );
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "pd upd & (тест)_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let stale_old = dir.join("apply_update.cmd");
+        let stale_pid = dir.join("apply_update_999999.cmd");
+        fs::write(&stale_old, b"stale").unwrap();
+        fs::write(&stale_pid, b"stale").unwrap();
+        let cmd_path = write_windows_update_relaunch_script(&dir, std::process::id()).unwrap();
+        assert_eq!(
+            cmd_path.file_name().and_then(|n| n.to_str()),
+            Some(format!("apply_update_{}.cmd", std::process::id()).as_str())
+        );
+        assert!(!stale_old.exists(), "stale apply_update.cmd should be cleaned");
+        assert!(!stale_pid.exists(), "stale apply_update_*.cmd should be cleaned");
+        let written = fs::read_to_string(&cmd_path).unwrap();
+        assert!(written.contains("\r\n"), "Windows .cmd script must use CRLF");
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            // Probe env-var Unicode/spaces/&/() preservation + exact PID matching with /D /S /C
+            let sleeper = Command::new("cmd.exe")
+                .args(["/D", "/C", "ping -n 2 127.0.0.1 >nul"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn()
+                .unwrap();
+            let sleep_pid = sleeper.id();
+
+            let unicode_val = dir.join("Файл (v5) & тест.msi");
+            fs::write(&unicode_val, b"msi-placeholder").unwrap();
+
+            let test_cmd = dir.join("probe (1) & тест.cmd");
+            let marker_out = dir.join("out (1) & метка.txt");
+            let script_body = concat!(
+                "@echo off\r\n",
+                "chcp 65001 >nul\r\n",
+                "setlocal DisableDelayedExpansion\r\n",
+                "set /a TRIES=0\r\n",
+                "set \"TL_TMP=%TEMP%\\pd_tl_probe_%PD_WAIT_PID%.tmp\"\r\n",
+                ":wait_exit\r\n",
+                "tasklist /FI \"PID eq %PD_WAIT_PID%\" /FO CSV /NH >\"%TL_TMP%\" 2>&1\r\n",
+                "if errorlevel 1 goto wait_ps\r\n",
+                "findstr /B /I /C:\"ERROR:\" \"%TL_TMP%\" >nul\r\n",
+                "if not errorlevel 1 goto wait_ps\r\n",
+                "findstr /C:\",\\\"%PD_WAIT_PID%\\\",\" \"%TL_TMP%\" >nul\r\n",
+                "if errorlevel 1 goto done_wait\r\n",
+                "set /a TRIES+=1\r\n",
+                "if %TRIES% GEQ 30 goto done_wait\r\n",
+                "ping -n 2 127.0.0.1 >nul\r\n",
+                "goto wait_exit\r\n",
+                ":wait_ps\r\n",
+                "powershell -NoProfile -NonInteractive -Command \"$n=0; while ($n -lt 30 -and (Get-Process -Id ([int]$env:PD_WAIT_PID) -ErrorAction SilentlyContinue)) { $n++; Start-Sleep -Seconds 1 }; exit $n\" >nul 2>&1\r\n",
+                "set /a TRIES=%ERRORLEVEL%\r\n",
+                ":done_wait\r\n",
+                "if defined TL_TMP del /q \"%TL_TMP%\" 2>nul\r\n",
+                "> \"%PD_OUT_FILE%\" echo tries=%TRIES%\r\n",
+                "if exist \"%PD_UNICODE_ARG%\" >> \"%PD_OUT_FILE%\" echo unicode_ok=yes\r\n",
+                "exit /b 0\r\n",
+            );
+            fs::write(&test_cmd, script_body.as_bytes()).unwrap();
+
+            let t0 = std::time::Instant::now();
+            let st = Command::new("cmd.exe")
+                .current_dir(&dir)
+                .raw_arg("/D /S /C \"\"%PD_CMD_PATH%\"\"")
+                .env("PD_CMD_PATH", test_cmd.as_os_str())
+                .env("PD_WAIT_PID", sleep_pid.to_string())
+                .env("PD_OUT_FILE", marker_out.as_os_str())
+                .env("PD_UNICODE_ARG", unicode_val.as_os_str())
+                .creation_flags(CREATE_NO_WINDOW)
+                .status()
+                .unwrap();
+            let elapsed = t0.elapsed();
+            assert!(st.success(), "cmd probe script exited with {st}");
+            let _ = { let mut c = sleeper; let _ = c.wait(); };
+            assert!(
+                elapsed >= Duration::from_millis(700),
+                "PID waiter should wait for child process to exit before continuing (elapsed={elapsed:?})"
+            );
+            let out_txt = fs::read_to_string(&marker_out).unwrap();
+            assert!(
+                out_txt.contains("tries=1") || out_txt.contains("tries=2"),
+                "unexpected tries output: {out_txt}"
+            );
+            assert!(
+                out_txt.contains("unicode_ok=yes"),
+                "cmd probe must see Unicode/space/& path via quoted env var: {out_txt}"
+            );
+
+            // Execute the exact `:verify_msi` subroutine extracted from `WINDOWS_UPDATE_RELAUNCH_CMD`
+            assert!(!WINDOWS_UPDATE_RELAUNCH_CMD.contains("Get-FileHash"));
+            let idx = WINDOWS_UPDATE_RELAUNCH_CMD
+                .find("\n:verify_msi")
+                .map(|i| i + 1)
+                .expect(":verify_msi label must exist");
+            let verify_sub = &WINDOWS_UPDATE_RELAUNCH_CMD[idx..];
+            let msi_probe_file = dir.join("probe_installer.msi");
+            let msi_bytes = b"simulated-msi-payload-v5100-check";
+            fs::write(&msi_probe_file, msi_bytes).unwrap();
+            let real_sha = format!("{:x}", Sha256::digest(msi_bytes));
+            let verify_cmd = dir.join("verify_sub_probe.cmd");
+            let verify_script = format!(
+                "@echo off\r\nchcp 65001 >nul\r\nsetlocal DisableDelayedExpansion\r\ncall :verify_msi\r\nexit /b %ERRORLEVEL%\r\n{}",
+                verify_sub.replace("\r\n", "\n").replace('\n', "\r\n")
+            );
+            fs::write(&verify_cmd, verify_script.as_bytes()).unwrap();
+
+            let st_ok = Command::new("cmd.exe")
+                .current_dir(&dir)
+                .raw_arg("/D /S /C \"\"%PD_CMD_PATH%\"\"")
+                .env("PD_CMD_PATH", verify_cmd.as_os_str())
+                .env("PD_MSI_PATH", msi_probe_file.as_os_str())
+                .env("PD_MSI_SHA256", &real_sha)
+                .env("PD_MSI_SIZE", msi_bytes.len().to_string())
+                .creation_flags(CREATE_NO_WINDOW)
+                .status()
+                .unwrap();
+            assert!(st_ok.success(), ":verify_msi must succeed on matching size+SHA256");
+
+            // Tampered byte with identical size must fail closed!
+            let mut tampered = msi_bytes.to_vec();
+            tampered[0] ^= 0xFF;
+            fs::write(&msi_probe_file, &tampered).unwrap();
+            let st_bad_sha = Command::new("cmd.exe")
+                .current_dir(&dir)
+                .raw_arg("/D /S /C \"\"%PD_CMD_PATH%\"\"")
+                .env("PD_CMD_PATH", verify_cmd.as_os_str())
+                .env("PD_MSI_PATH", msi_probe_file.as_os_str())
+                .env("PD_MSI_SHA256", &real_sha)
+                .env("PD_MSI_SIZE", msi_bytes.len().to_string())
+                .creation_flags(CREATE_NO_WINDOW)
+                .status()
+                .unwrap();
+            assert!(!st_bad_sha.success(), ":verify_msi must fail on tampered byte");
+
+            // Size mismatch must fail closed!
+            let st_bad_size = Command::new("cmd.exe")
+                .current_dir(&dir)
+                .raw_arg("/D /S /C \"\"%PD_CMD_PATH%\"\"")
+                .env("PD_CMD_PATH", verify_cmd.as_os_str())
+                .env("PD_MSI_PATH", msi_probe_file.as_os_str())
+                .env("PD_MSI_SHA256", &real_sha)
+                .env("PD_MSI_SIZE", (msi_bytes.len() + 1).to_string())
+                .creation_flags(CREATE_NO_WINDOW)
+                .status()
+                .unwrap();
+            assert!(!st_bad_size.success(), ":verify_msi must fail on size mismatch");
+
+            // D-06: Wait-timeout guard before `:run_verify` must log abort and never enter install.
+            let wait_idx = WINDOWS_UPDATE_RELAUNCH_CMD
+                .find("\n:wait_settle")
+                .map(|i| i + 1)
+                .expect(":wait_settle label must exist");
+            let run_verify_idx = WINDOWS_UPDATE_RELAUNCH_CMD
+                .find("\n:run_verify")
+                .map(|i| i + 1)
+                .expect(":run_verify label must exist");
+            let timeout_idx = WINDOWS_UPDATE_RELAUNCH_CMD
+                .find("\n:wait_timeout")
+                .map(|i| i + 1)
+                .expect(":wait_timeout label must exist");
+            let wait_slice = &WINDOWS_UPDATE_RELAUNCH_CMD[wait_idx..run_verify_idx];
+            let timeout_slice = &WINDOWS_UPDATE_RELAUNCH_CMD[timeout_idx..];
+            let marker_file = dir.join("ran_verify_marker.txt");
+            let abort_log = dir.join("abort_timeout.log");
+            let timeout_probe_cmd = dir.join("wait_timeout_probe.cmd");
+            let timeout_script = format!(
+                "@echo off\r\nchcp 65001 >nul\r\nsetlocal DisableDelayedExpansion\r\n{}\r\n:run_verify\r\necho REACHED_VERIFY >\"%PD_MARKER_FILE%\"\r\ngoto cleanup\r\n{}",
+                wait_slice.replace("\r\n", "\n").replace('\n', "\r\n"),
+                timeout_slice
+                    .replace("del /f /q \"%~f0\" >nul 2>&1", "exit /b 0")
+                    .replace("\r\n", "\n")
+                    .replace('\n', "\r\n")
+            );
+            fs::write(&timeout_probe_cmd, timeout_script.as_bytes()).unwrap();
+            assert!(timeout_probe_cmd.is_file(), "timeout probe script must exist on disk");
+
+            let mut still_alive = Command::new("cmd.exe")
+                .args(["/D", "/C", "ping -n 15 127.0.0.1 >nul"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn()
+                .unwrap();
+            let alive_pid = still_alive.id();
+            let out_timeout = Command::new("cmd.exe")
+                .current_dir(&dir)
+                .raw_arg("/D /S /C \"\"%PD_CMD_PATH%\"\"")
+                .env("PD_CMD_PATH", timeout_probe_cmd.as_os_str())
+                .env("PD_WAIT_PID", alive_pid.to_string())
+                .env("PD_UPDATE_LOG", abort_log.as_os_str())
+                .env("PD_MARKER_FILE", marker_file.as_os_str())
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .unwrap();
+            let _ = still_alive.kill();
+            let _ = still_alive.wait();
+            assert!(
+                out_timeout.status.success(),
+                "wait_timeout branch should exit cleanly (code={:?} stdout={} stderr={})",
+                out_timeout.status.code(),
+                String::from_utf8_lossy(&out_timeout.stdout),
+                String::from_utf8_lossy(&out_timeout.stderr)
+            );
+            assert!(
+                !marker_file.exists(),
+                "must NOT reach :run_verify / msiexec when PD_WAIT_PID stays alive"
+            );
+            let abort_txt = fs::read_to_string(&abort_log).unwrap_or_default();
+            assert!(
+                abort_txt.contains("still running after wait timeout"),
+                "expected timeout abort line in log, got: {abort_txt}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

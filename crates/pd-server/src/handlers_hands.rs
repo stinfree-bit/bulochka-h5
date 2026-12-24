@@ -3,7 +3,7 @@ use crate::dto::{
     game_type_str, street_str,
 };
 use crate::error::{ApiError, ApiResult};
-use crate::handlers_players::{quick_stats_for_player_game_cancellable, PlayerQuickStats};
+use crate::handlers_players::{quick_stats_for_player_game_cancellable, ReplayerQuickStats};
 use crate::state::{AppState, CancelOnDrop};
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::Json;
@@ -26,6 +26,8 @@ use std::sync::Arc;
 #[derive(Deserialize)]
 pub struct GetHandQuery {
     pub target_player_id: Option<u64>,
+    #[serde(default)]
+    pub alias_id: Option<i64>,
 }
 
 #[derive(Serialize)]
@@ -46,6 +48,10 @@ pub struct SeatLiveStatsDto {
     pub pfr_pct: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub game_type: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub stats_unavailable: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stats_status: Option<&'static str>,
 }
 
 #[derive(Serialize)]
@@ -61,9 +67,9 @@ pub struct HandSeatDto {
     pub hole_cards: Vec<String>,
     pub net: f64,
     pub net_bb: f64,
-    pub ev_net: f64,
-    pub ev_net_bb: f64,
-    pub ev_diff_bb: f64,
+    pub ev_net: Option<f64>,
+    pub ev_net_bb: Option<f64>,
+    pub ev_diff_bb: Option<f64>,
     pub went_to_sd: bool,
     pub won_at_sd: bool,
     pub won_any_pot: bool,
@@ -174,8 +180,8 @@ pub struct PlainAllinEvDto {
     pub position: String,
     pub player_name: String,
     pub net_bb: f64,
-    pub ev_net_bb: f64,
-    pub ev_diff_bb: f64,
+    pub ev_net_bb: Option<f64>,
+    pub ev_diff_bb: Option<f64>,
 }
 
 #[derive(Serialize)]
@@ -200,6 +206,8 @@ pub struct PlainViewDto {
 #[derive(Serialize)]
 pub struct HandDetailResponse {
     pub hand_uid: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub db_uuid: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub room_hand_id: Option<String>,
     pub room: String,
@@ -233,6 +241,8 @@ pub struct HandDetailResponse {
     pub total_pot: f64,
     pub total_pot_bb: f64,
     pub flags: HandFlagsDto,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allin_ev_unavailable_reason: Option<&'static str>,
     pub boards: Vec<Vec<String>>,
     pub board_texture_labels: Vec<&'static str>,
     pub seats: Vec<HandSeatDto>,
@@ -241,6 +251,8 @@ pub struct HandDetailResponse {
     pub has_raw_text: bool,
     pub raw_text: Option<String>,
     pub export_hh: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ev_pending: bool,
 }
 
 fn action_slug_and_color(action: ActionKind, is_allin: bool) -> (&'static str, &'static str) {
@@ -341,6 +353,7 @@ pub async fn get_hand(
 ) -> ApiResult<Json<HandDetailResponse>> {
     let (_p, db_arc) = state.active_db()?;
     let target_pid = query.target_player_id;
+    let alias_id = query.alias_id;
     let client_cancelled = Arc::new(AtomicBool::new(false));
     let _drop_guard = CancelOnDrop(client_cancelled.clone());
     let state_cl = state.clone();
@@ -359,7 +372,20 @@ pub async fn get_hand(
         let stored = db
             .get_hand_by_uid(hand_uid)?
             .ok_or_else(|| ApiError::not_found(format!("hand {hand_uid} not found")))?;
-        build_hand_detail_from_stored_with_cancel(&db, &stored, target_pid, Some(&state_cl), &is_aborted)
+        let eff_target_pid = if alias_id.is_some()
+            || target_pid.is_some_and(|pid| !stored.players.iter().any(|p| p.player_id == pid))
+        {
+            crate::handlers_bulochka::resolve_target_player_for_hand(
+                &state_cl,
+                &db,
+                &stored,
+                target_pid,
+                alias_id,
+            )
+        } else {
+            target_pid
+        };
+        build_hand_detail_from_stored_with_cancel(&db, &stored, eff_target_pid, Some(&state_cl), &is_aborted)
     })
     .await
     .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
@@ -383,7 +409,7 @@ fn resolve_seat_quick_stats(
     state: Option<&AppState>,
     db_sig: &str,
     is_cancelled: &dyn Fn() -> bool,
-) -> ApiResult<PlayerQuickStats> {
+) -> ApiResult<ReplayerQuickStats> {
     if is_cancelled() {
         return Err(ApiError::cancelled("hand detail cancelled by client"));
     }
@@ -394,8 +420,7 @@ fn resolve_seat_quick_stats(
                 return Ok(cached);
             }
         }
-        let computed = quick_stats_for_player_game_cancellable(db, player_id, game_type, is_cancelled)
-            .ok_or_else(|| ApiError::cancelled("hand detail cancelled by client"))?;
+        let computed = quick_stats_for_player_game_cancellable(db, player_id, game_type, is_cancelled)?;
         if let Ok(mut cache) = st.quick_stats_game_cache.lock() {
             if cache.len() >= 8_192 {
                 cache.clear();
@@ -405,7 +430,6 @@ fn resolve_seat_quick_stats(
         Ok(computed)
     } else {
         quick_stats_for_player_game_cancellable(db, player_id, game_type, is_cancelled)
-            .ok_or_else(|| ApiError::cancelled("hand detail cancelled by client"))
     }
 }
 
@@ -433,7 +457,7 @@ fn build_hand_detail_from_stored_with_cancel(
     let gt = GameType::from_u8(stored.hand.game_type);
     let gt_label = game_type_display(gt).to_string();
     let db_sig = if state.is_some() {
-        db.db_snapshot_sig()
+        format!("{}|{}|{}", db.instance_id(), db.db_uuid(), db.db_snapshot_sig())
     } else {
         String::new()
     };
@@ -451,10 +475,16 @@ fn build_hand_detail_from_stored_with_cancel(
             .map(|(_, n)| n.clone())
             .unwrap_or_else(|| format!("Seat {}", p.seat_no));
         let stats = SeatLiveStatsDto {
-            hands: live.hands,
-            vpip_pct: live.vpip_pct(),
-            pfr_pct: live.pfr_pct(),
-            game_type: Some(gt_label.clone()),
+            hands: live.stats.hands,
+            vpip_pct: live.stats.vpip_pct(),
+            pfr_pct: live.stats.pfr_pct(),
+            game_type: if live.game_scoped {
+                Some(gt_label.clone())
+            } else {
+                None
+            },
+            stats_unavailable: live.stats_unavailable,
+            stats_status: live.stats_status,
         };
         resolved_players.push((p, name, stats));
     }
@@ -468,6 +498,8 @@ fn build_hand_detail_from_stored_with_cancel(
         export_hh,
         target_pid,
         None,
+        Some(db.db_uuid().to_string()),
+        db.has_ev_overlay_backfill_pending(),
     )
 }
 
@@ -488,6 +520,8 @@ pub(crate) fn build_hand_detail_from_canonical(
                 vpip_pct: None,
                 pfr_pct: None,
                 game_type: None,
+                stats_unavailable: false,
+                stats_status: None,
             };
             (p.rec, p.player_name, stats)
         })
@@ -501,6 +535,8 @@ pub(crate) fn build_hand_detail_from_canonical(
         ch.raw_text.clone(),
         None,
         target_nick,
+        None,
+        false,
     )
 }
 
@@ -512,6 +548,8 @@ fn build_hand_detail_core(
     export_hh: String,
     target_pid: Option<u64>,
     target_nick: Option<&str>,
+    db_uuid: Option<String>,
+    ev_pending: bool,
 ) -> ApiResult<HandDetailResponse> {
     let room = Room::from_u8(h.room_id);
     let game_type = GameType::from_u8(h.game_type);
@@ -581,9 +619,9 @@ fn build_hand_detail_core(
             hole_cards,
             net: units_to_f64(p.net_units),
             net_bb,
-            ev_net: units_to_f64(p.ev_net_units),
-            ev_net_bb,
-            ev_diff_bb: ev_net_bb - net_bb,
+            ev_net: (!ev_pending).then_some(units_to_f64(p.ev_net_units)),
+            ev_net_bb: (!ev_pending).then_some(ev_net_bb),
+            ev_diff_bb: (!ev_pending).then_some(ev_net_bb - net_bb),
             went_to_sd: (p.preflop_flags & pf_flags::WENT_TO_SD) != 0,
             won_at_sd: (p.preflop_flags & pf_flags::WON_AT_SD) != 0,
             won_any_pot: (p.preflop_flags & pf_flags::WON_ANY_POT) != 0,
@@ -1063,10 +1101,10 @@ fn build_hand_detail_core(
         .collect();
 
     let has_allin_ev = (h.flags & hand_flags::HAS_ALLIN_EQUITY) != 0;
-    let allin_ev: Vec<PlainAllinEvDto> = if has_allin_ev {
+    let allin_ev: Vec<PlainAllinEvDto> = if has_allin_ev && !ev_pending {
         seats
             .iter()
-            .filter(|s| (s.ev_diff_bb).abs() > 1e-4 || s.went_to_sd)
+            .filter(|s| s.ev_diff_bb.is_some_and(|d| d.abs() > 1e-4) || s.went_to_sd)
             .map(|s| PlainAllinEvDto {
                 seat_no: s.seat_no,
                 position: s.position.clone(),
@@ -1209,6 +1247,7 @@ fn build_hand_detail_core(
 
     Ok(HandDetailResponse {
         hand_uid: h.hand_uid,
+        db_uuid,
         room_hand_id,
         room: room.as_str().to_string(),
         game_type: game_type_str(game_type),
@@ -1254,6 +1293,13 @@ fn build_hand_detail_core(
             has_allin_equity: has_allin_ev,
             has_timings: (h.flags & hand_flags::HAS_TIMINGS) != 0,
         },
+        allin_ev_unavailable_reason: if (h.flags & hand_flags::ALLIN_EV_CONFLICTING_POT) != 0 {
+            Some("conflicting_main_pot")
+        } else if (h.flags & hand_flags::ALLIN_EV_TOO_MANY_PLAYERS) != 0 {
+            Some("too_many_players")
+        } else {
+            None
+        },
         boards,
         board_texture_labels: board_texture_labels(h.board_texture_bits),
         seats,
@@ -1275,6 +1321,7 @@ fn build_hand_detail_core(
         has_raw_text,
         raw_text: raw_text_opt,
         export_hh,
+        ev_pending,
     })
 }
 
@@ -1287,6 +1334,8 @@ pub struct HandSummariesRequest {
     pub hand_uids: Vec<u64>,
     #[serde(default)]
     pub target_player_id: Option<u64>,
+    #[serde(default)]
+    pub alias_id: Option<i64>,
 }
 
 #[derive(Serialize)]
@@ -1308,10 +1357,11 @@ pub struct HandSummariesResponse {
     pub items: Vec<HandPreviewItemDto>,
 }
 
-fn build_hand_preview_item(
+fn build_hand_preview_item_with_names(
     db: &Database,
     stored: &StoredHand,
     target_pid: Option<u64>,
+    player_names: Option<&HashMap<u64, (Room, String)>>,
 ) -> HandPreviewItemDto {
     let h = stored.hand;
     let uid = h.hand_uid;
@@ -1341,9 +1391,9 @@ fn build_hand_preview_item(
         .or_else(|| stored.players.first());
 
     let (position, player_name, hole_cards, net_bb) = if let Some(p) = focus {
-        let name = db
-            .player_name_owned(p.player_id)
-            .map(|(_, n)| n)
+        let name = player_names
+            .and_then(|m| m.get(&p.player_id).map(|(_, n)| n.clone()))
+            .or_else(|| db.player_name_owned(p.player_id).map(|(_, n)| n))
             .unwrap_or_else(|| format!("Seat {}", p.seat_no));
         let mut hc = Vec::with_capacity(p.hole_len as usize);
         for i in 0..(p.hole_len as usize).min(6) {
@@ -1400,6 +1450,30 @@ fn build_hand_preview_item(
     }
 }
 
+fn build_hand_preview_item(
+    db: &Database,
+    stored: &StoredHand,
+    target_pid: Option<u64>,
+) -> HandPreviewItemDto {
+    build_hand_preview_item_with_names(db, stored, target_pid, None)
+}
+
+fn select_deal_seat_for_export<'a>(
+    players_sorted: &'a [PlayerHandRec],
+    hero_seat_no: Option<u8>,
+) -> Option<&'a PlayerHandRec> {
+    if let Some(hs) = hero_seat_no {
+        return players_sorted.iter().find(|p| p.seat_no == hs && p.hole_len > 0);
+    }
+    if let Some(hero_rec) = players_sorted
+        .iter()
+        .find(|p| (p.preflop_flags & pd_model::pf_flags::IS_HERO) != 0)
+    {
+        return (hero_rec.hole_len > 0).then_some(hero_rec);
+    }
+    players_sorted.iter().find(|p| p.hole_len > 0)
+}
+
 pub async fn batch_hand_summaries(
     State(state): State<Arc<AppState>>,
     Json(req): Json<HandSummariesRequest>,
@@ -1407,17 +1481,62 @@ pub async fn batch_hand_summaries(
     let (_p, db_arc) = state.active_db()?;
     let uids: Vec<u64> = req.hand_uids.into_iter().take(500).collect();
     let target_pid = req.target_player_id;
+    let alias_id = req.alias_id;
+    let state_cl = state.clone();
 
     let items = tokio::task::spawn_blocking(move || -> ApiResult<Vec<HandPreviewItemDto>> {
         let db = db_arc
             .read()
             .map_err(|_| ApiError::internal("db lock poisoned"))?;
-        let mut out = Vec::with_capacity(uids.len());
-        for uid in uids {
-            let Some(stored) = db.get_hand_by_uid(uid)? else {
-                continue;
-            };
-            out.push(build_hand_preview_item(&db, &stored, target_pid));
+        let alias_pids: Option<HashSet<u64>> = alias_id
+            .filter(|&a| a > 0)
+            .and_then(|aid| {
+                crate::dto::resolve_subject_global(
+                    &state_cl,
+                    &db,
+                    &crate::dto::SubjectSpec::Alias { alias_id: aid },
+                )
+                .ok()
+                .and_then(|(s, _)| s.explicit_members())
+                .map(|ms| ms.into_iter().map(|m| m.player_id).collect())
+            });
+        let batch = db.get_hand_records_batch_no_raw(&uids)?;
+        let mut resolved: Vec<(StoredHand, Option<u64>)> = Vec::with_capacity(uids.len());
+        let mut focus_pids: Vec<u64> = Vec::with_capacity(uids.len());
+        for stored in batch.into_iter().flatten() {
+            let resolved_pid =
+                crate::handlers_bulochka::resolve_target_player_for_hand_with_alias_pids(
+                    &stored,
+                    target_pid,
+                    alias_pids.as_ref(),
+                );
+            let focus_pid = resolved_pid
+                .and_then(|pid| stored.players.iter().find(|p| p.player_id == pid))
+                .or_else(|| {
+                    stored
+                        .players
+                        .iter()
+                        .find(|p| (p.preflop_flags & pf_flags::IS_HERO) != 0)
+                })
+                .or_else(|| stored.players.iter().find(|p| p.hole_len >= 2))
+                .or_else(|| stored.players.first())
+                .map(|p| p.player_id);
+            if let Some(pid) = focus_pid {
+                focus_pids.push(pid);
+            }
+            resolved.push((stored, resolved_pid));
+        }
+        focus_pids.sort_unstable();
+        focus_pids.dedup();
+        let names_map = db.player_names_batch(&focus_pids);
+        let mut out = Vec::with_capacity(resolved.len());
+        for (stored, resolved_pid) in resolved {
+            out.push(build_hand_preview_item_with_names(
+                &db,
+                &stored,
+                resolved_pid,
+                Some(&names_map),
+            ));
         }
         Ok(out)
     })
@@ -1495,17 +1614,30 @@ fn build_folders_snapshot(
     all_bookmarks: &[HandBookmarkRecord],
 ) -> ApiResult<(Vec<HandBookmarkFolderDto>, HashMap<i64, String>, usize, usize)> {
     let raw_folders = db.list_hand_bookmark_folders()?;
-    let mut folders = Vec::with_capacity(raw_folders.len());
     let mut names = HashMap::with_capacity(raw_folders.len());
-    for (rec, count) in raw_folders {
+    for (rec, _) in &raw_folders {
         names.insert(rec.folder_id, rec.name.clone());
-        folders.push(HandBookmarkFolderDto::from_record(rec, count));
     }
-    let total_all = all_bookmarks.len();
-    let unfiled_count = all_bookmarks
-        .iter()
-        .filter(|b| b.folder_id.is_none_or(|fid| !names.contains_key(&fid)))
-        .count();
+    let mut live_counts: HashMap<i64, usize> = HashMap::with_capacity(raw_folders.len());
+    let mut total_all = 0usize;
+    let mut unfiled_count = 0usize;
+    for b in all_bookmarks {
+        if !db.hand_uid_is_live(b.hand_uid) {
+            continue;
+        }
+        total_all += 1;
+        match b.folder_id.filter(|fid| names.contains_key(fid)) {
+            Some(fid) => *live_counts.entry(fid).or_insert(0) += 1,
+            None => unfiled_count += 1,
+        }
+    }
+    let folders = raw_folders
+        .into_iter()
+        .map(|(rec, _)| {
+            let cnt = live_counts.get(&rec.folder_id).copied().unwrap_or(0);
+            HandBookmarkFolderDto::from_record(rec, cnt)
+        })
+        .collect();
     Ok((folders, names, unfiled_count, total_all))
 }
 
@@ -1613,6 +1745,14 @@ pub struct UpsertStarredHandRequest {
     pub note: Option<String>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub folder_id: Option<Option<i64>>,
+    #[serde(default)]
+    pub expected_db_uuid: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+pub struct DeleteStarredHandQuery {
+    #[serde(default)]
+    pub expected_db_uuid: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -1633,6 +1773,8 @@ pub struct CreateStarredFolderRequest {
     pub name: String,
     #[serde(default)]
     pub color: Option<String>,
+    #[serde(default)]
+    pub expected_db_uuid: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -1710,6 +1852,7 @@ pub async fn list_starred_hand_ids(
         let (folders, names, unfiled_count, total_all) = build_folders_snapshot(&db, &all)?;
         let items: Vec<HandBookmarkDto> = all
             .into_iter()
+            .filter(|r| db.hand_uid_is_live(r.hand_uid))
             .map(|r| HandBookmarkDto::from_record(r, &names))
             .collect();
         Ok(StarredHandIdsResponse {
@@ -1742,6 +1885,7 @@ pub async fn list_starred_hands(
             .map_err(|_| ApiError::internal("db lock poisoned"))?;
         let all = db.list_hand_bookmarks()?;
         let (folders, names, unfiled_count, total_all) = build_folders_snapshot(&db, &all)?;
+        let mut stale_count = 0usize;
         let filtered: Vec<HandBookmarkRecord> = all
             .into_iter()
             .filter(|b| {
@@ -1753,15 +1897,21 @@ pub async fn list_starred_hands(
                     true
                 }
             })
+            .filter(|b| {
+                if db.hand_uid_is_live(b.hand_uid) {
+                    true
+                } else {
+                    stale_count += 1;
+                    false
+                }
+            })
             .collect();
         let total = filtered.len();
         let start = offset.min(total);
-        let mut stale_count = 0usize;
         let mut items = Vec::with_capacity(limit.min(total.saturating_sub(start)));
 
         for b in filtered.into_iter().skip(start).take(limit) {
             let Some(stored) = db.get_hand_by_uid(b.hand_uid)? else {
-                stale_count += 1;
                 continue;
             };
             let preview = build_hand_preview_item(&db, &stored, b.target_player_id);
@@ -1815,6 +1965,17 @@ pub async fn list_starred_hands(
     Ok(Json(resp))
 }
 
+fn check_expected_db_uuid(db: &pd_storage::Database, expected: Option<&str>) -> ApiResult<()> {
+    if let Some(exp) = expected.map(str::trim).filter(|s| !s.is_empty()) {
+        if exp != db.db_uuid() {
+            return Err(ApiError::conflict(
+                "Активная база данных изменилась — обновите окно перед изменением избранного.",
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub async fn upsert_starred_hand(
     State(state): State<Arc<AppState>>,
     AxumPath(uid): AxumPath<u64>,
@@ -1824,11 +1985,13 @@ pub async fn upsert_starred_hand(
     let note_norm = req.note.as_deref().map(normalize_star_note);
     let target_pid = req.target_player_id;
     let folder_id = req.folder_id;
+    let expected_db_uuid = req.expected_db_uuid;
 
     let resp = tokio::task::spawn_blocking(move || -> ApiResult<StarredHandUpsertResponse> {
         let mut db = db_arc
             .write()
             .map_err(|_| ApiError::internal("db lock poisoned"))?;
+        check_expected_db_uuid(&db, expected_db_uuid.as_deref())?;
         if db.get_hand_by_uid(uid)?.is_none() {
             return Err(ApiError::not_found(format!("hand #{uid} not found")));
         }
@@ -1877,6 +2040,7 @@ pub async fn create_starred_folder(
     let (_p, db_arc) = state.active_db()?;
     let name = req.name.trim().to_string();
     let color = req.color.unwrap_or_default();
+    let expected_db_uuid = req.expected_db_uuid;
     if name.is_empty() {
         return Err(ApiError::bad_request("Имя папки не может быть пустым"));
     }
@@ -1884,6 +2048,7 @@ pub async fn create_starred_folder(
         let mut db = db_arc
             .write()
             .map_err(|_| ApiError::internal("db lock poisoned"))?;
+        check_expected_db_uuid(&db, expected_db_uuid.as_deref())?;
         let created = db
             .create_hand_bookmark_folder(&name, &color)
             .map_err(map_folder_storage_err)?;
@@ -1998,14 +2163,21 @@ pub async fn move_starred_hands(
 pub async fn delete_starred_hand(
     State(state): State<Arc<AppState>>,
     AxumPath(uid): AxumPath<u64>,
+    Query(q): Query<DeleteStarredHandQuery>,
 ) -> ApiResult<Json<DeleteStarredHandResponse>> {
     let (_p, db_arc) = state.active_db()?;
+    let expected_db_uuid = q.expected_db_uuid;
     let resp = tokio::task::spawn_blocking(move || -> ApiResult<DeleteStarredHandResponse> {
         let mut db = db_arc
             .write()
             .map_err(|_| ApiError::internal("db lock poisoned"))?;
+        check_expected_db_uuid(&db, expected_db_uuid.as_deref())?;
         let removed = db.delete_hand_bookmark(uid)?;
-        let total_starred = db.list_hand_bookmarks()?.len();
+        let total_starred = db
+            .list_hand_bookmarks()?
+            .into_iter()
+            .filter(|b| db.hand_uid_is_live(b.hand_uid))
+            .count();
         Ok(DeleteStarredHandResponse {
             removed,
             total_starred,
@@ -2120,7 +2292,13 @@ pub struct OpenHandWindowApiRequest {
     #[serde(default)]
     pub target_player_id: Option<u64>,
     #[serde(default)]
+    pub alias_id: Option<i64>,
+    #[serde(default)]
     pub hand_list: Vec<u64>,
+    #[serde(default)]
+    pub hand_targets: Vec<Option<u64>>,
+    #[serde(default)]
+    pub hand_aliases: Vec<Option<i64>>,
     #[serde(default)]
     pub mode: Option<String>,
     #[serde(default)]
@@ -2131,6 +2309,8 @@ pub struct OpenHandWindowApiRequest {
     pub title: Option<String>,
     #[serde(default)]
     pub db_path: Option<String>,
+    #[serde(default)]
+    pub db_uuid: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -2152,6 +2332,8 @@ pub struct OpenPopupWindowApiRequest {
     pub filter_json: Option<String>,
     #[serde(default)]
     pub db_path: Option<String>,
+    #[serde(default)]
+    pub db_uuid: Option<String>,
     #[serde(default)]
     pub zoom: Option<f64>,
     #[serde(default)]
@@ -2198,27 +2380,54 @@ pub async fn open_hand_window(
     if let Some(pid) = req.target_player_id {
         q.push_str(&format!("&target={pid}"));
     }
+    if let Some(aid) = req.alias_id.filter(|&a| a > 0) {
+        q.push_str(&format!("&alias_id={aid}"));
+    }
     if req.hand_list.len() > 1 {
         const WINDOW_MAX: usize = 120;
         const HALF: usize = 60;
         let len = req.hand_list.len();
-        let slice = if len <= WINDOW_MAX {
-            &req.hand_list[..]
+        let (start, end) = if len <= WINDOW_MAX {
+            (0, len)
         } else if let Some(pos) = req.hand_list.iter().position(|&u| u == req.hand_uid) {
             let mut start = pos.saturating_sub(HALF);
             let end = (start + WINDOW_MAX).min(len);
             if end - start < WINDOW_MAX {
                 start = end.saturating_sub(WINDOW_MAX);
             }
-            &req.hand_list[start..end]
+            (start, end)
         } else {
-            &req.hand_list[..WINDOW_MAX]
+            (0, WINDOW_MAX)
         };
+        let slice = &req.hand_list[start..end];
         let csv: Vec<String> = slice.iter().map(|u| u.to_string()).collect();
         q.push_str("&hands=");
         q.push_str(&csv.join(","));
+        if req.hand_targets.len() == len {
+            let t_slice = &req.hand_targets[start..end];
+            if t_slice.iter().any(|v| v.is_some()) {
+                let t_csv: Vec<String> = t_slice
+                    .iter()
+                    .map(|v| v.map(|id| id.to_string()).unwrap_or_default())
+                    .collect();
+                q.push_str("&hand_targets=");
+                q.push_str(&t_csv.join(","));
+            }
+        }
+        if req.hand_aliases.len() == len {
+            let a_slice = &req.hand_aliases[start..end];
+            if a_slice.iter().any(|v| v.is_some_and(|id| id > 0)) {
+                let a_csv: Vec<String> = a_slice
+                    .iter()
+                    .map(|v| v.filter(|&id| id > 0).map(|id| id.to_string()).unwrap_or_default())
+                    .collect();
+                q.push_str("&hand_aliases=");
+                q.push_str(&a_csv.join(","));
+            }
+        }
     }
 
+    let active_pair = state.active_db().ok();
     let resolved_db_path = req
         .db_path
         .as_deref()
@@ -2226,14 +2435,28 @@ pub async fn open_hand_window(
         .filter(|s| !s.is_empty())
         .map(String::from)
         .or_else(|| {
-            state
-                .active_db()
-                .ok()
+            active_pair
+                .as_ref()
                 .map(|(p, _)| crate::dto::strip_windows_unc_prefix_str(&p.display().to_string()))
         });
     if let Some(ref dp) = resolved_db_path {
         q.push_str("&db_path=");
         q.push_str(&url_encode_win_param(dp));
+    }
+    let resolved_db_uuid = req
+        .db_uuid
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or_else(|| {
+            active_pair
+                .as_ref()
+                .and_then(|(_, db_arc)| db_arc.read().ok().map(|db| db.db_uuid().to_string()))
+        });
+    if let Some(ref duuid) = resolved_db_uuid {
+        q.push_str("&db_uuid=");
+        q.push_str(&url_encode_win_param(duuid));
     }
 
     let title = req
@@ -2332,6 +2555,7 @@ pub async fn open_popup_window(
         q.push_str("&filter_json=");
         q.push_str(&url_encode_win_param(fjson));
     }
+    let active_pair = state.active_db().ok();
     let resolved_db_path = req
         .db_path
         .as_deref()
@@ -2339,14 +2563,28 @@ pub async fn open_popup_window(
         .filter(|s| !s.is_empty())
         .map(String::from)
         .or_else(|| {
-            state
-                .active_db()
-                .ok()
+            active_pair
+                .as_ref()
                 .map(|(p, _)| crate::dto::strip_windows_unc_prefix_str(&p.display().to_string()))
         });
     if let Some(ref dp) = resolved_db_path {
         q.push_str("&db_path=");
         q.push_str(&url_encode_win_param(dp));
+    }
+    let resolved_db_uuid = req
+        .db_uuid
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or_else(|| {
+            active_pair
+                .as_ref()
+                .and_then(|(_, db_arc)| db_arc.read().ok().map(|db| db.db_uuid().to_string()))
+        });
+    if let Some(ref duuid) = resolved_db_uuid {
+        q.push_str("&db_uuid=");
+        q.push_str(&url_encode_win_param(duuid));
     }
     if let Some(zm) = req
         .zoom_mode
@@ -2386,6 +2624,168 @@ pub async fn open_popup_window(
             .await
             .map_err(|e| ApiError::internal(format!("join error: {e}")))?
             .map_err(|e| ApiError::internal(format!("failed to open popup window: {e}")))?;
+        return Ok(Json(OpenHandWindowApiResponse {
+            ok: true,
+            native: true,
+            window_id: Some(win_id),
+            query: q,
+            width,
+            height,
+        }));
+    }
+
+    Ok(Json(OpenHandWindowApiResponse {
+        ok: true,
+        native: false,
+        window_id: None,
+        query: q,
+        width,
+        height,
+    }))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct OpenBulochkaAskWindowApiRequest {
+    pub src: Option<String>,
+    pub hand_uid: Option<u64>,
+    pub target_player_id: Option<u64>,
+    pub alias_id: Option<i64>,
+    pub cabinet_hand_id: Option<String>,
+    pub study_eval_key: Option<String>,
+    pub focus_dec_index: Option<i32>,
+    pub db_path: Option<String>,
+    pub db_uuid: Option<String>,
+    pub title: Option<String>,
+}
+
+pub async fn open_bulochka_ask_window(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<OpenBulochkaAskWindowApiRequest>,
+) -> ApiResult<Json<OpenHandWindowApiResponse>> {
+    let raw_src = req.src.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let cab_id = req
+        .cabinet_hand_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let study_key = req
+        .study_eval_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let src = match raw_src {
+        Some("cabinet") => "cabinet",
+        Some("study") => "study",
+        Some("local") => "local",
+        Some(other) => {
+            return Err(ApiError::bad_request(format!(
+                "unsupported bulochka ask window src: {other}"
+            )));
+        }
+        None if cab_id.is_some() => "cabinet",
+        None if study_key.is_some() => "study",
+        None => "local",
+    };
+
+    let mut q = format!("popout=bulochka-ask&src={src}");
+    match src {
+        "cabinet" => {
+            let id = cab_id.ok_or_else(|| {
+                ApiError::bad_request("cabinet_hand_id is required when src=cabinet")
+            })?;
+            q.push_str("&cab_id=");
+            q.push_str(&url_encode_win_param(id));
+            if let Some(uid) = req.hand_uid.filter(|&u| u > 0) {
+                q.push_str(&format!("&hand_uid={uid}"));
+            }
+        }
+        "study" => {
+            let key = study_key.ok_or_else(|| {
+                ApiError::bad_request("study_eval_key is required when src=study")
+            })?;
+            q.push_str("&eval_key=");
+            q.push_str(&url_encode_win_param(key));
+            if let Some(uid) = req.hand_uid.filter(|&u| u > 0) {
+                q.push_str(&format!("&hand_uid={uid}"));
+            }
+        }
+        _ => {
+            let uid = req.hand_uid.filter(|&u| u > 0).ok_or_else(|| {
+                ApiError::bad_request("positive hand_uid is required when src=local")
+            })?;
+            q.push_str(&format!("&hand_uid={uid}"));
+        }
+    }
+
+    if let Some(pid) = req.target_player_id.filter(|&p| p > 0) {
+        q.push_str(&format!("&target={pid}"));
+    }
+    if let Some(aid) = req.alias_id.filter(|&a| a > 0) {
+        q.push_str(&format!("&alias={aid}"));
+    }
+    if let Some(fd) = req.focus_dec_index.filter(|&d| d >= 0) {
+        q.push_str(&format!("&focus_dec={fd}"));
+    }
+
+    let active_pair = state.active_db().ok();
+    let resolved_db_path = req
+        .db_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or_else(|| {
+            active_pair
+                .as_ref()
+                .map(|(p, _)| crate::dto::strip_windows_unc_prefix_str(&p.display().to_string()))
+        });
+    if let Some(ref dp) = resolved_db_path {
+        q.push_str("&db_path=");
+        q.push_str(&url_encode_win_param(dp));
+    }
+    let resolved_db_uuid = req
+        .db_uuid
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or_else(|| {
+            active_pair
+                .as_ref()
+                .and_then(|(_, db_arc)| db_arc.read().ok().map(|db| db.db_uuid().to_string()))
+        });
+    if let Some(ref duuid) = resolved_db_uuid {
+        q.push_str("&db_uuid=");
+        q.push_str(&url_encode_win_param(duuid));
+    }
+
+    let (width, height, min_width, min_height) = (780u32, 820u32, 480u32, 420u32);
+    let title = req
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .unwrap_or_else(|| "Bulochka-h5 · Спросить Булочку".to_string());
+
+    if let Some(host) = state.window_host() {
+        let req_host = crate::state::OpenHandWindowRequest {
+            url_query: q.clone(),
+            title,
+            mode: "bulochka_ask".to_string(),
+            width,
+            height,
+            min_width,
+            min_height,
+        };
+        let win_id = tokio::task::spawn_blocking(move || host.open_hand_window(req_host))
+            .await
+            .map_err(|e| ApiError::internal(format!("join error: {e}")))?
+            .map_err(|e| {
+                ApiError::internal(format!("failed to open bulochka ask window: {e}"))
+            })?;
         return Ok(Json(OpenHandWindowApiResponse {
             ok: true,
             native: true,
@@ -2585,7 +2985,7 @@ fn fmt_chips_export(units: i64) -> String {
     }
 }
 
-fn cash_currency_ps(c: Currency) -> (&'static str, &'static str) {
+pub(crate) fn cash_currency_ps(c: Currency) -> (&'static str, &'static str) {
     match c {
         Currency::Eur => ("€", "EUR"),
         Currency::Gbp => ("£", "GBP"),
@@ -2618,8 +3018,10 @@ fn fmt_cards_ps(raw: &[u8], len: usize) -> String {
 }
 
 fn roman_level_ps(lvl: i16) -> String {
-    let n = lvl.clamp(1, 50) as u32;
+    let n = lvl.clamp(1, 399) as u32;
     let table = [
+        (100, "C"),
+        (90, "XC"),
         (50, "L"),
         (40, "XL"),
         (10, "X"),
@@ -2639,19 +3041,325 @@ fn roman_level_ps(lvl: i16) -> String {
     out
 }
 
-/// Builds a copy-ready raw hand history string for `PlainHandCard`: returns stored verbatim `raw_text`
-/// when present, or synthesizes a clean PokerStars HH for Cash/Tournament and NLH/PLO4/5/6/ShortDeck
-/// when the database was imported without raw texts (`--no-raw`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct ExportHhOptions {
+    pub force_ps_format: bool,
+    pub anonymize: bool,
+}
+
+fn compute_synth_hand_id(h: &HandRec, room_hand_id_num: u64) -> u64 {
+    if Room::from_u8(h.room_id) == Room::PokerStars && room_hand_id_num > 0 {
+        return room_hand_id_num;
+    }
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(h.dedup_key.to_le_bytes());
+    hasher.update([h.room_id, h.n_players, h.game_type, h.format, h.board_lens[0]]);
+    hasher.update(h.timestamp_utc.to_le_bytes());
+    hasher.update(h.sb_units.to_le_bytes());
+    hasher.update(h.bb_units.to_le_bytes());
+    hasher.update(h.boards);
+    hasher.update(room_hand_id_num.to_le_bytes());
+    if h.dedup_key == 0 {
+        hasher.update(h.hand_uid.to_le_bytes());
+    }
+    let digest = hasher.finalize();
+    let v = u64::from_le_bytes(digest[..8].try_into().unwrap());
+    10_000_000_000u64 + (v % 89_999_999_999_000u64)
+}
+
+fn anonymize_fallback_raw_hh(raw: &str, hero_nick: Option<&str>) -> String {
+    let want_hero = hero_nick.map(str::trim).filter(|s| !s.is_empty());
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut seat_names: Vec<String> = Vec::new();
+    for line in raw.lines() {
+        let t = line.trim();
+        let Some(rest) = t.strip_prefix("Seat ") else {
+            continue;
+        };
+        let Some((_, after_colon)) = rest.split_once(": ") else {
+            continue;
+        };
+        if let Some((name, _)) = after_colon.rsplit_once(" (") {
+            let clean = name.trim();
+            if !clean.is_empty() && seen.insert(clean.to_string()) {
+                seat_names.push(clean.to_string());
+            }
+        }
+    }
+    if seat_names.is_empty() {
+        return raw.to_string();
+    }
+    let hero_idx = want_hero
+        .and_then(|hn| seat_names.iter().position(|n| n.eq_ignore_ascii_case(hn)))
+        .or_else(|| {
+            raw.lines().find_map(|line| {
+                let rest = line.trim().strip_prefix("Dealt to ")?;
+                let (name, _) = rest.split_once(" [")?;
+                seat_names.iter().position(|n| n.eq_ignore_ascii_case(name.trim()))
+            })
+        });
+    let mut villain_seq = 0usize;
+    let mut mapping: Vec<(String, String)> = Vec::with_capacity(seat_names.len());
+    for (idx, name) in seat_names.into_iter().enumerate() {
+        let alias = if Some(idx) == hero_idx {
+            "Hero".to_string()
+        } else {
+            villain_seq += 1;
+            format!("Villain_{villain_seq}")
+        };
+        mapping.push((name, alias));
+    }
+    // Replace longer names first so short substrings cannot corrupt longer names.
+    mapping.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+    let mut out = raw.to_string();
+    for (orig, alias) in &mapping {
+        out = out.replace(&format!(": {orig} ("), &format!(": {alias} ("));
+        out = out.replace(&format!("Dealt to {orig} ["), &format!("Dealt to {alias} ["));
+        out = out.replace(&format!("returned to {orig}"), &format!("returned to {alias}"));
+        for line_pref in [
+            format!("{orig}: "),
+            format!("{orig} collected"),
+            format!("{orig} won"),
+        ] {
+            let rep = line_pref.replacen(orig, alias, 1);
+            out = out.replace(&line_pref, &rep);
+        }
+        out = out.replace(&format!(": {orig} "), &format!(": {alias} "));
+    }
+    out
+}
+
+/// Formats a raw HH string (e.g. from `bulochka_cabinet`) under `opts`: verbatim if
+/// `!opts.force_ps_format && !opts.anonymize`, or converted to PokerStars HH / anonymized (`Hero` / `Villain_1..N`).
+pub fn format_raw_hh_with_options(
+    raw: &str,
+    hero_nick: Option<&str>,
+    opts: ExportHhOptions,
+) -> String {
+    if raw.trim().is_empty() {
+        return String::new();
+    }
+    if !opts.force_ps_format && !opts.anonymize {
+        return raw.to_string();
+    }
+    let want_hero = hero_nick.map(str::trim).filter(|s| !s.is_empty());
+    if let Ok(parsed) = pd_parsers::parse_hand_auto(raw) {
+        let orig_names: HashMap<u8, String> = parsed
+            .seats
+            .iter()
+            .map(|s| {
+                let clean = s.player_name.replace(['\r', '\n', ':'], "_").trim().to_string();
+                (s.seat_no, clean)
+            })
+            .collect();
+        let hero_seat_no = want_hero
+            .and_then(|hn| {
+                parsed
+                    .seats
+                    .iter()
+                    .find(|s| s.player_name.trim().eq_ignore_ascii_case(hn))
+                    .map(|s| s.seat_no)
+            })
+            .or_else(|| parsed.seats.iter().find(|s| s.is_hero).map(|s| s.seat_no))
+            .or_else(|| {
+                parsed
+                    .seats
+                    .iter()
+                    .find(|s| !s.hole_cards.is_empty())
+                    .map(|s| s.seat_no)
+            });
+        let tour_hash = parsed
+            .tournament_id
+            .as_deref()
+            .map(|tid| pd_model::compute_tournament_hash(parsed.room, tid))
+            .unwrap_or(0);
+        let room_hid_num = parsed
+            .room_hand_id
+            .trim()
+            .trim_start_matches(|c: char| !c.is_ascii_digit())
+            .parse::<u64>()
+            .unwrap_or(0);
+        if let Ok(ch) = pd_model::canonicalize_and_verify(parsed, 0, 1) {
+            let raw_players: Vec<PlayerHandRec> = ch.players.iter().map(|cp| cp.rec).collect();
+            let mut players_sorted = raw_players.clone();
+            players_sorted.sort_by_key(|p| p.seat_no);
+            let mut seat_name: HashMap<u8, String> = HashMap::new();
+            let mut used_names: HashSet<String> = HashSet::new();
+            let mut v_idx = 0usize;
+            for p in &players_sorted {
+                let mut nm = if opts.anonymize {
+                    if hero_seat_no.is_some_and(|hs| p.seat_no == hs) {
+                        "Hero".to_string()
+                    } else {
+                        v_idx += 1;
+                        format!("Villain_{v_idx}")
+                    }
+                } else {
+                    let base = orig_names
+                        .get(&p.seat_no)
+                        .filter(|s| !s.is_empty())
+                        .cloned()
+                        .unwrap_or_else(|| format!("Player_{}", p.seat_no));
+                    if used_names.insert(base.clone()) {
+                        base
+                    } else {
+                        format!("{base}_{}", p.seat_no.max(1))
+                    }
+                };
+                if nm.is_empty() {
+                    nm = format!("Player_{}", p.seat_no.max(1));
+                }
+                seat_name.insert(p.seat_idx, nm);
+            }
+            let deal_seat = select_deal_seat_for_export(&players_sorted, hero_seat_no);
+            let export_hand_id = compute_synth_hand_id(&ch.hand_rec, room_hid_num);
+            let tour_id = if tour_hash != 0 {
+                100_000_000u64 + (tour_hash % 8_900_000_000u64)
+            } else {
+                900_000_000u64 + ((ch.hand_rec.buyin_cents.max(0) as u64) % 997)
+            };
+            return synthesize_ps_hh_core(
+                &ch.hand_rec,
+                &ch.events,
+                &raw_players,
+                &players_sorted,
+                export_hand_id,
+                tour_id,
+                &seat_name,
+                deal_seat,
+            );
+        }
+    }
+    if opts.anonymize {
+        anonymize_fallback_raw_hh(raw, want_hero)
+    } else {
+        raw.to_string()
+    }
+}
+
+/// Converts any raw HH text into an anonymized PokerStars-compatible hand history (`Hero` / `Villain_1..N`).
+pub fn anonymize_raw_hh_text(raw: &str, hero_nick: Option<&str>) -> String {
+    format_raw_hh_with_options(
+        raw,
+        hero_nick,
+        ExportHhOptions {
+            force_ps_format: false,
+            anonymize: true,
+        },
+    )
+}
+
+/// Builds a copy-ready raw hand history string: returns stored verbatim `raw_text`
+/// when present and compatible with options, or synthesizes a clean PokerStars HH for
+/// Cash/Tournament and NLH/PLO4/5/6/ShortDeck.
 pub fn build_export_hh(
     db: &Database,
     stored: &StoredHand,
     target_player_id: Option<u64>,
 ) -> String {
-    if !stored.raw_text.trim().is_empty() {
+    build_export_hh_with_options(db, stored, target_player_id, ExportHhOptions::default())
+}
+
+pub fn build_export_hh_with_options(
+    db: &Database,
+    stored: &StoredHand,
+    target_player_id: Option<u64>,
+    opts: ExportHhOptions,
+) -> String {
+    if !opts.force_ps_format && !opts.anonymize && !stored.raw_text.trim().is_empty() {
         return stored.raw_text.clone();
     }
 
     let h = &stored.hand;
+    let mut players_sorted = stored.players.clone();
+    players_sorted.sort_by_key(|p| p.seat_no);
+
+    let target_seat_no = target_player_id
+        .and_then(|pid| players_sorted.iter().find(|p| p.player_id == pid))
+        .map(|p| p.seat_no);
+    let deal_seat = select_deal_seat_for_export(&players_sorted, target_seat_no);
+
+    let hero_seat_idx = if opts.anonymize {
+        target_player_id
+            .and_then(|pid| players_sorted.iter().find(|p| p.player_id == pid))
+            .or_else(|| {
+                players_sorted
+                    .iter()
+                    .find(|p| (p.preflop_flags & pf_flags::IS_HERO) != 0)
+            })
+            .or(deal_seat)
+            .map(|p| p.seat_idx)
+    } else {
+        None
+    };
+
+    let mut seat_name: HashMap<u8, String> = HashMap::new();
+    if opts.anonymize {
+        let mut villain_idx = 0usize;
+        for p in &players_sorted {
+            let clean = if hero_seat_idx == Some(p.seat_idx) {
+                "Hero".to_string()
+            } else {
+                villain_idx += 1;
+                format!("Villain_{villain_idx}")
+            };
+            seat_name.insert(p.seat_idx, clean);
+        }
+    } else {
+        let mut used_names: HashSet<String> = HashSet::new();
+        for p in &players_sorted {
+            let raw_name = db
+                .player_name_owned(p.player_id)
+                .map(|(_, n)| n)
+                .unwrap_or_else(|| format!("Player_{}", p.player_id));
+            let clean = raw_name.replace(['\r', '\n', ':'], "_").trim().to_string();
+            let mut clean = if clean.is_empty() {
+                format!("Player_{}", p.player_id)
+            } else {
+                clean
+            };
+            if !used_names.insert(clean.clone()) {
+                clean = format!("{clean}_{}", p.seat_no.max(1));
+            }
+            seat_name.insert(p.seat_idx, clean);
+        }
+    }
+
+    let export_hand_id = compute_synth_hand_id(h, stored.room_hand_id_num);
+    let tour_hash = db
+        .segment_by_id(stored.segment_id)
+        .map(|seg| seg.tournament_hash(stored.local_idx))
+        .unwrap_or(0);
+    let tour_id = if tour_hash != 0 {
+        100_000_000u64 + (tour_hash % 8_900_000_000u64)
+    } else {
+        900_000_000u64 + ((h.upload_id as u64) * 1000) + ((h.buyin_cents.max(0) as u64) % 997)
+    };
+
+    synthesize_ps_hh_core(
+        h,
+        &stored.events,
+        &stored.players,
+        &players_sorted,
+        export_hand_id,
+        tour_id,
+        &seat_name,
+        deal_seat,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn synthesize_ps_hh_core(
+    h: &HandRec,
+    events: &[EventV2Rec],
+    raw_players: &[PlayerHandRec],
+    players_sorted: &[PlayerHandRec],
+    export_hand_id: u64,
+    tour_id: u64,
+    seat_name: &HashMap<u8, String>,
+    deal_seat: Option<&PlayerHandRec>,
+) -> String {
     let game_type = GameType::from_u8(h.game_type);
     let format = GameFormat::from_u8(h.format);
     let currency = Currency::from_u8(h.currency);
@@ -2667,36 +3375,6 @@ pub fn build_export_hh(
         GameType::ShortDeck => "6+ Hold'em No Limit",
     };
 
-    let mut players_sorted = stored.players.clone();
-    players_sorted.sort_by_key(|p| p.seat_no);
-
-    let mut seat_name: HashMap<u8, String> = HashMap::new();
-    let mut used_names: HashSet<String> = HashSet::new();
-    for p in &players_sorted {
-        let raw_name = db
-            .player_name_owned(p.player_id)
-            .map(|(_, n)| n)
-            .unwrap_or_else(|| format!("Player_{}", p.player_id));
-        let clean = raw_name.replace(['\r', '\n', ':'], "_").trim().to_string();
-        let mut clean = if clean.is_empty() {
-            format!("Player_{}", p.player_id)
-        } else {
-            clean
-        };
-        if !used_names.insert(clean.clone()) {
-            clean = format!("{clean}_{}", p.seat_no.max(1));
-        }
-        seat_name.insert(p.seat_idx, clean);
-    }
-
-    let deal_seat = target_player_id
-        .and_then(|pid| {
-            players_sorted
-                .iter()
-                .find(|p| p.player_id == pid && p.hole_len > 0)
-        })
-        .or_else(|| players_sorted.iter().find(|p| p.hole_len > 0));
-
     let dt = DateTime::<Utc>::from_timestamp(h.timestamp_utc.max(1_577_836_800), 0)
         .unwrap_or_else(Utc::now);
     let ts_utc = dt.format("%Y/%m/%d %H:%M:%S UTC");
@@ -2711,26 +3389,21 @@ pub fn build_export_hh(
 
     let mut out = String::with_capacity(1600);
     if is_tournament {
-        let tour_id = 900_000_000u64 + ((h.upload_id as u64) * 1000) + ((h.buyin_cents.max(0) as u64) % 997);
         let lvl = roman_level_ps(h.tournament_level.max(1));
-        let is_pko = matches!(
-            format,
-            GameFormat::Pko | GameFormat::MysteryBounty | GameFormat::BattleRoyale
-        )
-            || (h.flags & hand_flags::HAS_PKO) != 0
-            || h.bounty_pool_cents > 0;
+        let is_pko = h.has_bounty();
         let bi_cur = Currency::from_u8(h.buyin_currency);
         let (bi_sym, bi_iso) = cash_currency_ps(bi_cur);
         let buyin_clause = if h.buyin_cents > 0 {
-            let total = (h.buyin_cents as f64) / 100.0;
+            // Split in integer cents so re-import always sums back to h.buyin_cents cleanly.
+            let total = h.buyin_cents as i64;
+            let rake = total / 10;
+            let rest = total - rake;
+            let cs = |c: i64| format!("{bi_sym}{}.{:02}", c / 100, c % 100);
             if is_pko {
-                let half = total * 0.45;
-                let rake = total * 0.10;
-                format!("{bi_sym}{half:.2}+{bi_sym}{half:.2}+{bi_sym}{rake:.2} {bi_iso} ")
+                let half = rest / 2;
+                format!("{}+{}+{} {bi_iso} ", cs(half), cs(rest - half), cs(rake))
             } else {
-                let prize = total * 0.90;
-                let rake = total * 0.10;
-                format!("{bi_sym}{prize:.2}+{bi_sym}{rake:.2} {bi_iso} ")
+                format!("{}+{} {bi_iso} ", cs(rest), cs(rake))
             }
         } else if h.buyin_is_known() {
             format!("Freeroll {bi_iso} ")
@@ -2739,8 +3412,7 @@ pub fn build_export_hh(
         };
         let _ = writeln!(
             &mut out,
-            "PokerStars Hand #{}: Tournament #{tour_id}, {buyin_clause}{game_label} - Level {lvl} ({}/{}) - {ts_utc} [{ts_utc}]",
-            h.hand_uid,
+            "PokerStars Hand #{export_hand_id}: Tournament #{tour_id}, {buyin_clause}{game_label} - Level {lvl} ({}/{}) - {ts_utc} [{ts_utc}]",
             fmt_chips_export(sb_units),
             fmt_chips_export(bb_units),
         );
@@ -2749,21 +3421,24 @@ pub fn build_export_hh(
             "Table '{tour_id} 1' {table_max}-max Seat #{btn_seat_no} is the button"
         );
     } else {
+        let cash_tag = if currency == Currency::Chips {
+            String::new()
+        } else {
+            format!(" {cash_iso}")
+        };
         let _ = writeln!(
             &mut out,
-            "PokerStars Hand #{}:  {game_label} ({}/{} {cash_iso}) - {ts_utc} [{ts_utc}]",
-            h.hand_uid,
+            "PokerStars Hand #{export_hand_id}:  {game_label} ({}/{}{cash_tag}) - {ts_utc} [{ts_utc}]",
             fmt_export_amt(sb_units, is_chips, cash_sym),
             fmt_export_amt(bb_units, is_chips, cash_sym),
         );
         let _ = writeln!(
             &mut out,
-            "Table 'Hand2Note5 {}' {table_max}-max Seat #{btn_seat_no} is the button",
-            h.hand_uid
+            "Table 'Bulochka {export_hand_id}' {table_max}-max Seat #{btn_seat_no} is the button",
         );
     }
 
-    for p in &players_sorted {
+    for p in players_sorted {
         let nm = seat_name
             .get(&p.seat_idx)
             .map(String::as_str)
@@ -2809,7 +3484,7 @@ pub fn build_export_hh(
         }
     };
 
-    for ev in &stored.events {
+    for ev in events {
         let act = ActionKind::from_u8(ev.action);
         let st = ev.street;
         if st == Street::Meta as u8
@@ -2888,7 +3563,13 @@ pub fn build_export_hh(
                     cur_bet = ev.total_street_bet;
                 }
             }
-            ActionKind::PostDead | ActionKind::PostStraddle | ActionKind::PostAutoAllin => {
+            ActionKind::PostStraddle => {
+                let _ = writeln!(&mut out, "{nm}: posts straddle {amt_s}{ai_suffix}");
+                if ev.total_street_bet > cur_bet {
+                    cur_bet = ev.total_street_bet;
+                }
+            }
+            ActionKind::PostDead | ActionKind::PostAutoAllin => {
                 let _ = writeln!(&mut out, "{nm}: posts small & big blinds {amt_s}{ai_suffix}");
                 if ev.total_street_bet > cur_bet {
                     cur_bet = ev.total_street_bet;
@@ -2930,7 +3611,7 @@ pub fn build_export_hh(
                 let _ = writeln!(&mut out, "Uncalled bet ({amt_s}) returned to {nm}");
             }
             ActionKind::Show => {
-                if let Some(p) = stored.players.iter().find(|p| p.seat_idx == ev.actor_seat) {
+                if let Some(p) = raw_players.iter().find(|p| p.seat_idx == ev.actor_seat) {
                     let n = (p.hole_len as usize).min(6);
                     if n > 0 {
                         showed_seats.insert(ev.actor_seat);
@@ -2954,16 +3635,26 @@ pub fn build_export_hh(
     let _ = writeln!(&mut out, "*** SUMMARY ***");
     let splash_fee_units = (-h.splash_units).max(0);
     let total_pot_units = (total_collected + h.rake_units.max(0) + splash_fee_units).max(bb_units);
-    let _ = writeln!(
-        &mut out,
-        "Total pot {} | Rake {}",
-        fmt_export_amt(total_pot_units, is_chips, cash_sym),
-        fmt_export_amt(h.rake_units.max(0), is_chips, cash_sym)
-    );
+    if splash_fee_units > 0 {
+        let _ = writeln!(
+            &mut out,
+            "Total pot {} | Rake {} | Splash fee {}",
+            fmt_export_amt(total_pot_units, is_chips, cash_sym),
+            fmt_export_amt(h.rake_units.max(0), is_chips, cash_sym),
+            fmt_export_amt(splash_fee_units, is_chips, cash_sym)
+        );
+    } else {
+        let _ = writeln!(
+            &mut out,
+            "Total pot {} | Rake {}",
+            fmt_export_amt(total_pot_units, is_chips, cash_sym),
+            fmt_export_amt(h.rake_units.max(0), is_chips, cash_sym)
+        );
+    }
     if board_len >= 3 {
         let _ = writeln!(&mut out, "Board [{}]", fmt_cards_ps(&h.boards[0..board_len], board_len));
     }
-    for p in &players_sorted {
+    for p in players_sorted {
         let nm = seat_name
             .get(&p.seat_idx)
             .map(String::as_str)
@@ -3462,5 +4153,123 @@ Seat 8: tuktuk1 (button) folded on the Pre-Flop";
         assert_eq!(&dib[40..48], &[255, 0, 0, 255, 255, 255, 255, 255]);
         // Top row emitted second: Red (BGR=0,0,255), Green (0,255,0)
         assert_eq!(&dib[48..56], &[0, 0, 255, 255, 0, 255, 0, 255]);
+    }
+
+    #[test]
+    fn v5089_round2_select_deal_seat_never_swaps_to_showdown_villain() {
+        let dir = std::env::temp_dir().join(format!(
+            "pd_v5089_export_nocards_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut db = pd_storage::Database::open_or_create(&dir).unwrap();
+        let hh = "PokerStars Hand #2500099901: Tournament #2200099901, $10+$1 USD Hold'em No Limit - Level I (50/100) - 2025/05/01 12:00:00 UTC\nTable '2200099901 1' 2-max Seat #1 is the button\nSeat 1: VillShow (1000 in chips)\nSeat 2: HeroNoCards (1000 in chips)\nVillShow: posts small blind 50\nHeroNoCards: posts big blind 100\n*** HOLE CARDS ***\nDealt to HeroNoCards [Ah Kd]\nVillShow: calls 50\nHeroNoCards: checks\n*** SHOW DOWN ***\nVillShow: shows [Qh Qc] (a pair of Queens)\nHeroNoCards: mucks hand\nVillShow collected 200 from pot\n*** SUMMARY ***\nTotal pot 200 | Rake 0\nSeat 1: VillShow (button) (small blind) showed [Qh Qc] and won (200)\nSeat 2: HeroNoCards (big blind) mucked [Ah Kd]";
+        let (c1, q1) = crate::importer::process_hand_chunk(vec![hh.into()], true, 1);
+        let rc = db.ingest_hands("nc.txt", c1, q1).unwrap();
+        let mut stored = db.get_hand_by_uid(rc.first_hand_uid.unwrap()).unwrap().unwrap();
+        let hero_pid = db
+            .resolve_player_id(pd_model::Room::PokerStars, "HeroNoCards")
+            .unwrap()
+            .unwrap();
+        for p in &mut stored.players {
+            if p.player_id == hero_pid {
+                p.preflop_flags |= pd_model::pf_flags::IS_HERO;
+                p.hole_len = 0;
+            }
+        }
+        let mut players_sorted = stored.players.clone();
+        players_sorted.sort_by_key(|p| p.seat_no);
+        assert!(select_deal_seat_for_export(&players_sorted, Some(2)).is_none());
+        assert!(select_deal_seat_for_export(&players_sorted, None).is_none());
+
+        // Anonymous non-hero hand without target_pid preserves fallback onto revealed seat.
+        for p in &mut players_sorted {
+            p.preflop_flags &= !pd_model::pf_flags::IS_HERO;
+        }
+        let fallback = select_deal_seat_for_export(&players_sorted, None).expect("anonymous fallback");
+        assert_eq!(fallback.seat_no, 1);
+
+        stored.raw_text.clear();
+        let exported = build_export_hh_with_options(
+            &db,
+            &stored,
+            None,
+            ExportHhOptions {
+                force_ps_format: false,
+                anonymize: false,
+            },
+        );
+        assert!(
+            !exported.contains("Dealt to VillShow ["),
+            "must NOT attribute villain cards as Dealt to hero:\n{exported}"
+        );
+        assert!(
+            !exported.contains("Dealt to HeroNoCards ["),
+            "hidden hero must not fabricate Dealt to:\n{exported}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v5106_batch_hand_summaries_matches_single_get_hand_preview() {
+        let dir = std::env::temp_dir().join(format!(
+            "pd_v5106_batch_summaries_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut db = pd_storage::Database::open_or_create(&dir).unwrap();
+        let hh1 = "PokerStars Hand #2500088001: Hold'em No Limit ($0.50/$1.00 USD) - 2025/05/01 12:00:00 UTC\nTable 'T1' 6-max Seat #1 is the button\nSeat 1: AlphaP (100 in chips)\nSeat 2: BetaP (100 in chips)\nAlphaP: posts small blind $0.50\nBetaP: posts big blind $1.00\n*** HOLE CARDS ***\nDealt to AlphaP [As Ks]\nAlphaP: raises $2.00 to $2.50\nBetaP: calls $1.50\n*** FLOP *** [2c 7d 9h]\nBetaP: checks\nAlphaP: bets $3.00\nBetaP: folds\nUncalled bet ($3.00) returned to AlphaP\nAlphaP collected $4.75 from pot\n*** SUMMARY ***\nTotal pot $5.00 | Rake $0.25\nBoard [2c 7d 9h]\nSeat 1: AlphaP (button) (small blind) collected ($4.75)\nSeat 2: BetaP (big blind) folded on the Flop";
+        let hh2 = "PokerStars Hand #2500088002: Hold'em No Limit ($0.50/$1.00 USD) - 2025/05/01 12:01:00 UTC\nTable 'T1' 6-max Seat #2 is the button\nSeat 1: AlphaP (102.25 in chips)\nSeat 2: BetaP (97.50 in chips)\nBetaP: posts small blind $0.50\nAlphaP: posts big blind $1.00\n*** HOLE CARDS ***\nDealt to BetaP [Qh Qd]\nBetaP: folds\nUncalled bet ($0.50) returned to AlphaP\nAlphaP collected $1.00 from pot\n*** SUMMARY ***\nTotal pot $1.00 | Rake $0\nSeat 1: AlphaP (big blind) collected ($1.00)\nSeat 2: BetaP (button) (small blind) folded before Flop";
+        let (c1, q1) = crate::importer::process_hand_chunk(vec![hh1.into()], true, 1);
+        let r1 = db.ingest_hands("b1.txt", c1, q1).unwrap();
+        let (c2, q2) = crate::importer::process_hand_chunk(vec![hh2.into()], true, 2);
+        let r2 = db.ingest_hands("b2.txt", c2, q2).unwrap();
+
+        let alpha_pid = db.resolve_player_id(pd_model::Room::PokerStars, "AlphaP").unwrap().unwrap();
+        let beta_pid = db.resolve_player_id(pd_model::Room::PokerStars, "BetaP").unwrap().unwrap();
+        let alias_pids: HashSet<u64> = [alpha_pid, beta_pid].into_iter().collect();
+        let uid1 = r1.first_hand_uid.unwrap();
+        let uid2 = r2.first_hand_uid.unwrap();
+        let uids = [uid2, 999_999_999u64, uid1, uid2];
+
+        let batch = db.get_hand_records_batch_no_raw(&uids).unwrap();
+        let mut focus_pids = Vec::new();
+        let mut resolved = Vec::new();
+        for stored in batch.into_iter().flatten() {
+            let rp = crate::handlers_bulochka::resolve_target_player_for_hand_with_alias_pids(
+                &stored,
+                None,
+                Some(&alias_pids),
+            );
+            if let Some(p) = rp
+                .and_then(|pid| stored.players.iter().find(|p| p.player_id == pid))
+                .or_else(|| stored.players.first())
+            {
+                focus_pids.push(p.player_id);
+            }
+            resolved.push((stored, rp));
+        }
+        let names_map = db.player_names_batch(&focus_pids);
+        let got: Vec<HandPreviewItemDto> = resolved
+            .into_iter()
+            .map(|(s, rp)| build_hand_preview_item_with_names(&db, &s, rp, Some(&names_map)))
+            .collect();
+
+        let mut expected = Vec::new();
+        for &uid in &uids {
+            if let Some(s) = db.get_hand_by_uid(uid).unwrap() {
+                let rp = crate::handlers_bulochka::resolve_target_player_for_hand_with_alias_pids(
+                    &s,
+                    None,
+                    Some(&alias_pids),
+                );
+                expected.push(build_hand_preview_item(&db, &s, rp));
+            }
+        }
+        assert_eq!(
+            serde_json::to_string(&got).unwrap(),
+            serde_json::to_string(&expected).unwrap()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1,5 +1,7 @@
 # Bulochka-h5 (`bulochka-h5`)
 
+[![Listed on Rustyard](https://rustyard.store/badge.svg)](https://rustyard.store/apps/bulochka-h5/)
+
 Independent open-source, strictly local, offline poker analytics engine, stat compiler, popup & HUD workbench, sizing distribution explorer, 13x13 range matrix viewer, hand replayer, and Python research SDK.
 
 > **Disclaimer:** This is an independent open-source project licensed under **AGPL-3.0**. It is **not** affiliated with, endorsed by, or developed by `hand2note.com` (the commercial Hand2Note 3/4 vendor). Bulochka-h5 features optional read-only compatibility with legacy Hand2Note 3 config directories (`Config/`) and PopupStudio `.json` / `.pdpack.json` formats.
@@ -11,6 +13,7 @@ Independent open-source, strictly local, offline poker analytics engine, stat co
 - Read **[`docs/AGENT-RESEARCH-AND-STATS-GUIDE.md`](docs/AGENT-RESEARCH-AND-STATS-GUIDE.md)** first — it covers creating custom stats/popups via UI (`Popup Editor` & `Stat Builder`), Python SDK, and HTTP API, plus exact `query` / `filter` schemas, research report payloads, and custom Anti-Fraud profiles.
 - **Installed MSI bundle (`%LOCALAPPDATA%\Programs\Bulochka-h5\`):** ships `Bulochka-h5.exe`, `pokerdesk.dll`, `bindings/python/pokerdesk.py`, and `docs/AGENT-RESEARCH-AND-STATS-GUIDE.md` ready for offline Python SDK scripts and local HTTP automation (install **Python 3.10+** if running custom `.py` research scripts; no separate CLI binary required).
 - **Source builds (`cargo build --release -p pd-cli`):** also produce `target/release/pokerdesk.exe` for headless batch import/stats CLI commands.
+- **Contributors:** see **[`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md)** for reproducible local Rust/TypeScript source documentation (`scripts/docs.ps1`), verification commands, and the fork → branch → pull request workflow.
 
 ---
 
@@ -52,7 +55,7 @@ For per-version release notes and signed Windows `.msi` downloads, see **[GitHub
 - **Popups, WYSIWYG Editor & Community Catalog:** Fast native popup engine with full Hand2Note 3 `Config/` and `.pdpack.json` compatibility, detached independent popup windows, RU/EN UI without state wipe, collision-safe `.pdpack.json` imports, and a free Community Popup Catalog (gzipped sharing, SHA-256 verification, search/filter, likes).
 - **Pots, Positions & Stacks, My Spots & Hand Strength:** Breakdown report across positions, effective/own stacks, pot sizes, pot types, MTT entries (`Bust`, `Re-entry`, `Late reg`), persistent **My Spots** with nested folders and custom line conditions (`spot_stat_spec`), and 1-click **Hand Strength** (`Final / Flop / Turn / River`) drilldown into the replayer.
 - **StatBuilder & Exact Sizing/Texture Compiler:** Visual and `expression` stat builder with `size_ranges_bp` `OR` intervals, live `Action / Miss` EV split (`13x13` matrix + hand strip), stale-preview lock guards, positive virtual `board_textures` tags (`unpaired`, `not_monotone`, `no_flush_draw`, `no_straight_draw`, `turn_blank`, `river_blank`), and axis-aware `OR` grouping under default `AND`.
-- **Game-Isolated Hand Replayer & Honest Quarantine:** Visual table replayer with collapsed Step 0 opening posts, inline `Raw` hand toggle, strict game-type isolation (`NLH / PLO4 / PLO5 / PLO6`) for live stat tooltips, multi-room parsers (PokerStars, 888poker + BLAST, GG, iPoker, Winamax, WPN, CoinPoker, Chico, ClubGG, Suprema, Pokerdom), and zero silent hand drops.
+- **Game-Isolated Hand Replayer & Honest Quarantine:** Visual table replayer with collapsed Step 0 opening posts, inline `Raw` hand toggle, strict game-type isolation (`NLH / PLO4 / PLO5 / PLO6`) for live stat tooltips, multi-room parsers (PokerStars, 888poker + BLAST, GG, iPoker, Winamax, WPN, CoinPoker, Chico, ClubGG, Suprema, PartyPoker, PPPoker, Pokerdom, XPoker, VBet), and zero silent hand drops.
 - **Anti-Fraud & Spin/BLAST Analytics:** Explainable JSON profiles (`reduce -> prove -> veto`, `--` / `NO_DATA` without zero-imputation), 6-axis player similarity, behavioral detectors (`coseat`, `temporal_handoff`, `h2h_transfer_anomaly`, `softplay_signal`) with CSR single-target scan, and dedicated Spin/BLAST `1-bb` bucket reporting (`cEV/game`, entropy).
 - **Python SDK & Agent Automation:** Direct `ctypes` access via `bindings/python/pokerdesk.py` + `pokerdesk.dll` with global `config.sqlite` alias resolution, CSR-filtered `scan_hands_raw(player_id=...)`, `--no-raw` `#Game No` sidecar IDs (`room_hand_id_num`), nested research folders, and `save_research_run` interactive dashboards.
 

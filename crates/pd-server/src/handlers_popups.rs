@@ -6,7 +6,7 @@ use crate::error::{ApiError, ApiResult};
 use crate::handlers_players::{consolidate_h2n_alias_entries, get_or_scan_h2n_catalog};
 use crate::state::{sanitize_imported_popup, AppState, CachedPopup, CachedPopupListMeta, CancelOnDrop};
 use axum::extract::{Path as AxumPath, Query, State};
-use axum::http::{header, StatusCode};
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use pd_h2n::{
@@ -592,10 +592,23 @@ fn is_legacy_unedited_starter_popup(popup: &ImportedPopup) -> bool {
     if popup.pages.len() == 2 {
         let p0 = &popup.pages[0];
         let p1 = &popup.pages[1];
-        return p0.id == "starter_preflop"
-            && p1.id == "starter_postflop"
-            && ((p0.cells.len() == 59 && p1.cells.len() == 46)
-                || (p0.cells.len() == 63 && p1.cells.len() == 48));
+        if p0.id == "starter_preflop" && p1.id == "starter_postflop" {
+            if p0.cells.len() == 59 && p1.cells.len() == 46 {
+                return true;
+            }
+            if p0.cells.len() == 63 && p1.cells.len() == 48 {
+                // Auto-upgrade unmodified Starter Demo once if it still uses legacy `RFI_UTG` / `RFI_UTG+1` / `RFI_UTG+2`
+                // OR old `BB_PER_100` naming (`UTG` instead of `EP1`).
+                return p0.cells.iter().any(|c| {
+                    matches!(
+                        c.content,
+                        ImportedCellKind::BoundStat { ref stat_key, .. }
+                            if matches!(stat_key.as_str(), "RFI_UTG" | "RFI_UTG+1" | "RFI_UTG+2")
+                    )
+                });
+            }
+        }
+        return false;
     }
     if popup.pages.len() == 1 {
         let p0 = &popup.pages[0];
@@ -659,8 +672,9 @@ pub(crate) fn build_open_source_starter_popup() -> ImportedPopup {
 
     let rfi_rows = [
         ("RFI Total", "RFI"),
-        ("UTG (9m)", "RFI_UTG"),
-        ("UTG+1 (8m)", "RFI_UTG+1"),
+        ("EP (10m)", "RFI_EP_10M"),
+        ("EP1 (9m)", "RFI_EP1"),
+        ("EP2 (8m)", "RFI_EP2"),
         ("MP (7m)", "RFI_MP"),
         ("LJ (6m)", "RFI_LJ"),
         ("HJ", "RFI_HJ"),
@@ -771,7 +785,7 @@ pub(crate) fn build_open_source_starter_popup() -> ImportedPopup {
                 title: "Overview & Preflop".to_string(),
                 path: "Overview & Preflop".to_string(),
                 tab_id: 1,
-                rows: 11,
+                rows: 12,
                 cols: 11,
                 background: None,
                 theme: None,
@@ -1034,6 +1048,7 @@ fn parse_upsert_popup_payload(
     Option<String>,
     Option<String>,
     Option<serde_json::Value>,
+    Vec<i64>,
 )> {
     if let Some(obj) = val.as_object_mut() {
         if let Some(popup_val) = obj.remove("popup") {
@@ -1044,14 +1059,465 @@ fn parse_upsert_popup_payload(
                 .remove("source")
                 .and_then(|v| v.as_str().map(str::to_string));
             let theme = obj.remove("theme").filter(|v| !v.is_null());
+            let source_ids: Vec<i64> = obj
+                .remove("h2n_source_popup_ids")
+                .and_then(|v| serde_json::from_value::<Vec<i64>>(v).ok())
+                .unwrap_or_default();
             let popup = serde_json::from_value::<ImportedPopup>(popup_val)
                 .map_err(|e| ApiError::bad_request(format!("некорректный JSON попапа: {e}")))?;
-            return Ok((popup, name, source, theme));
+            return Ok((popup, name, source, theme, source_ids));
         }
     }
     let popup = serde_json::from_value::<ImportedPopup>(val)
         .map_err(|e| ApiError::bad_request(format!("некорректный JSON попапа: {e}")))?;
-    Ok((popup, None, None, None))
+    Ok((popup, None, None, None, Vec::new()))
+}
+
+fn parse_h2n_prefixed_stat_id(raw: &str) -> Option<(Option<bool>, i32)> {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("h2n_f_") {
+        return rest.parse::<i32>().ok().map(|id| (Some(true), id));
+    }
+    if let Some(rest) = lower.strip_prefix("h2n_e_") {
+        return rest.parse::<i32>().ok().map(|id| (Some(false), id));
+    }
+    if let Some(rest) = lower.strip_prefix("h2n:f:") {
+        return rest.parse::<i32>().ok().map(|id| (Some(true), id));
+    }
+    if let Some(rest) = lower.strip_prefix("h2n:e:") {
+        return rest.parse::<i32>().ok().map(|id| (Some(false), id));
+    }
+    if let Some(rest) = lower.strip_prefix("h2n:") {
+        return rest.parse::<i32>().ok().map(|id| (None, id));
+    }
+    None
+}
+
+fn merge_h2n_bundle_into_registry(
+    reg: &mut StatRegistry,
+    bundle: &pd_h2n::CompiledPopupBundle,
+) {
+    for sid in bundle.registry.all_ids() {
+        if let Some(def) = bundle.registry.get(sid) {
+            match def {
+                pd_stats::StatDef::Plain(p) => {
+                    if p.group == "h2n3_missing" && reg.get(&p.id).is_some() {
+                        continue;
+                    }
+                    reg.register_plain(p.clone());
+                }
+                pd_stats::StatDef::Expression(ex) => {
+                    reg.register_expression(ex.clone());
+                }
+            }
+        }
+    }
+}
+
+fn enqueue_h2n_refs_from_formula_ids(
+    formula_ids: Vec<i32>,
+    exclude_filter_ids: Option<&[i32]>,
+    popup: &ImportedPopup,
+    ambiguous_ids: &mut std::collections::BTreeSet<i32>,
+) {
+    for dep_id in formula_ids {
+        if exclude_filter_ids.is_some_and(|fids| fids.contains(&dep_id)) {
+            continue;
+        }
+        if !popup.filters.contains_key(&dep_id) && !popup.expressions.contains_key(&dep_id) {
+            ambiguous_ids.insert(dep_id);
+        }
+    }
+}
+
+fn enqueue_h2n_stat_key(
+    raw_key: &str,
+    needed_filters: &mut std::collections::BTreeSet<i32>,
+    needed_exprs: &mut std::collections::BTreeSet<i32>,
+    ambiguous_ids: &mut std::collections::BTreeSet<i32>,
+    seen_custom_keys: &mut HashSet<String>,
+    custom_stat_keys: &mut std::collections::VecDeque<String>,
+) {
+    if let Some((kind, id)) = parse_h2n_prefixed_stat_id(raw_key) {
+        match kind {
+            Some(true) => {
+                needed_filters.insert(id);
+            }
+            Some(false) => {
+                needed_exprs.insert(id);
+            }
+            None => {
+                ambiguous_ids.insert(id);
+            }
+        }
+    } else {
+        let trimmed = raw_key.trim();
+        if !trimmed.is_empty() && seen_custom_keys.insert(trimmed.to_ascii_lowercase()) {
+            custom_stat_keys.push_back(trimmed.to_string());
+        }
+    }
+}
+
+fn hydrate_missing_h2n_defs(
+    state: &AppState,
+    popup: &mut ImportedPopup,
+    preferred_source_ids: &[i64],
+) -> ApiResult<()> {
+    let mut needed_filters: std::collections::BTreeSet<i32> = std::collections::BTreeSet::new();
+    let mut needed_exprs: std::collections::BTreeSet<i32> = std::collections::BTreeSet::new();
+    let mut ambiguous_ids: std::collections::BTreeSet<i32> = std::collections::BTreeSet::new();
+    let mut needed_sub_popups: std::collections::BTreeSet<i32> = std::collections::BTreeSet::new();
+    let mut custom_stat_keys: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+    let mut seen_custom_keys: HashSet<String> = HashSet::new();
+
+    for page in &popup.pages {
+        for cell in &page.cells {
+            match &cell.content {
+                ImportedCellKind::FilterStat { filter_id, .. } => {
+                    needed_filters.insert(*filter_id);
+                }
+                ImportedCellKind::PostflopDiagram { filter_id, .. }
+                | ImportedCellKind::PreflopDiagram { filter_id, .. }
+                    if *filter_id != 0 =>
+                {
+                    needed_filters.insert(*filter_id);
+                }
+                ImportedCellKind::HandsCounter { filter_id } if *filter_id != 0 => {
+                    needed_filters.insert(*filter_id);
+                }
+                ImportedCellKind::ExpressionStat { expression_id, .. } => {
+                    needed_exprs.insert(*expression_id);
+                }
+                ImportedCellKind::BoundStat { stat_key, .. } => enqueue_h2n_stat_key(
+                    stat_key,
+                    &mut needed_filters,
+                    &mut needed_exprs,
+                    &mut ambiguous_ids,
+                    &mut seen_custom_keys,
+                    &mut custom_stat_keys,
+                ),
+                ImportedCellKind::Badge {
+                    formula: Some(formula),
+                    ..
+                } => {
+                    for dep_id in pd_h2n::extract_h2n_formula_stat_ids(formula) {
+                        ambiguous_ids.insert(dep_id);
+                    }
+                }
+                ImportedCellKind::Derived { spec } => match spec {
+                    pd_h2n::DerivedCellSpec::Argmin { binds, .. }
+                    | pd_h2n::DerivedCellSpec::Sum { binds } => {
+                        for b in binds {
+                            enqueue_h2n_stat_key(
+                                b,
+                                &mut needed_filters,
+                                &mut needed_exprs,
+                                &mut ambiguous_ids,
+                                &mut seen_custom_keys,
+                                &mut custom_stat_keys,
+                            );
+                        }
+                    }
+                    pd_h2n::DerivedCellSpec::Score { terms, .. } => {
+                        for t in terms {
+                            for b in &t.binds {
+                                enqueue_h2n_stat_key(
+                                    b,
+                                    &mut needed_filters,
+                                    &mut needed_exprs,
+                                    &mut ambiguous_ids,
+                                    &mut seen_custom_keys,
+                                    &mut custom_stat_keys,
+                                );
+                            }
+                            if let Some(ref p) = t.presence {
+                                enqueue_h2n_stat_key(
+                                    p,
+                                    &mut needed_filters,
+                                    &mut needed_exprs,
+                                    &mut ambiguous_ids,
+                                    &mut seen_custom_keys,
+                                    &mut custom_stat_keys,
+                                );
+                            }
+                        }
+                    }
+                },
+                _ => {}
+            }
+            if let Some(dep_id) = cell.color_ranges_dependency_id {
+                ambiguous_ids.insert(dep_id);
+            }
+            if let Some(sp_id) = cell.assigned_popup_id {
+                needed_sub_popups.insert(sp_id);
+            }
+        }
+    }
+
+    for expr in popup.expressions.values() {
+        for &fid in &expr.expression.filter_ids {
+            needed_filters.insert(fid);
+        }
+        for dep_id in pd_h2n::extract_h2n_formula_stat_ids(&expr.expression.formula) {
+            if !expr.expression.filter_ids.contains(&dep_id) {
+                ambiguous_ids.insert(dep_id);
+            }
+        }
+    }
+
+    if !custom_stat_keys.is_empty() {
+        let mut custom_expr_formulas: Vec<String> = Vec::new();
+        let mut by_lower: HashMap<String, String> = HashMap::new();
+        if let Ok(cfg) = state.global_config.lock() {
+            if let Ok(customs) = cfg.list_custom_stats(None) {
+                by_lower = customs
+                    .into_iter()
+                    .map(|r| (r.stat_id.to_ascii_lowercase(), r.spec_json))
+                    .collect();
+            }
+        }
+        // BFS fixpoint over chained custom stats (e.g. CUSTOM_A -> CUSTOM_B -> h2n_f_123)
+        while let Some(ck) = custom_stat_keys.pop_front() {
+            if let Some(spec_json) = by_lower.get(&ck.to_ascii_lowercase()) {
+                if let Ok(spec) = serde_json::from_str::<pd_stats::CustomStatStoredSpec>(spec_json) {
+                    if let Some(es) = spec.expression {
+                        if let Ok(def) = pd_stats::ExpressionStatDef::parse("_tmp", &es.formula) {
+                            if let Ok(deps) = def.referenced_stat_ids() {
+                                for dep in deps {
+                                    if parse_h2n_prefixed_stat_id(&dep).is_none() {
+                                        let dep_low = dep.to_ascii_lowercase();
+                                        if by_lower.contains_key(&dep_low)
+                                            && seen_custom_keys.insert(dep_low)
+                                        {
+                                            custom_stat_keys.push_back(dep);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        custom_expr_formulas.push(es.formula);
+                    }
+                }
+            }
+        }
+        for formula in custom_expr_formulas {
+            if let Ok(def) = pd_stats::ExpressionStatDef::parse("_tmp", &formula) {
+                if let Ok(deps) = def.referenced_stat_ids() {
+                    for dep in deps {
+                        if let Some((kind, id)) = parse_h2n_prefixed_stat_id(&dep) {
+                            match kind {
+                                Some(true) => {
+                                    needed_filters.insert(id);
+                                }
+                                Some(false) => {
+                                    needed_exprs.insert(id);
+                                }
+                                None => {
+                                    ambiguous_ids.insert(id);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    needed_filters.retain(|id| !popup.filters.contains_key(id));
+    needed_exprs.retain(|id| !popup.expressions.contains_key(id));
+    ambiguous_ids.retain(|id| {
+        !needed_filters.contains(id)
+            && !needed_exprs.contains(id)
+            && !popup.filters.contains_key(id)
+            && !popup.expressions.contains_key(id)
+    });
+    needed_sub_popups.retain(|id| !popup.sub_popups.contains_key(id));
+
+    if needed_filters.is_empty()
+        && needed_exprs.is_empty()
+        && ambiguous_ids.is_empty()
+        && needed_sub_popups.is_empty()
+    {
+        return Ok(());
+    }
+
+    let mut candidate_ids: Vec<i64> = Vec::new();
+    let mut seen_cand: HashSet<i64> = HashSet::new();
+    for &pid in preferred_source_ids {
+        if pid > 0 && seen_cand.insert(pid) {
+            candidate_ids.push(pid);
+        }
+    }
+    let all_summaries = {
+        let cfg = state
+            .global_config
+            .lock()
+            .map_err(|_| ApiError::internal("global config lock poisoned"))?;
+        cfg.list_popup_summaries()?
+    };
+    for s in all_summaries {
+        if seen_cand.insert(s.popup_id) {
+            candidate_ids.push(s.popup_id);
+        }
+    }
+
+    let mut loaded_popups: HashMap<i64, Arc<CachedPopup>> = HashMap::new();
+    loop {
+        if needed_filters.is_empty()
+            && needed_exprs.is_empty()
+            && ambiguous_ids.is_empty()
+            && needed_sub_popups.is_empty()
+        {
+            break;
+        }
+        let mut progress = false;
+        for &src_id in &candidate_ids {
+            if needed_filters.is_empty()
+                && needed_exprs.is_empty()
+                && ambiguous_ids.is_empty()
+                && needed_sub_popups.is_empty()
+            {
+                break;
+            }
+            let cached = if let Some(hit) = loaded_popups.get(&src_id) {
+                hit.clone()
+            } else {
+                let Ok(cp) = state.load_popup_without_eviction(src_id) else {
+                    continue;
+                };
+                loaded_popups.insert(src_id, cp.clone());
+                cp
+            };
+
+            if !needed_filters.is_empty() {
+                let want: Vec<i32> = needed_filters.iter().copied().collect();
+                for fid in want {
+                    if let Some(f) = cached.popup.filters.get(&fid) {
+                        popup.filters.insert(fid, f.clone());
+                        needed_filters.remove(&fid);
+                        progress = true;
+                    }
+                }
+            }
+
+            if !needed_exprs.is_empty() {
+                let want: Vec<i32> = needed_exprs.iter().copied().collect();
+                for eid in want {
+                    if let Some(ex) = cached.popup.expressions.get(&eid) {
+                        let deps_filter = ex.expression.filter_ids.clone();
+                        let deps_formula = pd_h2n::extract_h2n_formula_stat_ids(&ex.expression.formula);
+                        popup.expressions.insert(eid, ex.clone());
+                        needed_exprs.remove(&eid);
+                        for &df in &deps_filter {
+                            if !popup.filters.contains_key(&df) {
+                                needed_filters.insert(df);
+                            }
+                        }
+                        enqueue_h2n_refs_from_formula_ids(
+                            deps_formula,
+                            Some(&deps_filter),
+                            popup,
+                            &mut ambiguous_ids,
+                        );
+                        progress = true;
+                    }
+                }
+            }
+
+            if !ambiguous_ids.is_empty() {
+                let want: Vec<i32> = ambiguous_ids.iter().copied().collect();
+                for aid in want {
+                    if let Some(f) = cached.popup.filters.get(&aid) {
+                        popup.filters.insert(aid, f.clone());
+                        ambiguous_ids.remove(&aid);
+                        progress = true;
+                    } else if let Some(ex) = cached.popup.expressions.get(&aid) {
+                        let deps_filter = ex.expression.filter_ids.clone();
+                        let deps_formula = pd_h2n::extract_h2n_formula_stat_ids(&ex.expression.formula);
+                        popup.expressions.insert(aid, ex.clone());
+                        ambiguous_ids.remove(&aid);
+                        for &df in &deps_filter {
+                            if !popup.filters.contains_key(&df) {
+                                needed_filters.insert(df);
+                            }
+                        }
+                        enqueue_h2n_refs_from_formula_ids(
+                            deps_formula,
+                            Some(&deps_filter),
+                            popup,
+                            &mut ambiguous_ids,
+                        );
+                        progress = true;
+                    }
+                }
+            }
+
+            if !needed_sub_popups.is_empty() {
+                let want: Vec<i32> = needed_sub_popups.iter().copied().collect();
+                for spid in want {
+                    if let Some(sub) = cached.popup.sub_popups.get(&spid) {
+                        popup.sub_popups.insert(spid, sub.clone());
+                        needed_sub_popups.remove(&spid);
+                        progress = true;
+                    } else if cached.popup.source_id == Some(spid) {
+                        popup.sub_popups.insert(
+                            spid,
+                            pd_h2n::ImportedSubPopupRef {
+                                popup_id: spid,
+                                name: cached.name.clone(),
+                                page_count: cached.popup.pages.len(),
+                            },
+                        );
+                        needed_sub_popups.remove(&spid);
+                        progress = true;
+                    }
+                }
+            }
+
+            needed_filters.retain(|id| !popup.filters.contains_key(id));
+            needed_exprs.retain(|id| !popup.expressions.contains_key(id));
+            ambiguous_ids.retain(|id| {
+                !needed_filters.contains(id)
+                    && !needed_exprs.contains(id)
+                    && !popup.filters.contains_key(id)
+                    && !popup.expressions.contains_key(id)
+            });
+            needed_sub_popups.retain(|id| !popup.sub_popups.contains_key(id));
+        }
+        if !progress {
+            break;
+        }
+    }
+
+    for page in &mut popup.pages {
+        for cell in &mut page.cells {
+            match &mut cell.content {
+                ImportedCellKind::FilterStat {
+                    filter_id,
+                    resolved,
+                    ..
+                } if !*resolved && popup.filters.contains_key(filter_id) => {
+                    *resolved = true;
+                }
+                ImportedCellKind::ExpressionStat {
+                    expression_id,
+                    resolved,
+                    ..
+                } if !*resolved && popup.expressions.contains_key(expression_id) => {
+                    *resolved = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    popup
+        .missing_filter_ids
+        .retain(|id| !popup.filters.contains_key(id));
+    popup
+        .missing_expression_ids
+        .retain(|id| !popup.expressions.contains_key(id));
+    Ok(())
 }
 
 #[derive(Serialize)]
@@ -1064,11 +1530,16 @@ pub async fn create_custom_popup(
     State(state): State<Arc<AppState>>,
     Json(raw_val): Json<serde_json::Value>,
 ) -> ApiResult<Json<UpsertCustomPopupResponse>> {
-    let (mut popup, name_override, source_override, theme_val) =
+    let (mut popup, name_override, source_override, theme_val, source_ids) =
         parse_upsert_popup_payload(raw_val)?;
     let state_cl = state.clone();
     let resp = tokio::task::spawn_blocking(move || -> ApiResult<UpsertCustomPopupResponse> {
-        let reg = state_cl.build_registry_with_custom_stats();
+        hydrate_missing_h2n_defs(&state_cl, &mut popup, &source_ids)?;
+        let mut reg = state_cl.build_registry_with_custom_stats();
+        if !popup.filters.is_empty() || !popup.expressions.is_empty() {
+            let bundle = pd_h2n::compile_h2n_popup(&popup);
+            merge_h2n_bundle_into_registry(&mut reg, &bundle);
+        }
         let warnings = normalize_and_validate_custom_popup(
             &mut popup,
             name_override.as_deref(),
@@ -1162,11 +1633,36 @@ pub async fn add_stat_to_popup(
 
     let state_cl = state.clone();
     let resp = tokio::task::spawn_blocking(move || -> ApiResult<AddStatToPopupResponse> {
-        let reg = state_cl.build_registry_with_custom_stats();
-        let canonical_id = crate::handlers_stats::resolve_stat_id_in_registry(&reg, &raw_stat_id)
-            .ok_or_else(|| ApiError::bad_request(format!("unknown stat '{raw_stat_id}'")))?;
+        let mut reg = state_cl.build_registry_with_custom_stats();
+        let mut preferred_sources: Vec<i64> = Vec::new();
+        let canonical_id = match crate::handlers_stats::resolve_stat_id_in_registry(&reg, &raw_stat_id) {
+            Some(id) => id,
+            None if crate::handlers_stats::looks_like_h2n_stat_id(&raw_stat_id) => {
+                if let Some(src_cached) = state_cl.find_popup_for_stat(&raw_stat_id)? {
+                    preferred_sources.push(src_cached.popup_id);
+                    crate::state::copy_stat_tree_into(
+                        &src_cached.registry,
+                        &mut reg,
+                        &raw_stat_id,
+                        &mut HashSet::new(),
+                    );
+                    crate::handlers_stats::resolve_stat_id_in_registry(&reg, &raw_stat_id)
+                        .ok_or_else(|| ApiError::bad_request(format!("unknown stat '{raw_stat_id}'")))?
+                } else {
+                    return Err(ApiError::bad_request(format!("unknown stat '{raw_stat_id}'")));
+                }
+            }
+            None => return Err(ApiError::bad_request(format!("unknown stat '{raw_stat_id}'"))),
+        };
 
-        let default_metric = default_metric_for_stat(&reg, &canonical_id);
+        let (default_metric, custom_label) = {
+            let cfg = state_cl
+                .global_config
+                .lock()
+                .map_err(|_| ApiError::internal("global config lock poisoned"))?;
+            let custom_rec = cfg.get_custom_stat(&canonical_id)?;
+            (default_metric_for_stat(&reg, &canonical_id), custom_rec.map(|r| r.name))
+        };
         let metric_opt: Option<String> = req
             .metric
             .as_deref()
@@ -1175,42 +1671,45 @@ pub async fn add_stat_to_popup(
             .map(String::from)
             .or_else(|| default_metric.map(String::from));
 
-        let mut cfg = state_cl
-            .global_config
-            .lock()
-            .map_err(|_| ApiError::internal("global config lock poisoned"))?;
-
-        let custom_rec = cfg.get_custom_stat(&canonical_id)?;
         let label = req
             .label
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(String::from)
-            .or_else(|| custom_rec.map(|r| r.name))
+            .or(custom_label)
             .unwrap_or_else(|| canonical_id.clone());
 
-        let (mut existing_rec, mut popup) = if let Some(pid) = req.popup_id {
-            let rec = cfg
-                .get_popup(pid)?
-                .ok_or_else(|| ApiError::not_found(format!("popup {pid} not found")))?;
-            let pop: ImportedPopup = serde_json::from_str(&rec.layout_json)?;
-            (Some(rec), pop)
-        } else {
-            let pop_name = req
-                .new_popup_name
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("Мои статы");
-            if let Some(rec) = cfg.get_popup_by_name(pop_name)? {
+        let (mut existing_rec, mut popup) = {
+            let cfg = state_cl
+                .global_config
+                .lock()
+                .map_err(|_| ApiError::internal("global config lock poisoned"))?;
+            if let Some(pid) = req.popup_id {
+                let rec = cfg
+                    .get_popup(pid)?
+                    .ok_or_else(|| ApiError::not_found(format!("popup {pid} not found")))?;
                 let pop: ImportedPopup = serde_json::from_str(&rec.layout_json)?;
                 (Some(rec), pop)
             } else {
-                (None, new_empty_custom_popup(pop_name))
+                let pop_name = req
+                    .new_popup_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Мои статы");
+                if let Some(rec) = cfg.get_popup_by_name(pop_name)? {
+                    let pop: ImportedPopup = serde_json::from_str(&rec.layout_json)?;
+                    (Some(rec), pop)
+                } else {
+                    (None, new_empty_custom_popup(pop_name))
+                }
             }
         };
 
+        if let Some(pid) = existing_rec.as_ref().map(|r| r.popup_id) {
+            preferred_sources.push(pid);
+        }
         let (out_page_id, out_page_title, row, already_present) = apply_stat_to_popup(
             &mut popup,
             existing_rec.is_none(),
@@ -1222,26 +1721,36 @@ pub async fn add_stat_to_popup(
             &reg,
         )
         .map_err(ApiError::bad_request)?;
+        hydrate_missing_h2n_defs(&state_cl, &mut popup, &preferred_sources)?;
+        if !popup.filters.is_empty() || !popup.expressions.is_empty() {
+            let bundle = pd_h2n::compile_h2n_popup(&popup);
+            merge_h2n_bundle_into_registry(&mut reg, &bundle);
+        }
         let layout_json = serde_json::to_string(&popup)?;
 
-        let saved_rec = if let Some(old_rec) = existing_rec.take() {
-            let next_source = if old_rec.source == "starter" {
-                "custom"
+        let saved_rec = {
+            let mut cfg = state_cl
+                .global_config
+                .lock()
+                .map_err(|_| ApiError::internal("global config lock poisoned"))?;
+            if let Some(old_rec) = existing_rec.take() {
+                let next_source = if old_rec.source == "starter" {
+                    "custom"
+                } else {
+                    old_rec.source.as_str()
+                };
+                cfg.update_popup_by_id(
+                    old_rec.popup_id,
+                    &popup.name,
+                    next_source,
+                    &layout_json,
+                    &old_rec.theme_json,
+                )?
+                .ok_or_else(|| ApiError::internal("failed updating popup"))?
             } else {
-                old_rec.source.as_str()
-            };
-            cfg.update_popup_by_id(
-                old_rec.popup_id,
-                &popup.name,
-                next_source,
-                &layout_json,
-                &old_rec.theme_json,
-            )?
-            .ok_or_else(|| ApiError::internal("failed updating popup"))?
-        } else {
-            cfg.create_popup(&popup.name, "custom", &layout_json, "{}")?
+                cfg.create_popup(&popup.name, "custom", &layout_json, "{}")?
+            }
         };
-        drop(cfg);
         state_cl.invalidate_popup_caches();
 
         Ok(AddStatToPopupResponse {
@@ -1265,7 +1774,7 @@ pub async fn update_custom_popup(
     AxumPath(popup_id): AxumPath<i64>,
     Json(raw_val): Json<serde_json::Value>,
 ) -> ApiResult<Json<UpsertCustomPopupResponse>> {
-    let (mut popup, name_override, source_override, theme_val) =
+    let (mut popup, name_override, source_override, theme_val, mut source_ids) =
         parse_upsert_popup_payload(raw_val)?;
     let state_cl = state.clone();
     let resp = tokio::task::spawn_blocking(move || -> ApiResult<UpsertCustomPopupResponse> {
@@ -1292,7 +1801,15 @@ pub async fn update_custom_popup(
             }
         }
 
-        let reg = state_cl.build_registry_with_custom_stats();
+        if !source_ids.contains(&popup_id) {
+            source_ids.insert(0, popup_id);
+        }
+        hydrate_missing_h2n_defs(&state_cl, &mut popup, &source_ids)?;
+        let mut reg = state_cl.build_registry_with_custom_stats();
+        if !popup.filters.is_empty() || !popup.expressions.is_empty() {
+            let bundle = pd_h2n::compile_h2n_popup(&popup);
+            merge_h2n_bundle_into_registry(&mut reg, &bundle);
+        }
         let warnings = normalize_and_validate_custom_popup(
             &mut popup,
             name_override.as_deref(),
@@ -1419,7 +1936,11 @@ pub async fn duplicate_popup(
         popup.id = String::new();
         popup.source_format = "custom".to_string();
 
-        let reg = state_cl.build_registry_with_custom_stats();
+        let mut reg = state_cl.build_registry_with_custom_stats();
+        if !popup.filters.is_empty() || !popup.expressions.is_empty() {
+            let bundle = pd_h2n::compile_h2n_popup(&popup);
+            merge_h2n_bundle_into_registry(&mut reg, &bundle);
+        }
         let _ = normalize_and_validate_custom_popup(&mut popup, None, &reg)
             .map_err(ApiError::bad_request)?;
         let page_count = popup.pages.len();
@@ -1994,7 +2515,7 @@ pub struct PopupStatPageDto {
     pub stat_count: usize,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct PopupStatItemDto {
     pub stat_id: String,
     pub label: String,
@@ -2003,6 +2524,18 @@ pub struct PopupStatItemDto {
     pub page_id: String,
     pub page_title: String,
     pub cell_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub formula: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_popup_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_popup_name: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct CachedPopupSearchItem {
+    pub item: PopupStatItemDto,
+    pub page_path: String,
 }
 
 #[derive(Serialize)]
@@ -2012,6 +2545,24 @@ pub struct PopupStatsSearchResponse {
     pub total_stats: usize,
     pub total_matching: usize,
     pub pages: Vec<PopupStatPageDto>,
+    pub stats: Vec<PopupStatItemDto>,
+}
+
+#[derive(Deserialize, Default)]
+pub struct GlobalPopupStatsSearchQuery {
+    #[serde(default)]
+    pub q: Option<String>,
+    #[serde(default)]
+    pub exclude_popup_id: Option<i64>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub offset: Option<usize>,
+}
+
+#[derive(Serialize)]
+pub struct GlobalPopupStatsSearchResponse {
+    pub total_matching: usize,
     pub stats: Vec<PopupStatItemDto>,
 }
 
@@ -2038,6 +2589,34 @@ fn infer_popup_cell_stat_info(
                 .or(filter_name.as_deref())
                 .map(strip_nul)
                 .unwrap_or_else(|| sid.clone());
+            Some((sid, raw, "plain"))
+        }
+        ImportedCellKind::PostflopDiagram { filter_id, .. }
+        | ImportedCellKind::PreflopDiagram { filter_id, .. } => {
+            if *filter_id == 0 {
+                return None;
+            }
+            let sid = h2n_filter_stat_id(*filter_id);
+            let def = registry.get(&sid)?;
+            if matches!(def, pd_stats::StatDef::Plain(p) if p.group == "h2n3_missing") {
+                return None;
+            }
+            let reg_label = match def {
+                pd_stats::StatDef::Plain(p) => p.label.as_str(),
+                pd_stats::StatDef::Expression(e) => e.label.as_str(),
+            };
+            let raw = cell
+                .label
+                .as_deref()
+                .map(strip_nul)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| {
+                    if !reg_label.trim().is_empty() {
+                        strip_nul(reg_label)
+                    } else {
+                        sid.clone()
+                    }
+                });
             Some((sid, raw, "plain"))
         }
         ImportedCellKind::ExpressionStat {
@@ -2155,6 +2734,418 @@ fn build_human_popup_stat_label(
     }
 }
 
+const H2N_DEFS_PAGE_ID: &str = "__h2n_defs__";
+const H2N_DEFS_PAGE_TITLE: &str = "H2N3 формулы и фильтры";
+
+fn popup_stat_formula(cached: &CachedPopup, stat_id: &str) -> Option<String> {
+    if let Some((_, eid)) = parse_h2n_prefixed_stat_id(stat_id).filter(|(is_f, _)| !matches!(*is_f, Some(true))) {
+        if let Some(ex) = cached.popup.expressions.get(&eid) {
+            let f = strip_nul(&ex.expression.formula);
+            if !f.trim().is_empty() {
+                return Some(f);
+            }
+        }
+    }
+    if let Some(pd_stats::StatDef::Expression(ex)) = cached.registry.get(stat_id) {
+        if !ex.formula.trim().is_empty() {
+            return Some(ex.formula.clone());
+        }
+    }
+    None
+}
+
+fn h2n_numeric_id_str(stat_id: &str) -> Option<String> {
+    parse_h2n_prefixed_stat_id(stat_id).map(|(_, id)| id.to_string())
+}
+
+fn strip_numeric_hash_prefix(tok: &str) -> &str {
+    let trimmed = tok.trim();
+    if let Some(rest) = trimmed.strip_prefix('#') {
+        let digits = rest.strip_prefix('-').unwrap_or(rest);
+        if !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()) {
+            return rest;
+        }
+    }
+    trimmed
+}
+
+fn normalize_popup_search_query(raw: &str) -> String {
+    raw.split_whitespace()
+        .map(|tok| strip_numeric_hash_prefix(tok))
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+fn matches_popup_stat_query(
+    tokens: Option<&[String]>,
+    human_label: &str,
+    raw_label: &str,
+    stat_id: &str,
+    formula: Option<&str>,
+    page_title: &str,
+    page_path: &str,
+    popup_name: Option<&str>,
+) -> bool {
+    let Some(toks) = tokens else {
+        return true;
+    };
+    let mut hay = format!(
+        "{} {} {} {} {} {}",
+        human_label.to_lowercase(),
+        raw_label.to_lowercase(),
+        stat_id.to_lowercase(),
+        h2n_numeric_id_str(stat_id).unwrap_or_default(),
+        page_title.to_lowercase(),
+        page_path.to_lowercase(),
+    );
+    if let Some(f) = formula {
+        hay.push(' ');
+        hay.push_str(&f.to_lowercase());
+    }
+    if let Some(pn) = popup_name {
+        hay.push(' ');
+        hay.push_str(&pn.to_lowercase());
+    }
+    toks.iter()
+        .map(|tok| strip_numeric_hash_prefix(tok))
+        .all(|tok| hay.contains(tok))
+}
+
+fn popup_stat_relevance_tier(item: &PopupStatItemDto, q_norm: &str) -> u8 {
+    let q_clean = normalize_popup_search_query(q_norm);
+    let q_eff = q_clean.as_str();
+    let sid_low = item.stat_id.to_lowercase();
+    let num_id = h2n_numeric_id_str(&item.stat_id).unwrap_or_default();
+    let lbl_low = item.label.to_lowercase();
+    let raw_low = item.raw_label.to_lowercase();
+    let is_placed = !item.cell_id.is_empty();
+
+    if sid_low == q_eff || (!num_id.is_empty() && num_id == q_eff) {
+        return 0;
+    }
+    if sid_low.starts_with(q_eff)
+        || sid_low.contains(q_eff)
+        || (!num_id.is_empty() && num_id.contains(q_eff))
+    {
+        return 1;
+    }
+    if lbl_low == q_eff || raw_low == q_eff {
+        return 2;
+    }
+    if lbl_low.starts_with(q_eff) || raw_low.starts_with(q_eff) {
+        return if is_placed { 3 } else { 4 };
+    }
+    let tokens_in_name = q_eff
+        .split_whitespace()
+        .all(|t| lbl_low.contains(t) || raw_low.contains(t) || sid_low.contains(t));
+    if tokens_in_name {
+        return if is_placed { 5 } else { 6 };
+    }
+    if is_placed { 7 } else { 8 }
+}
+
+fn collect_popup_stats_for_cached(
+    cached: &CachedPopup,
+    q_norm: Option<&str>,
+    page_filter: Option<&str>,
+    attach_source: bool,
+) -> (Vec<PopupStatPageDto>, Vec<PopupStatItemDto>, usize) {
+    collect_popup_stats_for_cached_inner(cached, q_norm, page_filter, attach_source)
+        .map_items()
+}
+
+trait MapSearchItems {
+    fn map_items(self) -> (Vec<PopupStatPageDto>, Vec<PopupStatItemDto>, usize);
+}
+
+impl MapSearchItems for (Vec<PopupStatPageDto>, Vec<CachedPopupSearchItem>, usize) {
+    fn map_items(self) -> (Vec<PopupStatPageDto>, Vec<PopupStatItemDto>, usize) {
+        (
+            self.0,
+            self.1.into_iter().map(|entry| entry.item).collect(),
+            self.2,
+        )
+    }
+}
+
+fn collect_popup_stats_for_cached_inner(
+    cached: &CachedPopup,
+    q_norm: Option<&str>,
+    page_filter: Option<&str>,
+    attach_source: bool,
+) -> (Vec<PopupStatPageDto>, Vec<CachedPopupSearchItem>, usize) {
+    let tokens: Option<Vec<String>> = q_norm.map(|q| {
+        q.split_whitespace()
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect()
+    });
+    let tokens_ref = tokens.as_deref();
+    let filter_by_page = page_filter.is_some();
+    let popup_name_opt = if attach_source {
+        Some(strip_nul(&cached.name))
+    } else {
+        None
+    };
+
+    let mut pages_out = Vec::with_capacity(cached.popup.pages.len() + 1);
+    let mut all_unique_stats: HashSet<String> = HashSet::new();
+    let mut placed_any_page_lower: HashSet<String> = HashSet::new();
+    let mut matching: Vec<CachedPopupSearchItem> = Vec::new();
+    let mut seen_out: HashSet<(String, String)> = HashSet::new();
+    let mut seen_global_stat: HashSet<String> = HashSet::new();
+
+    for page in &cached.popup.pages {
+        let pid = strip_nul(&page.id);
+        let ptitle = strip_nul(&page.title);
+        let ppath = strip_nul(&page.path);
+        let mut page_unique: HashSet<String> = HashSet::new();
+
+        let is_target_page = page_filter.is_none_or(|pf| pf == pid);
+        let text_cells: Vec<(u32, u32, u32, String)> = if is_target_page {
+            page.cells
+                .iter()
+                .filter_map(|c| match &c.content {
+                    ImportedCellKind::Text {
+                        text,
+                        text_kind: TextCellKind::Plain,
+                    } => {
+                        let t = strip_nul(text).trim().to_string();
+                        if t.is_empty() {
+                            None
+                        } else {
+                            Some((c.row, c.col, c.col_span.max(1), t))
+                        }
+                    }
+                    _ => None,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let ids = if is_target_page {
+            page_cell_ids(page)
+        } else {
+            Vec::new()
+        };
+
+        for (idx, cell) in page.cells.iter().enumerate() {
+            let Some((stat_id, raw_label, kind)) =
+                infer_popup_cell_stat_info(cell, &cached.registry)
+            else {
+                continue;
+            };
+            let stat_id_low = stat_id.to_lowercase();
+            placed_any_page_lower.insert(stat_id_low.clone());
+            page_unique.insert(stat_id.clone());
+            all_unique_stats.insert(stat_id_low.clone());
+
+            if !is_target_page {
+                continue;
+            }
+            if filter_by_page {
+                if !seen_out.insert((pid.clone(), stat_id_low)) {
+                    continue;
+                }
+            } else if !seen_global_stat.insert(stat_id_low) {
+                continue;
+            }
+
+            let human_label = build_human_popup_stat_label(page, cell, &raw_label, &text_cells);
+            let formula = popup_stat_formula(cached, &stat_id);
+
+            if !matches_popup_stat_query(
+                tokens_ref,
+                &human_label,
+                &raw_label,
+                &stat_id,
+                formula.as_deref(),
+                &ptitle,
+                &ppath,
+                popup_name_opt.as_deref(),
+            ) {
+                continue;
+            }
+
+            let cell_id = ids
+                .get(idx)
+                .cloned()
+                .unwrap_or_else(|| format!("{pid}:{}:{}", cell.row, cell.col));
+            matching.push(CachedPopupSearchItem {
+                item: PopupStatItemDto {
+                    stat_id,
+                    label: human_label,
+                    raw_label,
+                    kind,
+                    page_id: pid.clone(),
+                    page_title: ptitle.clone(),
+                    cell_id,
+                    formula,
+                    source_popup_id: if attach_source {
+                        Some(cached.popup_id)
+                    } else {
+                        None
+                    },
+                    source_popup_name: popup_name_opt.clone(),
+                },
+                page_path: ppath.clone(),
+            });
+        }
+
+        pages_out.push(PopupStatPageDto {
+            id: pid,
+            title: ptitle,
+            path: ppath,
+            stat_count: page_unique.len(),
+        });
+    }
+
+    // Also index ALL unplaced H2N3 filter & expression definitions stored inside `popup.filters` /
+    // `popup.expressions` (filters referenced inside expressions or not placed directly onto cells).
+    let include_unplaced_defs = page_filter.is_none_or(|pf| pf == H2N_DEFS_PAGE_ID);
+    let mut unplaced_defs_count = 0usize;
+
+    for (&fid, filter) in &cached.popup.filters {
+        let stat_id = h2n_filter_stat_id(fid);
+        let stat_id_low = stat_id.to_lowercase();
+        let Some(pd_stats::StatDef::Plain(p)) = cached.registry.get(&stat_id) else {
+            continue;
+        };
+        if p.group == "h2n3_missing" {
+            continue;
+        }
+        if placed_any_page_lower.contains(&stat_id_low) {
+            continue;
+        }
+        all_unique_stats.insert(stat_id_low.clone());
+        unplaced_defs_count += 1;
+
+        if !include_unplaced_defs || !seen_global_stat.insert(stat_id_low) {
+            continue;
+        }
+
+        let raw_name = strip_nul(&filter.header.name);
+        let raw_trimmed = raw_name.trim().to_string();
+        let label = if raw_trimmed.is_empty() {
+            stat_id.clone()
+        } else {
+            raw_trimmed.clone()
+        };
+        if !matches_popup_stat_query(
+            tokens_ref,
+            &label,
+            &raw_trimmed,
+            &stat_id,
+            None,
+            H2N_DEFS_PAGE_TITLE,
+            "",
+            popup_name_opt.as_deref(),
+        ) {
+            continue;
+        }
+        matching.push(CachedPopupSearchItem {
+            item: PopupStatItemDto {
+                stat_id,
+                label,
+                raw_label: raw_trimmed,
+                kind: "plain",
+                page_id: H2N_DEFS_PAGE_ID.to_string(),
+                page_title: H2N_DEFS_PAGE_TITLE.to_string(),
+                cell_id: String::new(),
+                formula: None,
+                source_popup_id: if attach_source {
+                    Some(cached.popup_id)
+                } else {
+                    None
+                },
+                source_popup_name: popup_name_opt.clone(),
+            },
+            page_path: String::new(),
+        });
+    }
+
+    for (&eid, expr) in &cached.popup.expressions {
+        let stat_id = h2n_expr_stat_id(eid);
+        let stat_id_low = stat_id.to_lowercase();
+        let Some(expr_def) = cached.registry.get(&stat_id) else {
+            continue;
+        };
+        if matches!(expr_def, pd_stats::StatDef::Plain(p) if p.group == "h2n3_missing") {
+            continue;
+        }
+        if placed_any_page_lower.contains(&stat_id_low) {
+            continue;
+        }
+        all_unique_stats.insert(stat_id_low.clone());
+        unplaced_defs_count += 1;
+
+        if !include_unplaced_defs || !seen_global_stat.insert(stat_id_low) {
+            continue;
+        }
+
+        let raw_name = strip_nul(&expr.header.name);
+        let raw_trimmed = raw_name.trim().to_string();
+        let label = if raw_trimmed.is_empty() {
+            stat_id.clone()
+        } else {
+            raw_trimmed.clone()
+        };
+        let formula = {
+            let f = strip_nul(&expr.expression.formula);
+            if f.trim().is_empty() {
+                None
+            } else {
+                Some(f)
+            }
+        };
+        if !matches_popup_stat_query(
+            tokens_ref,
+            &label,
+            &raw_trimmed,
+            &stat_id,
+            formula.as_deref(),
+            H2N_DEFS_PAGE_TITLE,
+            "",
+            popup_name_opt.as_deref(),
+        ) {
+            continue;
+        }
+        matching.push(CachedPopupSearchItem {
+            item: PopupStatItemDto {
+                stat_id,
+                label,
+                raw_label: raw_trimmed,
+                kind: "expression",
+                page_id: H2N_DEFS_PAGE_ID.to_string(),
+                page_title: H2N_DEFS_PAGE_TITLE.to_string(),
+                cell_id: String::new(),
+                formula,
+                source_popup_id: if attach_source {
+                    Some(cached.popup_id)
+                } else {
+                    None
+                },
+                source_popup_name: popup_name_opt.clone(),
+            },
+            page_path: String::new(),
+        });
+    }
+
+    if unplaced_defs_count > 0 {
+        pages_out.push(PopupStatPageDto {
+            id: H2N_DEFS_PAGE_ID.to_string(),
+            title: H2N_DEFS_PAGE_TITLE.to_string(),
+            path: String::new(),
+            stat_count: unplaced_defs_count,
+        });
+    }
+
+    (pages_out, matching, all_unique_stats.len())
+}
+
 pub async fn list_popup_stats(
     State(state): State<Arc<AppState>>,
     AxumPath(popup_id): AxumPath<i64>,
@@ -2164,9 +3155,8 @@ pub async fn list_popup_stats(
     let q_norm = q
         .q
         .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_ascii_lowercase);
+        .map(normalize_popup_search_query)
+        .filter(|s| !s.is_empty());
     let page_filter = q
         .page_id
         .as_deref()
@@ -2178,105 +3168,14 @@ pub async fn list_popup_stats(
 
     let resp = tokio::task::spawn_blocking(move || -> ApiResult<PopupStatsSearchResponse> {
         let cached = state_cl.load_cached_popup(popup_id)?;
-        let mut pages_out = Vec::with_capacity(cached.popup.pages.len());
-        let mut all_unique_stats: HashSet<String> = HashSet::new();
-        let mut matching: Vec<PopupStatItemDto> = Vec::new();
-        let mut seen_out: HashSet<(String, String)> = HashSet::new();
-        let mut seen_global_stat: HashSet<String> = HashSet::new();
-        let filter_by_page = page_filter.is_some();
-
-        for page in &cached.popup.pages {
-            let pid = strip_nul(&page.id);
-            let ptitle = strip_nul(&page.title);
-            let ppath = strip_nul(&page.path);
-            let mut page_unique: HashSet<String> = HashSet::new();
-
-            let is_target_page = page_filter.as_deref().is_none_or(|pf| pf == pid);
-            let text_cells: Vec<(u32, u32, u32, String)> = if is_target_page {
-                page.cells
-                    .iter()
-                    .filter_map(|c| match &c.content {
-                        ImportedCellKind::Text {
-                            text,
-                            text_kind: TextCellKind::Plain,
-                        } => {
-                            let t = strip_nul(text).trim().to_string();
-                            if t.is_empty() {
-                                None
-                            } else {
-                                Some((c.row, c.col, c.col_span.max(1), t))
-                            }
-                        }
-                        _ => None,
-                    })
-                    .collect()
-            } else {
-                Vec::new()
-            };
-
-            let ids = if is_target_page {
-                page_cell_ids(page)
-            } else {
-                Vec::new()
-            };
-
-            for (idx, cell) in page.cells.iter().enumerate() {
-                let Some((stat_id, raw_label, kind)) =
-                    infer_popup_cell_stat_info(cell, &cached.registry)
-                else {
-                    continue;
-                };
-                page_unique.insert(stat_id.clone());
-                all_unique_stats.insert(stat_id.clone());
-
-                if !is_target_page {
-                    continue;
-                }
-                if filter_by_page {
-                    if !seen_out.insert((pid.clone(), stat_id.clone())) {
-                        continue;
-                    }
-                } else if !seen_global_stat.insert(stat_id.clone()) {
-                    continue;
-                }
-
-                let human_label = build_human_popup_stat_label(page, cell, &raw_label, &text_cells);
-
-                if let Some(ref needle) = q_norm {
-                    let hay = format!(
-                        "{} {} {} {} {}",
-                        human_label.to_ascii_lowercase(),
-                        raw_label.to_ascii_lowercase(),
-                        stat_id.to_ascii_lowercase(),
-                        ptitle.to_ascii_lowercase(),
-                        ppath.to_ascii_lowercase(),
-                    );
-                    if !needle.split_whitespace().all(|tok| hay.contains(tok)) {
-                        continue;
-                    }
-                }
-
-                let cell_id = ids
-                    .get(idx)
-                    .cloned()
-                    .unwrap_or_else(|| format!("{pid}:{}:{}", cell.row, cell.col));
-                matching.push(PopupStatItemDto {
-                    stat_id,
-                    label: human_label,
-                    raw_label,
-                    kind,
-                    page_id: pid.clone(),
-                    page_title: ptitle.clone(),
-                    cell_id,
-                });
-            }
-
-            pages_out.push(PopupStatPageDto {
-                id: pid,
-                title: ptitle,
-                path: ppath,
-                stat_count: page_unique.len(),
-            });
+        let (pages_out, mut matching, total_stats) = collect_popup_stats_for_cached(
+            &cached,
+            q_norm.as_deref(),
+            page_filter.as_deref(),
+            false,
+        );
+        if let Some(ref qn) = q_norm {
+            matching.sort_by_key(|item| popup_stat_relevance_tier(item, qn));
         }
 
         let total_matching = matching.len();
@@ -2289,9 +3188,125 @@ pub async fn list_popup_stats(
         Ok(PopupStatsSearchResponse {
             popup_id: cached.popup_id,
             popup_name: strip_nul(&cached.name),
-            total_stats: all_unique_stats.len(),
+            total_stats,
             total_matching,
             pages: pages_out,
+            stats,
+        })
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
+
+    Ok(Json(resp))
+}
+
+fn load_cached_search_items_for_popup(
+    state: &AppState,
+    popup_id: i64,
+    updated_at: i64,
+) -> Option<Arc<Vec<CachedPopupSearchItem>>> {
+    let start_epoch = state.cache_epoch.load(std::sync::atomic::Ordering::Acquire);
+    if let Ok(sc) = state.popup_search_stats_cache.lock() {
+        if let Some((cached_ts, items)) = sc.get(&popup_id) {
+            if *cached_ts == updated_at {
+                return Some(items.clone());
+            }
+        }
+    }
+    let cached = state.load_popup_without_eviction(popup_id).ok()?;
+    let (_, items, _) = collect_popup_stats_for_cached_inner(&cached, None, None, true);
+    let items_arc = Arc::new(items);
+    if state.cache_epoch.load(std::sync::atomic::Ordering::Acquire) == start_epoch {
+        if let Ok(mut sc) = state.popup_search_stats_cache.lock() {
+            sc.insert(popup_id, (cached.updated_at, items_arc.clone()));
+        }
+    }
+    Some(items_arc)
+}
+
+pub async fn search_all_popup_stats(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<GlobalPopupStatsSearchQuery>,
+) -> ApiResult<Json<GlobalPopupStatsSearchResponse>> {
+    let state_cl = state.clone();
+    let q_norm = q
+        .q
+        .as_deref()
+        .map(normalize_popup_search_query)
+        .filter(|s| !s.is_empty());
+    let exclude_popup_id = q.exclude_popup_id;
+    let limit = q.limit.unwrap_or(80).clamp(1, 300);
+    let offset = q.offset.unwrap_or(0);
+
+    let resp = tokio::task::spawn_blocking(move || -> ApiResult<GlobalPopupStatsSearchResponse> {
+        state_cl.sync_external_config_changes();
+        let summaries = {
+            let cfg = state_cl
+                .global_config
+                .lock()
+                .map_err(|_| ApiError::internal("global config lock poisoned"))?;
+            cfg.list_popup_summaries()?
+        };
+
+        let tokens: Option<Vec<String>> = q_norm.as_deref().map(|qn| {
+            qn.split_whitespace()
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect()
+        });
+        let tokens_ref = tokens.as_deref();
+
+        let mut deduped: Vec<PopupStatItemDto> = Vec::new();
+        let mut by_stat_lower: HashMap<String, usize> = HashMap::new();
+
+        for s in summaries {
+            if exclude_popup_id == Some(s.popup_id) {
+                continue;
+            }
+            let Some(entries) =
+                load_cached_search_items_for_popup(&state_cl, s.popup_id, s.updated_at)
+            else {
+                continue;
+            };
+            for entry in entries.iter() {
+                let item = &entry.item;
+                if !matches_popup_stat_query(
+                    tokens_ref,
+                    &item.label,
+                    &item.raw_label,
+                    &item.stat_id,
+                    item.formula.as_deref(),
+                    &item.page_title,
+                    &entry.page_path,
+                    item.source_popup_name.as_deref(),
+                ) {
+                    continue;
+                }
+                let k = item.stat_id.to_lowercase();
+                if let Some(&idx) = by_stat_lower.get(&k) {
+                    if deduped[idx].cell_id.is_empty() && !item.cell_id.is_empty() {
+                        deduped[idx] = item.clone();
+                    }
+                } else {
+                    by_stat_lower.insert(k, deduped.len());
+                    deduped.push(item.clone());
+                }
+            }
+        }
+
+        if let Some(ref qn) = q_norm {
+            deduped.sort_by_key(|item| popup_stat_relevance_tier(item, qn));
+        }
+
+        let total_matching = deduped.len();
+        let stats: Vec<PopupStatItemDto> = deduped
+            .into_iter()
+            .skip(offset)
+            .take(limit)
+            .collect();
+
+        Ok(GlobalPopupStatsSearchResponse {
+            total_matching,
             stats,
         })
     })
@@ -2313,6 +3328,30 @@ pub struct EvaluatePopupRequest {
     pub filter: Option<FilterSpec>,
     #[serde(default)]
     pub page_ids: Option<Vec<String>>,
+    #[serde(default)]
+    pub client_scope: Option<String>,
+}
+
+pub(crate) fn extract_client_scope(
+    req_scope: Option<&str>,
+    headers: Option<&HeaderMap>,
+) -> Option<String> {
+    if let Some(raw) = req_scope {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.chars().take(128).collect());
+        }
+    }
+    let headers = headers?;
+    for name in ["x-h2n5-client-id", "x-h2n5-window-id"] {
+        if let Some(val) = headers.get(name).and_then(|v| v.to_str().ok()) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.chars().take(128).collect());
+            }
+        }
+    }
+    None
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -2328,8 +3367,8 @@ pub struct EvaluatedCellDto {
     pub below_min_sample: bool,
     pub color: Option<String>,
     pub net_bb_total: f64,
-    pub ev_net_bb_total: f64,
-    pub ev_from_node_bb_total: f64,
+    pub ev_net_bb_total: Option<f64>,
+    pub ev_from_node_bb_total: Option<f64>,
     pub ev_from_node_bb_per_action: Option<f64>,
     pub net_from_node_bb_total: f64,
     pub net_from_node_bb_per_action: Option<f64>,
@@ -2344,6 +3383,12 @@ pub struct EvaluatePopupResponse {
     pub eval_ms: f64,
     pub subject_label: String,
     pub total_hands: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unique_hands: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub player_hands: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ev_backfill_pending: bool,
     pub cells: BTreeMap<String, EvaluatedCellDto>,
 }
 
@@ -2495,6 +3540,7 @@ fn evaluate_popup_cells(
     cached: &CachedPopup,
     results: &HashMap<String, StatResult>,
     page_filter: Option<&HashSet<String>>,
+    ev_backfill_pending: bool,
 ) -> BTreeMap<String, EvaluatedCellDto> {
     let mut results_ci: HashMap<String, &StatResult> = HashMap::with_capacity(results.len());
     for (k, v) in results {
@@ -2533,6 +3579,7 @@ fn evaluate_popup_cells(
                         &cell.style.color_ranges,
                         None,
                         true,
+                        ev_backfill_pending,
                     );
                     if let Some(ms) = min_sample {
                         if matches!(cached.registry.get(stat_key), Some(StatDef::Expression(_))) {
@@ -2580,6 +3627,7 @@ fn evaluate_popup_cells(
                             &cell.style.color_ranges,
                             dep_val,
                             is_inspectable,
+                            ev_backfill_pending,
                         ),
                     );
                 }
@@ -2616,6 +3664,7 @@ fn evaluate_popup_cells(
                             &cell.style.color_ranges,
                             dep_val,
                             is_inspectable,
+                            ev_backfill_pending,
                         ),
                     );
                 }
@@ -2648,8 +3697,16 @@ fn evaluate_popup_cells(
                             below_min_sample: min_sample.is_some_and(|ms| opps < ms),
                             color: None,
                             net_bb_total: res.map_or(0.0, |r| r.net_bb_total),
-                            ev_net_bb_total: res.map_or(0.0, |r| r.ev_net_bb_total),
-                            ev_from_node_bb_total: res.map_or(0.0, |r| r.ev_from_node_bb_total),
+                            ev_net_bb_total: if ev_backfill_pending {
+                                None
+                            } else {
+                                Some(res.map_or(0.0, |r| r.ev_net_bb_total))
+                            },
+                            ev_from_node_bb_total: if ev_backfill_pending {
+                                None
+                            } else {
+                                Some(res.map_or(0.0, |r| r.ev_from_node_bb_total))
+                            },
                             ev_from_node_bb_per_action: None,
                             net_from_node_bb_total: res.map_or(0.0, |r| r.net_from_node_bb_total),
                             net_from_node_bb_per_action: None,
@@ -2676,6 +3733,7 @@ fn evaluate_popup_cells(
                             &cell.style.color_ranges,
                             None,
                             true,
+                            ev_backfill_pending,
                         ),
                     );
                 }
@@ -2701,8 +3759,8 @@ fn evaluate_popup_cells(
                             below_min_sample: no_data,
                             color,
                             net_bb_total: 0.0,
-                            ev_net_bb_total: 0.0,
-                            ev_from_node_bb_total: 0.0,
+                            ev_net_bb_total: (!ev_backfill_pending).then_some(0.0),
+                            ev_from_node_bb_total: (!ev_backfill_pending).then_some(0.0),
                             ev_from_node_bb_per_action: None,
                             net_from_node_bb_total: 0.0,
                             net_from_node_bb_per_action: None,
@@ -2730,6 +3788,7 @@ fn build_eval_cell_from_result(
     color_ranges: &[ResolvedColorBand],
     color_dep_val: Option<f64>,
     inspectable: bool,
+    ev_backfill_pending: bool,
 ) -> EvaluatedCellDto {
     let Some(r) = res else {
         return EvaluatedCellDto {
@@ -2744,8 +3803,8 @@ fn build_eval_cell_from_result(
             below_min_sample: true,
             color: None,
             net_bb_total: 0.0,
-            ev_net_bb_total: 0.0,
-            ev_from_node_bb_total: 0.0,
+            ev_net_bb_total: (!ev_backfill_pending).then_some(0.0),
+            ev_from_node_bb_total: (!ev_backfill_pending).then_some(0.0),
             ev_from_node_bb_per_action: None,
             net_from_node_bb_total: 0.0,
             net_from_node_bb_per_action: None,
@@ -2755,7 +3814,8 @@ fn build_eval_cell_from_result(
         };
     };
 
-    let ev_from_node_bb_per_action = if r.actions > 0 {
+    let ev_pending = ev_backfill_pending || r.ev_pending;
+    let ev_from_node_bb_per_action = if !ev_pending && r.actions > 0 {
         Some(r.ev_from_node_bb_total / (r.actions as f64))
     } else {
         None
@@ -2770,7 +3830,7 @@ fn build_eval_cell_from_result(
     } else {
         None
     };
-    let ev_bb_per_100 = if r.actions > 0 {
+    let ev_bb_per_100 = if !ev_pending && r.actions > 0 {
         Some((r.ev_net_bb_total / (r.actions as f64)) * 100.0)
     } else {
         None
@@ -2782,7 +3842,7 @@ fn build_eval_cell_from_result(
             .then_some(r.actions as f64)
             .or_else(expr_fallback),
         "bb_per_100" => bb_per_100.or_else(expr_fallback),
-        "ev_bb_per_100" => ev_bb_per_100.or_else(expr_fallback),
+        "ev_bb_per_100" => ev_bb_per_100.or_else(|| (!ev_pending).then(expr_fallback).flatten()),
         "ev_bb_per_case" => ev_from_node_bb_per_action,
         _ => r.value,
     };
@@ -2810,8 +3870,8 @@ fn build_eval_cell_from_result(
         below_min_sample,
         color,
         net_bb_total: r.net_bb_total,
-        ev_net_bb_total: r.ev_net_bb_total,
-        ev_from_node_bb_total: r.ev_from_node_bb_total,
+        ev_net_bb_total: (!ev_pending).then_some(r.ev_net_bb_total),
+        ev_from_node_bb_total: (!ev_pending).then_some(r.ev_from_node_bb_total),
         ev_from_node_bb_per_action,
         net_from_node_bb_total: r.net_from_node_bb_total,
         net_from_node_bb_per_action,
@@ -2821,50 +3881,176 @@ fn build_eval_cell_from_result(
     }
 }
 
-fn exact_player_hands_o1(db: &pd_storage::Database, pid: u64) -> Option<u64> {
-    if !db.is_summary_dirty() && db.count_player_summaries().unwrap_or(0) > 0 {
-        Some(db.get_player_summary(pid).ok().flatten().map_or(0, |s| s.hands))
-    } else if db.tombstoned_uploads().is_empty() {
-        Some(db.player_hand_count(pid))
-    } else {
-        None
+const MAX_O1_SUBJECT_PIDS: usize = 256;
+
+#[inline]
+fn fnv1a64_bytes(h: &mut u64, bytes: &[u8]) {
+    for &b in bytes {
+        *h ^= b as u64;
+        *h = h.wrapping_mul(0x100000001b3);
     }
 }
 
-fn exact_subject_hands_o1(db: &pd_storage::Database, subject: &pd_stats::Subject) -> Option<u64> {
+#[derive(Serialize)]
+enum CompactSubjectCacheKey<'a> {
+    SinglePlayer(u64),
+    AliasList {
+        name: &'a str,
+        members: &'a [pd_stats::AliasMember],
+    },
+    AliasHash {
+        name: &'a str,
+        count: usize,
+        hash: u64,
+    },
+    CohortHash {
+        name: Option<&'a str>,
+        count: usize,
+        hash: u64,
+    },
+    AllPlayers,
+    RoomFilter(&'a [pd_model::Room]),
+}
+
+fn compact_subject_cache_key(subject: &pd_stats::Subject) -> CompactSubjectCacheKey<'_> {
     match subject {
-        pd_stats::Subject::SinglePlayer(pid) => exact_player_hands_o1(db, *pid),
+        pd_stats::Subject::SinglePlayer(pid) => CompactSubjectCacheKey::SinglePlayer(*pid),
+        pd_stats::Subject::Alias { name, members } => {
+            if members.len() <= 64 {
+                CompactSubjectCacheKey::AliasList { name, members }
+            } else {
+                let mut h: u64 = 0xcbf29ce484222325;
+                fnv1a64_bytes(&mut h, &(members.len() as u64).to_le_bytes());
+                for m in members {
+                    fnv1a64_bytes(&mut h, &m.player_id.to_le_bytes());
+                    fnv1a64_bytes(
+                        &mut h,
+                        &[m.min_timestamp_utc.is_some() as u8],
+                    );
+                    fnv1a64_bytes(
+                        &mut h,
+                        &m.min_timestamp_utc.unwrap_or(0).to_le_bytes(),
+                    );
+                    fnv1a64_bytes(
+                        &mut h,
+                        &[m.max_timestamp_utc.is_some() as u8],
+                    );
+                    fnv1a64_bytes(
+                        &mut h,
+                        &m.max_timestamp_utc.unwrap_or(0).to_le_bytes(),
+                    );
+                }
+                CompactSubjectCacheKey::AliasHash {
+                    name,
+                    count: members.len(),
+                    hash: h,
+                }
+            }
+        }
+        pd_stats::Subject::Cohort { name, player_ids } => {
+            let mut h: u64 = 0xcbf29ce484222325;
+            fnv1a64_bytes(&mut h, &(player_ids.len() as u64).to_le_bytes());
+            for &pid in player_ids {
+                fnv1a64_bytes(&mut h, &pid.to_le_bytes());
+            }
+            CompactSubjectCacheKey::CohortHash {
+                name: name.as_deref(),
+                count: player_ids.len(),
+                hash: h,
+            }
+        }
+        pd_stats::Subject::AllPlayers => CompactSubjectCacheKey::AllPlayers,
+        pd_stats::Subject::RoomFilter(rooms) => CompactSubjectCacheKey::RoomFilter(rooms),
+    }
+}
+
+fn sum_player_hands_o1_batch(
+    db: &pd_storage::Database,
+    unique_pids: &[u64],
+) -> ApiResult<Option<u64>> {
+    if unique_pids.is_empty() {
+        return Ok(Some(0));
+    }
+    if unique_pids.len() > MAX_O1_SUBJECT_PIDS {
+        return Ok(None);
+    }
+    if !db.is_summary_dirty() && db.count_player_summaries()? > 0 {
+        let map = db.get_player_summaries_batch(unique_pids)?;
+        let sum = unique_pids
+            .iter()
+            .map(|pid| map.get(pid).map_or(0, |s| s.hands))
+            .fold(0u64, |acc, h| acc.saturating_add(h));
+        Ok(Some(sum))
+    } else if db.tombstoned_uploads().is_empty() {
+        let mut sum = 0u64;
+        for &pid in unique_pids {
+            sum = sum.saturating_add(db.try_player_hand_count(pid)?);
+        }
+        Ok(Some(sum))
+    } else {
+        Ok(None)
+    }
+}
+
+fn exact_player_hands_o1(db: &pd_storage::Database, pid: u64) -> ApiResult<Option<u64>> {
+    if !db.is_summary_dirty() && db.count_player_summaries()? > 0 {
+        Ok(Some(db.get_player_summary(pid)?.map_or(0, |s| s.hands)))
+    } else if db.tombstoned_uploads().is_empty() {
+        Ok(Some(db.try_player_hand_count(pid)?))
+    } else {
+        Ok(None)
+    }
+}
+
+fn exact_subject_hand_counts_o1(
+    db: &pd_storage::Database,
+    subject: &pd_stats::Subject,
+) -> ApiResult<(Option<u64>, Option<u64>)> {
+    match subject {
+        pd_stats::Subject::SinglePlayer(pid) => {
+            let ph = exact_player_hands_o1(db, *pid)?;
+            Ok((ph, ph))
+        }
         pd_stats::Subject::Alias { members, .. } => {
             if members.is_empty() {
-                return Some(0);
+                return Ok((Some(0), Some(0)));
             }
             if !members
                 .iter()
                 .all(|m| m.min_timestamp_utc.is_none() && m.max_timestamp_utc.is_none())
             {
-                return None;
+                return Ok((None, None));
             }
-            let mut seen = HashSet::new();
-            let mut sum = 0u64;
+            let mut seen = HashSet::with_capacity(members.len().min(MAX_O1_SUBJECT_PIDS));
+            let mut unique_pids = Vec::with_capacity(members.len().min(MAX_O1_SUBJECT_PIDS));
             for m in members {
                 if seen.insert(m.player_id) {
-                    sum = sum.saturating_add(exact_player_hands_o1(db, m.player_id)?);
+                    if unique_pids.len() >= MAX_O1_SUBJECT_PIDS {
+                        return Ok((None, None));
+                    }
+                    unique_pids.push(m.player_id);
                 }
             }
-            Some(sum)
+            Ok((sum_player_hands_o1_batch(db, &unique_pids)?, None))
         }
         pd_stats::Subject::Cohort { player_ids, .. } => {
-            let mut seen = HashSet::new();
-            let mut sum = 0u64;
+            let mut seen = HashSet::with_capacity(player_ids.len().min(MAX_O1_SUBJECT_PIDS));
+            let mut unique_pids = Vec::with_capacity(player_ids.len().min(MAX_O1_SUBJECT_PIDS));
             for &pid in player_ids {
                 if seen.insert(pid) {
-                    sum = sum.saturating_add(exact_player_hands_o1(db, pid)?);
+                    if unique_pids.len() >= MAX_O1_SUBJECT_PIDS {
+                        return Ok((None, None));
+                    }
+                    unique_pids.push(pid);
                 }
             }
-            Some(sum)
+            Ok((sum_player_hands_o1_batch(db, &unique_pids)?, None))
         }
-        pd_stats::Subject::AllPlayers => Some(db.fast_live_hand_count()),
-        pd_stats::Subject::RoomFilter(_) => None,
+        pd_stats::Subject::AllPlayers => Ok((
+            Some(db.fast_live_player_hand_count()),
+            Some(db.fast_live_hand_count()),
+        )),
+        pd_stats::Subject::RoomFilter(_) => Ok((None, None)),
     }
 }
 
@@ -2873,10 +4059,29 @@ pub async fn evaluate_popup(
     AxumPath(popup_id): AxumPath<i64>,
     body: Option<Json<EvaluatePopupRequest>>,
 ) -> ApiResult<Json<EvaluatePopupResponse>> {
+    evaluate_popup_impl(state, popup_id, None, body).await
+}
+
+pub async fn evaluate_popup_http(
+    State(state): State<Arc<AppState>>,
+    AxumPath(popup_id): AxumPath<i64>,
+    headers: HeaderMap,
+    body: Option<Json<EvaluatePopupRequest>>,
+) -> ApiResult<Json<EvaluatePopupResponse>> {
+    evaluate_popup_impl(state, popup_id, Some(headers), body).await
+}
+
+async fn evaluate_popup_impl(
+    state: Arc<AppState>,
+    popup_id: i64,
+    headers: Option<HeaderMap>,
+    body: Option<Json<EvaluatePopupRequest>>,
+) -> ApiResult<Json<EvaluatePopupResponse>> {
     use std::sync::atomic::Ordering;
 
-    let req = body.map(|Json(r)| r).unwrap_or_default();
-    let (db_path, db_arc) = state.active_db()?;
+    let mut req = body.map(|Json(r)| r).unwrap_or_default();
+    let client_scope = extract_client_scope(req.client_scope.take().as_deref(), headers.as_ref());
+    let (db_path, db_arc, start_db_epoch) = state.active_db_with_epoch()?;
     let client_cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let _drop_guard = CancelOnDrop(client_cancelled.clone());
 
@@ -2899,7 +4104,9 @@ pub async fn evaluate_popup(
 
     let pre = tokio::task::spawn_blocking(move || -> ApiResult<PreEval> {
         let t0 = Instant::now();
-        if cancel_pre.load(Ordering::Relaxed) {
+        if cancel_pre.load(Ordering::Relaxed)
+            || state_pre.active_db_epoch.load(Ordering::Acquire) != start_db_epoch
+        {
             return Err(ApiError::cancelled("popup evaluation cancelled by client"));
         }
         state_pre.sync_external_config_changes();
@@ -2944,6 +4151,9 @@ pub async fn evaluate_popup(
                 &qf,
             ))
             .unwrap_or_default();
+            if state_pre.active_db_epoch.load(Ordering::Acquire) != start_db_epoch {
+                return Err(ApiError::cancelled("active database switched"));
+            }
             if let Ok(mut ecache) = state_pre.popup_eval_cache.lock() {
                 if let Some(mut hit) = ecache.get(&pre_key) {
                     hit.eval_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -2961,10 +4171,23 @@ pub async fn evaluate_popup(
         })
     })
     .await
-    .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
+    .map_err(|e| ApiError::internal(format!("join error: {e}")))?;
+
+    let pre = match pre {
+        Ok(v) => v,
+        Err(e) => {
+            drop(db_arc);
+            state.evict_if_inactive(&db_path);
+            return Err(e);
+        }
+    };
 
     let (cached, start_epoch, qf, sorted_pages, db_path_str, req) = match pre {
-        PreEval::Hit(hit) => return Ok(Json(hit)),
+        PreEval::Hit(hit) => {
+            drop(db_arc);
+            state.evict_if_inactive(&db_path);
+            return Ok(Json(hit));
+        }
         PreEval::Miss {
             cached,
             start_epoch,
@@ -2975,7 +4198,10 @@ pub async fn evaluate_popup(
         } => (cached, start_epoch, qf, sorted_pages, db_path_str, req),
     };
 
-    let (eval_gen_counter, my_gen) = state.next_popup_eval_gen(popup_id);
+    let db_scope_key = strip_windows_unc_prefix_str(&db_path_str);
+    let eval_gen = client_scope
+        .as_deref()
+        .map(|scope| state.next_popup_eval_gen_scoped(&db_scope_key, popup_id, scope));
     let permit = state
         .heavy_query_sem
         .clone()
@@ -2983,106 +4209,133 @@ pub async fn evaluate_popup(
         .await
         .map_err(|_| ApiError::internal("query semaphore closed"))?;
     if client_cancelled.load(Ordering::Relaxed)
-        || eval_gen_counter.load(Ordering::Relaxed) != my_gen
+        || state.active_db_epoch.load(Ordering::Acquire) != start_db_epoch
+        || eval_gen
+            .as_ref()
+            .is_some_and(|(counter, my_gen)| counter.load(Ordering::Relaxed) != *my_gen)
     {
+        drop(permit);
+        drop(db_arc);
+        state.evict_if_inactive(&db_path);
         return Err(ApiError::cancelled("popup evaluation cancelled or superseded"));
     }
 
     let state_cl = state.clone();
     let resp = tokio::task::spawn_blocking(move || -> ApiResult<EvaluatePopupResponse> {
         let _permit = permit;
-        let t0 = Instant::now();
-        let is_aborted = || {
-            client_cancelled.load(Ordering::Relaxed)
-                || eval_gen_counter.load(Ordering::Relaxed) != my_gen
-        };
-        if is_aborted() {
-            return Err(ApiError::cancelled("popup evaluation cancelled or superseded"));
-        }
-
-        let db = db_arc
-            .read()
-            .map_err(|_| ApiError::internal("db lock poisoned"))?;
-        if is_aborted() {
-            return Err(ApiError::cancelled("popup evaluation cancelled or superseded"));
-        }
-        let db_sig = db.db_snapshot_sig();
-        state_cl.update_cached_db_meta(&db_path, db.fast_live_hand_count(), Some(db_sig.clone()));
-        let (subject, subject_label) = resolve_subject_global(&state_cl, &db, &req.subject)?;
-        let clean_label = strip_nul(&subject_label);
-
-        // Build collision-free JSON tuple cache key over DB snapshot, popup version, resolved subject, filter & pages.
-        let cache_key = serde_json::to_string(&(
-            &db_path_str,
-            &db_sig,
-            popup_id,
-            cached.updated_at,
-            &sorted_pages,
-            &subject,
-            &qf,
-        ))
-        .unwrap_or_default();
-        if let Ok(mut ecache) = state_cl.popup_eval_cache.lock() {
-            if let Some(mut hit) = ecache.get(&cache_key) {
-                hit.subject_label = clean_label;
-                hit.eval_ms = t0.elapsed().as_secs_f64() * 1000.0;
-                return Ok(hit);
+        let eval_res = (|| -> ApiResult<EvaluatePopupResponse> {
+            let t0 = Instant::now();
+            let is_aborted = || {
+                client_cancelled.load(Ordering::Relaxed)
+                    || state_cl.active_db_epoch.load(Ordering::Acquire) != start_db_epoch
+                    || eval_gen
+                        .as_ref()
+                        .is_some_and(|(counter, my_gen)| counter.load(Ordering::Relaxed) != *my_gen)
+            };
+            if is_aborted() {
+                return Err(ApiError::cancelled("popup evaluation cancelled or superseded"));
             }
-        }
 
-        let page_filter: Option<HashSet<String>> = if sorted_pages.is_empty() {
-            None
-        } else {
-            Some(sorted_pages.into_iter().collect())
-        };
+            let db = db_arc
+                .read()
+                .map_err(|_| ApiError::internal("db lock poisoned"))?;
+            if is_aborted() {
+                return Err(ApiError::cancelled("popup evaluation cancelled or superseded"));
+            }
+            let db_sig = db.db_snapshot_sig();
+            state_cl.update_cached_db_meta(&db_path, db.fast_live_hand_count(), Some(db_sig.clone()));
+            let (subject, subject_label) = resolve_subject_global(&state_cl, &db, &req.subject)?;
+            let clean_label = strip_nul(&subject_label);
 
-        let o1_total_hands = if qf.is_unfiltered_for_summary() {
-            exact_subject_hands_o1(&db, &subject)
-        } else {
-            None
-        };
-
-        let mut stat_ids = collect_popup_stat_ids(&cached, page_filter.as_ref());
-        if o1_total_hands.is_none()
-            && cached.registry.get("HANDS").is_some()
-            && !stat_ids.iter().any(|s| s.eq_ignore_ascii_case("HANDS"))
-        {
-            stat_ids.push("HANDS".to_string());
-        }
-
-        let results = if stat_ids.is_empty() {
-            HashMap::new()
-        } else {
-            let stat_refs: Vec<&str> = stat_ids.iter().map(String::as_str).collect();
-            StatEngine::compute_cancellable(
-                &db,
-                &cached.registry,
-                &subject,
+            // Build collision-free compact JSON tuple cache key over DB snapshot, popup version, subject digest, filter & pages.
+            let compact_subj = compact_subject_cache_key(&subject);
+            let cache_key = serde_json::to_string(&(
+                &db_path_str,
+                &db_sig,
+                popup_id,
+                cached.updated_at,
+                &sorted_pages,
+                &compact_subj,
                 &qf,
-                &stat_refs,
-                &is_aborted,
-            )?
-        };
-        let total_hands = results
-            .get("HANDS")
-            .map(|r| r.actions)
-            .or(o1_total_hands)
-            .unwrap_or(0);
-        let cells = evaluate_popup_cells(&cached, &results, page_filter.as_ref());
-
-        let resp = EvaluatePopupResponse {
-            popup_id,
-            eval_ms: t0.elapsed().as_secs_f64() * 1000.0,
-            subject_label: clean_label,
-            total_hands,
-            cells,
-        };
-        if state_cl.cache_epoch.load(Ordering::Acquire) == start_epoch {
+            ))
+            .unwrap_or_default();
             if let Ok(mut ecache) = state_cl.popup_eval_cache.lock() {
-                ecache.insert(cache_key, resp.clone());
+                if let Some(mut hit) = ecache.get(&cache_key) {
+                    hit.subject_label = clean_label;
+                    hit.eval_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    return Ok(hit);
+                }
             }
-        }
-        Ok(resp)
+
+            let page_filter: Option<HashSet<String>> = if sorted_pages.is_empty() {
+                None
+            } else {
+                Some(sorted_pages.into_iter().collect())
+            };
+
+            let (o1_player_hands, o1_unique_hands) = if qf.is_unfiltered_for_summary() {
+                exact_subject_hand_counts_o1(&db, &subject)?
+            } else {
+                (None, None)
+            };
+
+            let mut stat_ids = collect_popup_stat_ids(&cached, page_filter.as_ref());
+            if o1_player_hands.is_none()
+                && cached.registry.get("HANDS").is_some()
+                && !stat_ids.iter().any(|s| s.eq_ignore_ascii_case("HANDS"))
+            {
+                stat_ids.push("HANDS".to_string());
+            }
+
+            let results = if stat_ids.is_empty() {
+                HashMap::new()
+            } else {
+                let stat_refs: Vec<&str> = stat_ids.iter().map(String::as_str).collect();
+                StatEngine::compute_cancellable_with_cache(
+                    &db,
+                    &cached.registry,
+                    &subject,
+                    &qf,
+                    &stat_refs,
+                    &is_aborted,
+                    Some(&state_cl.popup_events),
+                )?
+            };
+            if is_aborted() {
+                return Err(ApiError::cancelled("popup evaluation cancelled or superseded"));
+            }
+            let player_hands = o1_player_hands
+                .or_else(|| results.get("HANDS").map(|r| r.actions))
+                .unwrap_or(0);
+            let unique_hands = o1_unique_hands.or_else(|| {
+                matches!(subject, pd_stats::Subject::SinglePlayer(_)).then_some(player_hands)
+            });
+            let total_hands = player_hands;
+            let ev_backfill_pending = db.has_ev_overlay_backfill_pending();
+            let cells = evaluate_popup_cells(&cached, &results, page_filter.as_ref(), ev_backfill_pending);
+
+            let resp = EvaluatePopupResponse {
+                popup_id,
+                eval_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                subject_label: clean_label,
+                total_hands,
+                unique_hands,
+                player_hands: Some(player_hands),
+                ev_backfill_pending,
+                cells,
+            };
+            if state_cl.cache_epoch.load(Ordering::Acquire) == start_epoch
+                && state_cl.active_db_epoch.load(Ordering::Acquire) == start_db_epoch
+            {
+                if let Ok(mut ecache) = state_cl.popup_eval_cache.lock() {
+                    ecache.insert(cache_key, resp.clone());
+                }
+            }
+            Ok(resp)
+        })();
+        drop(db_arc);
+        state_cl.evict_if_inactive(&db_path);
+        eval_res
     })
     .await
     .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
@@ -3252,4 +4505,193 @@ pub async fn export_popup_xlsx_post(
 ) -> ApiResult<Response> {
     let req = body.map(|Json(r)| r).unwrap_or_default();
     do_export_popup_xlsx(state, popup_id, req.subject, req.filter).await
+}
+
+#[cfg(test)]
+mod tests_v5092 {
+    use super::*;
+    use pd_model::{
+        canonicalize_and_verify, ActionKind, BoardSet, Currency, GameFormat, GameType, HoleCards,
+        RawEvent, RawParsedHand, RawSeat, Room, Street,
+    };
+    use pd_stats::Subject;
+    use pd_storage::Database;
+
+    #[test]
+    fn v5092_compact_cohort_cache_key_and_o1_threshold() {
+        let ids_a: Vec<u64> = (1..=200_000).collect();
+        let mut ids_b = ids_a.clone();
+        ids_b[199_999] = 999_999;
+
+        let subj_a = Subject::Cohort {
+            name: Some("BigA".into()),
+            player_ids: ids_a,
+        };
+        let subj_b = Subject::Cohort {
+            name: Some("BigA".into()),
+            player_ids: ids_b,
+        };
+
+        let key_a = serde_json::to_string(&compact_subject_cache_key(&subj_a)).unwrap();
+        let key_b = serde_json::to_string(&compact_subject_cache_key(&subj_b)).unwrap();
+        assert_ne!(key_a, key_b, "1-player delta must change 64-bit FNV-1a cohort key");
+        assert!(
+            key_a.len() < 256,
+            "compact cohort key must stay <256B instead of ~1.5MB, got {}",
+            key_a.len()
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "pd_popups_v5092_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut db = Database::open_or_create(&dir).unwrap();
+        let bb = 10_000;
+        let ch = canonicalize_and_verify(
+            RawParsedHand {
+                room: Room::PokerStars,
+                room_hand_id: "pop_o1_1".into(),
+                tournament_id: None,
+                table_name: "T_O1".into(),
+                game_type: GameType::Nlh,
+                format: GameFormat::Cash,
+                currency: Currency::Usd,
+                table_max: 2,
+                button_seat: 1,
+                timestamp_utc: 1_750_000_000,
+                sb_units: bb / 2,
+                bb_units: bb,
+                ante_units: 0,
+                straddle_units: 0,
+                buyin_cents: 0,
+                bounty_pool_cents: 0,
+                buyin_currency: Currency::Usd,
+                buyin_known: false,
+                tournament_level: 0,
+                rake_units: 0,
+                splash_fee_units: 0,
+                splash_dropped_units: 0,
+                jackpot_units: 0,
+                cashout_fee_units: 0,
+                total_pot_reported: Some(bb + bb / 2),
+                is_rit: false,
+                is_two_boards: false,
+                is_bomb_pot: false,
+                fixed_short_bb: false,
+                seats: vec![
+                    RawSeat {
+                        seat_no: 1,
+                        player_name: "O1Hero".into(),
+                        starting_stack: 50 * bb,
+                        bounty: 0,
+                        is_hero: true,
+                        is_sitting_out: false,
+                        hole_cards: HoleCards::parse_tokens("As Ah"),
+                        showed_hand: false,
+                        mucked_hand: false,
+                    },
+                    RawSeat {
+                        seat_no: 2,
+                        player_name: "O1Opp".into(),
+                        starting_stack: 50 * bb,
+                        bounty: 0,
+                        is_hero: false,
+                        is_sitting_out: false,
+                        hole_cards: HoleCards::EMPTY,
+                        showed_hand: false,
+                        mucked_hand: false,
+                    },
+                ],
+                events: vec![
+                    RawEvent::simple(1, Street::Preflop, ActionKind::PostSb, bb / 2),
+                    RawEvent::simple(2, Street::Preflop, ActionKind::PostBb, bb),
+                    RawEvent::simple(1, Street::Preflop, ActionKind::Fold, 0),
+                    RawEvent::simple(2, Street::Preflop, ActionKind::UncalledReturn, bb / 2),
+                    RawEvent::simple(2, Street::Showdown, ActionKind::Collect, bb),
+                ],
+                boards: BoardSet::EMPTY,
+                raw_text: "PokerStars Hand #pop_o1_1".into(),
+            },
+            1,
+            1,
+        )
+        .unwrap();
+        db.ingest_hands("o1.txt", vec![ch], vec![]).unwrap();
+        let pid1 = db.resolve_player_id(Room::PokerStars, "O1Hero").unwrap().unwrap();
+        let pid2 = db.resolve_player_id(Room::PokerStars, "O1Opp").unwrap().unwrap();
+
+        let small = Subject::Cohort {
+            name: None,
+            player_ids: vec![pid1, pid2],
+        };
+        assert_eq!(exact_subject_hand_counts_o1(&db, &small).unwrap(), (Some(2), None));
+
+        let big_ids: Vec<u64> = (1..=300).map(|x| x + 10_000).chain([pid1, pid2]).collect();
+        let big = Subject::Cohort {
+            name: None,
+            player_ids: big_ids,
+        };
+        assert_eq!(
+            exact_subject_hand_counts_o1(&db, &big).unwrap(),
+            (None, None),
+            ">256 PIDs must skip O(1) SQLite batch and return (None, None)"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p2_02_hash_prefixed_h2n3_ids_match_and_rank_exact_first() {
+        let mk_item = |sid: &str, lbl: &str| super::PopupStatItemDto {
+            stat_id: sid.to_string(),
+            label: lbl.to_string(),
+            raw_label: lbl.to_string(),
+            page_id: "p1".to_string(),
+            page_title: "Page".to_string(),
+            cell_id: "c1".to_string(),
+            formula: None,
+            kind: "plain",
+            source_popup_id: None,
+            source_popup_name: None,
+        };
+        let exact_neg = mk_item("h2n_f_-257761586", "4Bet Range Total");
+        let exact_expr = mk_item("h2n_e_12345", "Custom Expr");
+        let partial = mk_item("h2n_f_9123450", "Other Contains");
+
+        let q_neg = super::normalize_popup_search_query("#-257761586");
+        assert_eq!(q_neg, "-257761586");
+        assert!(super::matches_popup_stat_query(
+            Some(&["#-257761586".to_string()]),
+            &exact_neg.label,
+            &exact_neg.raw_label,
+            &exact_neg.stat_id,
+            None,
+            "Page",
+            "Page",
+            None,
+        ));
+        assert_eq!(super::popup_stat_relevance_tier(&exact_neg, "#-257761586"), 0);
+
+        let q_pos = super::normalize_popup_search_query("#12345");
+        assert_eq!(q_pos, "12345");
+        assert!(super::matches_popup_stat_query(
+            Some(&[q_pos.clone()]),
+            &exact_expr.label,
+            &exact_expr.raw_label,
+            &exact_expr.stat_id,
+            None,
+            "Page",
+            "Page",
+            None,
+        ));
+        let tier_exact = super::popup_stat_relevance_tier(&exact_expr, "#12345");
+        let tier_partial = super::popup_stat_relevance_tier(&partial, "#12345");
+        assert_eq!(tier_exact, 0);
+        assert!(tier_exact < tier_partial, "exact numeric ID must beat substring match");
+    }
 }

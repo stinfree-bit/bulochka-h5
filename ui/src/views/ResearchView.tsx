@@ -6,6 +6,7 @@ import {
   ChevronRight,
   Copy,
   Download,
+  ExternalLink,
   FolderInput,
   FolderOpen,
   FolderPlus,
@@ -15,6 +16,7 @@ import {
   PanelLeftOpen,
   Play,
   RefreshCw,
+  Search,
   ShieldAlert,
   Sparkles,
   Star,
@@ -27,6 +29,8 @@ import { api, ApiError } from '../api/client';
 import type {
   BulochkaStatusDto,
   FilterSpec,
+  HandBookmarkDto,
+  HandBookmarkFolderDto,
   OpenHandFn,
   ResearchFolderScope,
   ResearchPresetCodeResponse,
@@ -89,9 +93,18 @@ interface ResearchViewProps {
   onOpenStudySet?: (setId: string, mode: 'study_all' | 'mistakes') => void;
   onBulochkaChanged?: () => void;
   onOpenSettings?: () => void;
+  onOpenExport?: (preset: import('../api/types').ExportModalPreset) => void;
   onOpenGraph?: () => void;
   onOpenStarterSpinPopup?: () => Promise<void> | void;
   onOpenHand: OpenHandFn;
+  starredMap?: Map<number, HandBookmarkDto>;
+  starredFolders?: HandBookmarkFolderDto[];
+  onToggleStar?: (handUid: number, targetPlayerId?: number | null) => Promise<void> | void;
+  onAssignStarFolder?: (
+    handUid: number,
+    folderId: number | null,
+    targetPlayerId?: number | null
+  ) => Promise<void> | void;
   onPresetsChanged?: () => void;
   onSubjectsChanged?: () => Promise<void>;
   onNotify: (tone: 'info' | 'good' | 'bad', msg: string) => void;
@@ -114,11 +127,25 @@ function kindLabel(kind: string, lang: 'ru' | 'en'): string {
       return en ? 'Range 13×13' : 'Диапазон 13×13';
     case 'antifraud_run':
       return en ? 'Screening' : 'Скрининг';
+    case 'antifraud_similarity':
+      return en ? 'Clones & Links' : 'Клоны и связи';
+    case 'spin_report':
+      return en ? 'Spins cEV' : 'Спины cEV';
     case 'pots_report':
       return en ? 'Pots & Stacks' : 'Банки и стеки';
     default:
       return kind;
   }
+}
+
+function canOpenDetailInTab(kind: string): boolean {
+  return (
+    kind === 'subjects_compare' ||
+    kind === 'pots_report' ||
+    kind === 'spin_report' ||
+    kind === 'antifraud_run' ||
+    kind === 'antifraud_similarity'
+  );
 }
 
 export const ResearchView: React.FC<ResearchViewProps> = ({
@@ -150,9 +177,14 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
   onOpenStudySet,
   onBulochkaChanged,
   onOpenSettings,
+  onOpenExport,
   onOpenGraph,
   onOpenStarterSpinPopup,
   onOpenHand,
+  starredMap,
+  starredFolders = [],
+  onToggleStar,
+  onAssignStarFolder,
   onPresetsChanged,
   onSubjectsChanged,
   onNotify,
@@ -171,7 +203,16 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
     params: Record<string, unknown>;
   } | null>(null);
   const [antiFraudSubTab, setAntiFraudSubTab] = useState<AntiFraudSubTab>('screening');
+  const [antiFraudMounted, setAntiFraudMounted] = useState(false);
+  const [screeningMounted, setScreeningMounted] = useState(true);
+  const [similarityMounted, setSimilarityMounted] = useState(false);
   const [vychitkaMounted, setVychitkaMounted] = useState(false);
+
+  const [loadedCompareRun, setLoadedCompareRun] = useState<ResearchRunDetail | null>(null);
+  const [loadedPotsRun, setLoadedPotsRun] = useState<ResearchRunDetail | null>(null);
+  const [loadedSpinRun, setLoadedSpinRun] = useState<ResearchRunDetail | null>(null);
+  const [loadedScreeningRun, setLoadedScreeningRun] = useState<ResearchRunDetail | null>(null);
+  const [loadedSimilarityRun, setLoadedSimilarityRun] = useState<ResearchRunDetail | null>(null);
 
   useEffect(() => {
     if (innerTab === 'vychitka' && !vychitkaMounted) {
@@ -183,7 +224,20 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
     if (innerTab === 'spins' && !spinsMounted) {
       setSpinsMounted(true);
     }
-  }, [innerTab, vychitkaMounted, potsMounted, spinsMounted]);
+    if (innerTab === 'antifraud' && !antiFraudMounted) {
+      setAntiFraudMounted(true);
+    }
+  }, [innerTab, vychitkaMounted, potsMounted, spinsMounted, antiFraudMounted]);
+
+  useEffect(() => {
+    if (!antiFraudMounted) return;
+    if (antiFraudSubTab === 'screening' && !screeningMounted) {
+      setScreeningMounted(true);
+    }
+    if (antiFraudSubTab === 'similarity' && !similarityMounted) {
+      setSimilarityMounted(true);
+    }
+  }, [antiFraudMounted, antiFraudSubTab, screeningMounted, similarityMounted]);
 
   useEffect(() => {
     if (!prevSpinScopeRef.current && isSpinScope && !pendingInnerTab) {
@@ -205,10 +259,14 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
       if (pendingInnerTab === 'spins') {
         setSpinsMounted(true);
       }
+      if (pendingInnerTab === 'antifraud') {
+        setAntiFraudMounted(true);
+      }
       onConsumedPendingInnerTab?.();
     }
   }, [pendingInnerTab, onConsumedPendingInnerTab]);
   const [simSeedPlayerId, setSimSeedPlayerId] = useState<number | null>(null);
+  const [simSeedPlayerName, setSimSeedPlayerName] = useState<string | null>(null);
 
   // Global Research Templates (shared across ALL databases in config.sqlite) + nested folders
   const [scriptPresets, setScriptPresets] = useState<ResearchPresetDto[]>([]);
@@ -222,10 +280,22 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
   // Per-DB Saved Reports state (live inside active <db>.pddb/meta.sqlite) + nested folders
   const [runs, setRuns] = useState<ResearchRunSummary[]>([]);
   const [runFolders, setRunFolders] = useState<string[]>([]);
+  const [currentDbSig, setCurrentDbSig] = useState<string>('');
+  const [currentDbUuid, setCurrentDbUuid] = useState<string>('');
+  const [runsDbUuid, setRunsDbUuid] = useState<string>('');
   const [runsDbKey, setRunsDbKey] = useState<string>('');
   const [selectedRunId, setSelectedRunId] = useState<number | null>(null);
   const [detail, setDetail] = useState<ResearchRunDetail | null>(null);
   const [kindFilter, setKindFilter] = useState<string>('');
+  const [sidebarSearch, setSidebarSearch] = useState<string>('');
+  const [hubSearch, setHubSearch] = useState<string>('');
+  const [confirmDialog, setConfirmDialog] = useState<{
+    title: string;
+    message: string;
+    confirmLabel: string;
+    onConfirm: () => Promise<void>;
+  } | null>(null);
+  const [confirmBusy, setConfirmBusy] = useState(false);
   const [showFractions, setShowFractions] = useState(false);
   const [showDeltas, setShowDeltas] = useState(false);
   const [savedCompareTransposed, setSavedCompareTransposed] = useState(false);
@@ -324,6 +394,9 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
       if (!dbActive) {
         setRuns([]);
         setRunFolders([]);
+        setCurrentDbSig('');
+        setCurrentDbUuid('');
+        setRunsDbUuid('');
         setRunsDbKey(targetDbKey);
         setSelectedRunId(null);
         setDetail(null);
@@ -331,9 +404,17 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
       }
       try {
         const res = await api.listResearch({ limit: 200 });
+        for (let page = 1; page < 50 && res.runs.length === page * 200; page++) {
+          const more = await api.listResearch({ limit: 200, offset: page * 200 });
+          res.runs.push(...more.runs);
+          if (more.runs.length < 200) break;
+        }
         if (loadRunsSeqRef.current !== seq) return;
         setRuns(res.runs);
         setRunFolders(res.folders ?? []);
+        setCurrentDbSig(res.current_db_snapshot_sig ?? '');
+        setCurrentDbUuid(res.current_db_uuid ?? '');
+        setRunsDbUuid(res.current_db_uuid ?? '');
         setRunsDbKey(targetDbKey);
         if (selectId != null) {
           setSelectedRunId(selectId);
@@ -353,10 +434,33 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
     [dbActive, stableDb, onNotify]
   );
 
-  const filteredRuns = useMemo(
-    () => (kindFilter ? runs.filter((r) => r.kind === kindFilter) : runs),
-    [runs, kindFilter]
-  );
+  const filteredPresets = useMemo(() => {
+    const q = sidebarSearch.trim().toLowerCase();
+    if (!q) return scriptPresets;
+    return scriptPresets.filter((p) => {
+      const hay = `${p.name} ${p.script_path ?? ''} ${p.folder ?? ''} ${p.description ?? ''}`.toLowerCase();
+      return hay.includes(q);
+    });
+  }, [scriptPresets, sidebarSearch]);
+
+  const filteredRuns = useMemo(() => {
+    const q = sidebarSearch.trim().toLowerCase();
+    return runs.filter((r) => {
+      if (kindFilter && r.kind !== kindFilter) return false;
+      if (!q) return true;
+      const hay = `${r.title} ${kindLabel(r.kind, lang)} ${r.folder ?? ''} ${r.script_path ?? ''}`.toLowerCase();
+      return hay.includes(q);
+    });
+  }, [runs, kindFilter, sidebarSearch, lang]);
+
+  const hubFilteredPresets = useMemo(() => {
+    const q = hubSearch.trim().toLowerCase();
+    if (!q) return scriptPresets;
+    return scriptPresets.filter((p) => {
+      const hay = `${p.name} ${p.script_path ?? ''} ${p.folder ?? ''} ${p.description ?? ''}`.toLowerCase();
+      return hay.includes(q);
+    });
+  }, [scriptPresets, hubSearch]);
 
   const newestRuns = useMemo(
     () =>
@@ -374,16 +478,20 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
         const byHash = newestRuns.find((r) => r.script_hash && r.script_hash === pSha);
         if (byHash) return byHash;
       }
-      const pBase = preset.script_path?.trim() ? fileBasename(preset.script_path).toLowerCase() : '';
-      if (pBase) {
-        const byFile = newestRuns.find(
-          (r) => r.script_path?.trim() && fileBasename(r.script_path).toLowerCase() === pBase
+      const normScriptPath = (p?: string | null) =>
+        cleanPath(p?.trim()).trim().replace(/\//g, '\\').toLowerCase();
+      const pPath = normScriptPath(preset.script_path);
+      if (pPath) {
+        const byPath = newestRuns.find(
+          (r) => r.script_path?.trim() && normScriptPath(r.script_path) === pPath
         );
-        if (byFile) return byFile;
+        if (byPath) return byPath;
       }
       const pTitle = preset.name.trim().toLowerCase();
       if (pTitle) {
-        const byTitle = newestRuns.find((r) => r.title.trim().toLowerCase() === pTitle);
+        const byTitle = newestRuns.find(
+          (r) => !r.script_path?.trim() && r.title.trim().toLowerCase() === pTitle
+        );
         if (byTitle) return byTitle;
       }
       return null;
@@ -414,10 +522,61 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
     setRunningLabel('');
     setKindFilter('');
     setRuns([]);
+    setCurrentDbSig('');
+    setCurrentDbUuid('');
+    setRunsDbUuid('');
     setSelectedRunId(null);
     setDetail(null);
+    setLoadedCompareRun(null);
+    setLoadedPotsRun(null);
+    setLoadedSpinRun(null);
+    setLoadedScreeningRun(null);
+    setLoadedSimilarityRun(null);
+    setSimSeedPlayerId(null);
+    setSimSeedPlayerName(null);
     void loadRuns();
   }, [stableDb, loadRuns]);
+
+  const handleChildSavedRun = useCallback(
+    (runId?: number) => {
+      lastAutoRefreshRef.current = Date.now();
+      void loadRuns(runId);
+    },
+    [loadRuns]
+  );
+
+  const clearLoadedPotsRun = useCallback(() => setLoadedPotsRun(null), []);
+  const clearLoadedSpinRun = useCallback(() => setLoadedSpinRun(null), []);
+  const clearLoadedCompareRun = useCallback(() => setLoadedCompareRun(null), []);
+  const clearLoadedScreeningRun = useCallback(() => setLoadedScreeningRun(null), []);
+  const clearLoadedSimilarityRun = useCallback(() => setLoadedSimilarityRun(null), []);
+
+  const openDetailInTab = useCallback((d: ResearchRunDetail) => {
+    if (d.kind === 'subjects_compare') {
+      setLoadedCompareRun(d);
+      setInnerTab('compare');
+    } else if (d.kind === 'pots_report') {
+      setLoadedPotsRun(d);
+      setPotsMounted(true);
+      setInnerTab('pots');
+    } else if (d.kind === 'spin_report') {
+      setLoadedSpinRun(d);
+      setSpinsMounted(true);
+      setInnerTab('spins');
+    } else if (d.kind === 'antifraud_run') {
+      setLoadedScreeningRun(d);
+      setAntiFraudMounted(true);
+      setScreeningMounted(true);
+      setAntiFraudSubTab('screening');
+      setInnerTab('antifraud');
+    } else if (d.kind === 'antifraud_similarity') {
+      setLoadedSimilarityRun(d);
+      setAntiFraudMounted(true);
+      setSimilarityMounted(true);
+      setAntiFraudSubTab('similarity');
+      setInnerTab('antifraud');
+    }
+  }, []);
 
   // Soft-refresh run list on snapshot bump (auto-import) without killing active scripts or open report
   useEffect(() => {
@@ -493,7 +652,7 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
     }
     let cancelled = false;
     api
-      .getResearchRun(selectedRunId)
+      .getResearchRun(selectedRunId, runsDbUuid || currentDbUuid || undefined)
       .then((d) => {
         if (!cancelled) {
           lastLoadedRunMetaRef.current = selectedRunMetaKey;
@@ -718,19 +877,25 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
     }
   };
 
-  const handleDeletePreset = async (preset: ResearchPresetDto) => {
-    const ok = window.confirm(
-      tr(`Удалить общий шаблон «${preset.name}»?`, `Delete shared template "${preset.name}"?`)
-    );
-    if (!ok) return;
-    try {
-      await api.deleteResearchPreset(preset.preset_id);
-      await loadScriptPresets();
-      onPresetsChanged?.();
-      onNotify('info', tr(`Шаблон «${preset.name}» удалён`, `Template "${preset.name}" deleted`));
-    } catch (err: unknown) {
-      onNotify('bad', err instanceof Error ? err.message : tr('Ошибка удаления шаблона', 'Failed to delete template'));
-    }
+  const handleDeletePreset = (preset: ResearchPresetDto) => {
+    setConfirmDialog({
+      title: tr('Удалить шаблон?', 'Delete Template?'),
+      message: tr(
+        `Удалить общий шаблон «${preset.name}»? Это действие нельзя отменить.`,
+        `Delete shared template "${preset.name}"? This cannot be undone.`
+      ),
+      confirmLabel: tr('Удалить', 'Delete'),
+      onConfirm: async () => {
+        try {
+          await api.deleteResearchPreset(preset.preset_id);
+          await loadScriptPresets();
+          onPresetsChanged?.();
+          onNotify('info', tr(`Шаблон «${preset.name}» удалён`, `Template "${preset.name}" deleted`));
+        } catch (err: unknown) {
+          onNotify('bad', err instanceof Error ? err.message : tr('Ошибка удаления шаблона', 'Failed to delete template'));
+        }
+      },
+    });
   };
 
   const handlePromoteDetailToPreset = async () => {
@@ -772,20 +937,40 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
     );
   }, [detail, scriptPresets]);
 
-  const handleDeleteRun = async (runId: number, title?: string) => {
-    const ok = window.confirm(
-      title
-        ? tr(`Удалить сохранённый отчёт «${title}»?`, `Delete saved report "${title}"?`)
-        : tr(`Удалить сохранённый отчёт #${runId}?`, `Delete saved report #${runId}?`)
-    );
-    if (!ok) return;
-    try {
-      await api.deleteResearchRun(runId);
-      onNotify('info', tr(`Отчёт #${runId} удалён`, `Report #${runId} deleted`));
-      await loadRuns();
-    } catch (err: unknown) {
-      onNotify('bad', err instanceof Error ? err.message : tr('Ошибка удаления', 'Failed to delete'));
-    }
+  const handleDeleteRun = (runId: number, title?: string) => {
+    setConfirmDialog({
+      title: tr('Удалить отчёт?', 'Delete Report?'),
+      message: title
+        ? tr(
+            `Удалить сохранённый отчёт «${title}»? Это действие нельзя отменить.`,
+            `Delete saved report "${title}"? This cannot be undone.`
+          )
+        : tr(
+            `Удалить сохранённый отчёт #${runId}? Это действие нельзя отменить.`,
+            `Delete saved report #${runId}? This cannot be undone.`
+          ),
+      confirmLabel: tr('Удалить', 'Delete'),
+      onConfirm: async () => {
+        try {
+          const expectedUuid = (runsDbUuid || currentDbUuid || '').trim() || undefined;
+          await api.deleteResearchRun(runId, expectedUuid);
+          onNotify('info', tr(`Отчёт #${runId} удалён`, `Report #${runId} deleted`));
+          await loadRuns();
+        } catch (err: unknown) {
+          onNotify(
+            'bad',
+            err instanceof ApiError && err.status === 409
+              ? tr(
+                  'Активная база изменилась — удаление отменено, чтобы не затронуть чужую базу. Обновите список.',
+                  'Active database changed — delete aborted to protect the other database. Refresh the list.'
+                )
+              : err instanceof Error
+                ? err.message
+                : tr('Ошибка удаления', 'Failed to delete')
+          );
+        }
+      },
+    });
   };
 
   // --- Nested Folders & Subfolders CRUD ---
@@ -813,7 +998,11 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
     try {
       if (folderModal.mode === 'create') {
         const fullPath = folderModal.parentPath ? `${folderModal.parentPath}/${rawName}` : rawName;
-        const res = await api.createResearchFolder(folderModal.scope, fullPath);
+        const expectedUuid =
+          folderModal.scope === 'runs' || folderModal.scope === 'cohorts'
+            ? (runsDbUuid || currentDbUuid || '').trim() || undefined
+            : undefined;
+        const res = await api.createResearchFolder(folderModal.scope, fullPath, expectedUuid);
         if (folderModal.scope === 'presets') setPresetFolders(res.folders);
         else setRunFolders(res.folders);
         onNotify('good', tr(`Создана папка «${fullPath}»`, `Folder "${fullPath}" created`));
@@ -822,7 +1011,16 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
           ? folderModal.oldPath.slice(0, folderModal.oldPath.lastIndexOf('/'))
           : '';
         const newPath = rawName.includes('/') ? rawName : parent ? `${parent}/${rawName}` : rawName;
-        const res = await api.renameResearchFolder(folderModal.scope, folderModal.oldPath, newPath);
+        const expectedUuid =
+          folderModal.scope === 'runs' || folderModal.scope === 'cohorts'
+            ? (runsDbUuid || currentDbUuid || '').trim() || undefined
+            : undefined;
+        const res = await api.renameResearchFolder(
+          folderModal.scope,
+          folderModal.oldPath,
+          newPath,
+          expectedUuid
+        );
         if (folderModal.scope === 'presets') {
           setPresetFolders(res.folders);
           await loadScriptPresets();
@@ -834,33 +1032,60 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
       }
       setFolderModal(null);
     } catch (err: unknown) {
-      onNotify('bad', err instanceof Error ? err.message : tr('Ошибка операции с папкой', 'Folder action failed'));
+      onNotify(
+        'bad',
+        err instanceof ApiError && err.status === 409
+          ? tr(
+              'Активная база изменилась — переименование папки отменено. Обновите список.',
+              'Active database changed — folder rename aborted. Refresh the list.'
+            )
+          : err instanceof Error
+            ? err.message
+            : tr('Ошибка операции с папкой', 'Folder action failed')
+      );
     } finally {
       setFolderBusy(false);
     }
   };
 
-  const handleDeleteFolder = async (scope: ResearchFolderScope, folderPath: string) => {
-    const ok = window.confirm(
-      tr(
+  const handleDeleteFolder = (scope: ResearchFolderScope, folderPath: string) => {
+    setConfirmDialog({
+      title: tr('Удалить папку?', 'Delete Folder?'),
+      message: tr(
         `Удалить папку «${folderPath}»? Все отчёты и подпапки внутри НЕ удалятся — они поднимутся на уровень выше.`,
         `Delete folder "${folderPath}"? All items and subfolders inside will be kept and moved up one level.`
-      )
-    );
-    if (!ok) return;
-    try {
-      const res = await api.deleteResearchFolder(scope, folderPath);
-      if (scope === 'presets') {
-        setPresetFolders(res.folders);
-        await loadScriptPresets();
-      } else {
-        setRunFolders(res.folders);
-        await loadRuns();
-      }
-      onNotify('info', tr(`Папка «${folderPath}» удалена`, `Folder "${folderPath}" removed`));
-    } catch (err: unknown) {
-      onNotify('bad', err instanceof Error ? err.message : tr('Ошибка удаления папки', 'Failed to delete folder'));
-    }
+      ),
+      confirmLabel: tr('Удалить папку', 'Delete Folder'),
+      onConfirm: async () => {
+        try {
+          const expectedUuid =
+            scope === 'runs' || scope === 'cohorts'
+              ? (runsDbUuid || currentDbUuid || '').trim() || undefined
+              : undefined;
+          const res = await api.deleteResearchFolder(scope, folderPath, expectedUuid);
+          if (scope === 'presets') {
+            setPresetFolders(res.folders);
+            await loadScriptPresets();
+          } else {
+            setRunFolders(res.folders);
+            await loadRuns();
+          }
+          onNotify('info', tr(`Папка «${folderPath}» удалена`, `Folder "${folderPath}" removed`));
+        } catch (err: unknown) {
+          onNotify(
+            'bad',
+            err instanceof ApiError && err.status === 409
+              ? tr(
+                  'Активная база изменилась — удаление папки отменено. Обновите список.',
+                  'Active database changed — folder delete aborted. Refresh the list.'
+                )
+              : err instanceof Error
+                ? err.message
+                : tr('Ошибка удаления папки', 'Failed to delete folder')
+          );
+        }
+      },
+    });
   };
 
   const handleMoveItemToFolder = async (
@@ -873,7 +1098,8 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
         await api.moveResearchPresetFolder(id, targetFolder);
         await loadScriptPresets();
       } else {
-        await api.moveResearchRunFolder(id, targetFolder);
+        const expectedUuid = (runsDbUuid || currentDbUuid || '').trim() || undefined;
+        await api.moveResearchRunFolder(id, targetFolder, expectedUuid);
         await loadRuns();
       }
       onNotify(
@@ -883,7 +1109,17 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
           : tr('Перемещено в корень', 'Moved to root')
       );
     } catch (err: unknown) {
-      onNotify('bad', err instanceof Error ? err.message : tr('Ошибка перемещения', 'Move failed'));
+      onNotify(
+        'bad',
+        err instanceof ApiError && err.status === 409
+          ? tr(
+              'Активная база изменилась — перемещение отчёта отменено. Обновите список.',
+              'Active database changed — run move aborted. Refresh the list.'
+            )
+          : err instanceof Error
+            ? err.message
+            : tr('Ошибка перемещения', 'Move failed')
+      );
     }
   };
 
@@ -958,7 +1194,7 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
   const handleExportSingleReport = async (runId: number, title: string) => {
     try {
       const safe = `${title.replace(/[^a-zA-Z0-9а-яА-ЯёЁ _-]+/g, '_').trim() || `report_${runId}`}.pdreport.json`;
-      const data = await api.exportResearchRun(runId);
+      const data = await api.exportResearchRun(runId, runsDbUuid || currentDbUuid || undefined);
       triggerJsonDownload(safe, data);
       onNotify('good', tr(`Экспортирован отчёт «${title}» (.pdreport.json)`, `Exported report "${title}" (.pdreport.json)`));
     } catch (err: unknown) {
@@ -1048,7 +1284,10 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
             role="tab"
             aria-selected={innerTab === 'antifraud'}
             aria-pressed={innerTab === 'antifraud'}
-            onClick={() => setInnerTab('antifraud')}
+            onClick={() => {
+              setAntiFraudMounted(true);
+              setInnerTab('antifraud');
+            }}
           >
             {tr('Антифрод', 'Anti-Fraud')}
           </button>
@@ -1105,14 +1344,18 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
             presetFolders={presetFolders}
             loadedPreset={loadedPotsPreset}
             onConsumedLoadedPreset={() => setLoadedPotsPreset(null)}
+            loadedRun={loadedPotsRun}
+            onConsumedLoadedRun={clearLoadedPotsRun}
             bulochkaStatus={bulochkaStatus}
             onSendHandsToVychitka={onSendHandsToVychitka}
+            onOpenExport={onOpenExport}
             onOpenStudySet={onOpenStudySet}
             onOpenHand={onOpenHand}
-            onSavedRun={(runId) => {
-              lastAutoRefreshRef.current = Date.now();
-              void loadRuns(runId);
-            }}
+            starredMap={starredMap}
+            starredFolders={starredFolders}
+            onToggleStar={onToggleStar}
+            onAssignStarFolder={onAssignStarFolder}
+            onSavedRun={handleChildSavedRun}
             onSavedPreset={() => {
               void loadScriptPresets();
               onPresetsChanged?.();
@@ -1139,6 +1382,10 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
             subject={subject}
             subjectLabel={subjectLabel}
             filter={filter}
+            runFolders={runFolders}
+            loadedRun={loadedSpinRun}
+            onConsumedLoadedRun={clearLoadedSpinRun}
+            onSavedRun={handleChildSavedRun}
             onOpenHand={onOpenHand}
             onOpenGraph={onOpenGraph}
             onOpenStarterSpinPopup={onOpenStarterSpinPopup}
@@ -1149,6 +1396,7 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
 
       {/* INNER TAB 2: Live Subjects × Stats Comparison (kept mounted so tab switches preserve results) */}
       <div
+        className="res-compare-slot"
         style={{
           display: innerTab === 'compare' ? 'flex' : 'none',
           flex: '1 1 0',
@@ -1166,14 +1414,14 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
           sizingRev={sizingRev}
           catalog={catalog}
           filter={filter}
+          runFolders={runFolders}
+          loadedRun={loadedCompareRun}
+          onConsumedLoadedRun={clearLoadedCompareRun}
           bulochkaStatus={bulochkaStatus}
           onSendHandsToVychitka={onSendHandsToVychitka}
           onOpenStudySet={onOpenStudySet}
           onOpenHand={onOpenHand}
-          onSavedRun={(runId) => {
-            lastAutoRefreshRef.current = Date.now();
-            void loadRuns(runId);
-          }}
+          onSavedRun={handleChildSavedRun}
           onPresetsChanged={onPresetsChanged}
           onSubjectsChanged={onSubjectsChanged}
           onNotify={onNotify}
@@ -1211,7 +1459,34 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
             </div>
 
             <div className="scroll-body" style={{ padding: 6, display: 'grid', alignContent: 'start', gap: 10 }}>
+              <div style={{ position: 'relative', display: 'flex', alignItems: 'center' }}>
+                <Search size={12} style={{ position: 'absolute', left: 8, color: 'var(--faint)', pointerEvents: 'none' }} />
+                <input
+                  className="pd-input xs"
+                  data-testid="res-sidebar-search"
+                  style={{ width: '100%', paddingLeft: 24, paddingRight: sidebarSearch ? 24 : 8, height: 27, fontSize: 12 }}
+                  value={sidebarSearch}
+                  onChange={(e) => setSidebarSearch(e.target.value)}
+                  placeholder={tr('Поиск шаблонов и отчётов…', 'Search templates & reports…')}
+                />
+                {sidebarSearch ? (
+                  <button
+                    type="button"
+                    className="pd-btn xs ghost icon-only"
+                    style={{ position: 'absolute', right: 2 }}
+                    aria-label={tr('Очистить поиск', 'Clear search')}
+                    onClick={() => setSidebarSearch('')}
+                  >
+                    <X size={11} />
+                  </button>
+                ) : null}
+              </div>
               {(() => {
+                const sbQ = sidebarSearch.trim().toLowerCase();
+                const pinnedMatches =
+                  !sbQ ||
+                  tr('Банки, позиции и стеки', 'Pots, Positions & Stacks').toLowerCase().includes(sbQ) ||
+                  'pots positions stacks банки позиции стеки'.includes(sbQ);
                 const renderPresetsSection = (isFirst: boolean) => (
                   <div
                     className="res-side-section"
@@ -1239,12 +1514,17 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
                         >
                           <FolderPlus size={12} />
                         </button>
-                        <span className="pd-badge" style={{ fontSize: 10 }}>{scriptPresets.length + 1}</span>
+                        <span className="pd-badge" style={{ fontSize: 10 }}>
+                          {sbQ
+                            ? `${filteredPresets.length + (pinnedMatches ? 1 : 0)}/${scriptPresets.length + 1}`
+                            : scriptPresets.length + 1}
+                        </span>
                       </div>
                     </div>
                     {!presetsSectionCollapsed ? (
                       <>
                         {/* Pinned built-in system template: always #1 in Global Templates */}
+                        {pinnedMatches ? (
                         <div
                           className="preset-item has-run"
                           style={{ borderColor: 'var(--accent-border)' }}
@@ -1291,11 +1571,12 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
                             </div>
                           </div>
                         </div>
+                        ) : null}
                         {scriptPresets.length > 0 || presetFolders.length > 0 ? (
                           <ResearchFolderTree
                             scope="presets"
                             folders={presetFolders}
-                            items={scriptPresets.map((p) => ({ ...p, id: p.preset_id }))}
+                            items={filteredPresets.map((p) => ({ ...p, id: p.preset_id }))}
                             emptyText={tr(
                               'Добавляйте .py скрипты через «+ Скрипт» или сохраняйте фильтры кнопкой «Шаблон».',
                               'Add .py scripts via "+ Script" or save filter presets via "Template".'
@@ -1471,7 +1752,7 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
                           <FolderPlus size={12} />
                         </button>
                         <span className="pd-badge" style={{ fontSize: 10 }}>
-                          {kindFilter ? `${filteredRuns.length}/${runs.length}` : runs.length}
+                          {kindFilter || sbQ ? `${filteredRuns.length}/${runs.length}` : runs.length}
                         </span>
                       </div>
                     </div>
@@ -1487,11 +1768,15 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
                               options={[
                                 { value: '', label: tr('Все типы', 'All types') },
                                 { value: 'pots_report', label: tr('Банки и стеки', 'Pots & Stacks') },
+                                { value: 'spin_report', label: tr('Спины cEV', 'Spins cEV') },
                                 { value: 'dashboard', label: tr('Дашборды', 'Dashboards') },
                                 { value: 'spot_map', label: tr('Карта спотов', 'Spot Map') },
                                 { value: 'subjects_compare', label: tr('Сравнение субъектов', 'Subjects Compare') },
                                 { value: 'distribution', label: tr('Распределения', 'Distributions') },
                                 { value: 'table', label: tr('Таблицы', 'Tables') },
+                                { value: 'range_13x13', label: tr('Диапазон 13×13', '13×13 Range') },
+                                { value: 'antifraud_run', label: tr('Скрининг / Антифрод', 'Screening / AntiFraud') },
+                                { value: 'antifraud_similarity', label: tr('Клоны и связи', 'Clones & Links') },
                               ]}
                               onChange={(val) => setKindFilter(val)}
                             />
@@ -1730,8 +2015,8 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
 
             {!detail ? (
               <>
-                <div className="pd-panel-head">
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+                <div className="pd-panel-head" style={{ flexWrap: 'wrap', gap: 8 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, flex: '1 1 220px' }}>
                     <button
                       type="button"
                       className="pd-btn icon-only xs ghost"
@@ -1768,6 +2053,22 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
                     </div>
 
                     <div className="res-preset-cards">
+                      {scriptPresets.length > 5 || hubSearch.trim() ? (
+                        <div style={{ position: 'relative', display: 'flex', alignItems: 'center' }}>
+                          <Search size={13} style={{ position: 'absolute', left: 9, color: 'var(--faint)', pointerEvents: 'none' }} />
+                          <input
+                            className="pd-input sm"
+                            style={{ width: '100%', paddingLeft: 28 }}
+                            value={hubSearch}
+                            onChange={(e) => setHubSearch(e.target.value)}
+                            placeholder={tr('Поиск шаблона…', 'Search templates…')}
+                          />
+                        </div>
+                      ) : null}
+                      {(!hubSearch.trim() ||
+                        tr('Банки, позиции и стеки', 'Pots, Positions & Stacks')
+                          .toLowerCase()
+                          .includes(hubSearch.trim().toLowerCase())) ? (
                       <div className="res-preset-card" style={{ borderColor: 'var(--accent-border)' }}>
                         <div style={{ minWidth: 0, display: 'grid', gap: 2 }}>
                           <b style={{ fontSize: 13, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
@@ -1789,8 +2090,9 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
                           {tr('Открыть', 'Open')}
                         </button>
                       </div>
+                      ) : null}
 
-                      {scriptPresets.map((p) => {
+                      {hubFilteredPresets.map((p) => {
                         const isThisRunning = runningPresetId === p.preset_id;
                         const isPots = p.kind === 'pots_report';
                         const runnable = isPots || p.script_exists || p.has_embedded_code;
@@ -1846,8 +2148,8 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
               </>
             ) : (
               <>
-                <div className="pd-panel-head">
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+                <div className="pd-panel-head" style={{ flexWrap: 'wrap', gap: 8 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, flex: '1 1 220px' }}>
                     <button
                       type="button"
                       className="pd-btn icon-only xs ghost"
@@ -1864,6 +2166,29 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
                       <h2 className="pd-panel-title">
                         {detail.title}
                         <span className="pd-badge gold">{kindLabel(detail.kind, lang)}</span>
+                        {detail.is_stale ||
+                        (detail.db_uuid &&
+                          currentDbUuid &&
+                          detail.db_uuid !== currentDbUuid) ||
+                        (detail.db_snapshot_sig &&
+                          currentDbSig &&
+                          detail.db_snapshot_sig !== currentDbSig) ? (
+                          <span
+                            className="pd-badge"
+                            data-testid="report-stale-badge"
+                            style={{
+                              borderColor: 'rgba(245, 179, 66, 0.55)',
+                              color: '#f5b342',
+                              background: 'rgba(245, 179, 66, 0.12)',
+                            }}
+                            title={tr(
+                              'С момента расчёта этого снимка в базу добавились или изменились раздачи',
+                              'Hands were added or changed in the database since this snapshot was computed'
+                            )}
+                          >
+                            {tr('База обновилась', 'DB updated')}
+                          </span>
+                        ) : null}
                       </h2>
                       <div
                         className="dim"
@@ -1936,6 +2261,21 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
                         />
                       ) : null;
                     })()}
+                    {canOpenDetailInTab(detail.kind) ? (
+                      <button
+                        type="button"
+                        className="pd-btn xs gold"
+                        data-testid="report-open-in-tab-btn"
+                        onClick={() => openDetailInTab(detail)}
+                        title={tr(
+                          'Открыть этот сохранённый снимок в интерактивной вкладке без пересчёта',
+                          'Open this saved snapshot in its interactive tab without recomputing'
+                        )}
+                      >
+                        <ExternalLink size={12} />
+                        {tr('Открыть во вкладке', 'Open in tab')}
+                      </button>
+                    ) : null}
                     <button
                       type="button"
                       className="pd-btn xs"
@@ -1976,9 +2316,15 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
         </div>
       ) : null}
 
-      {/* INNER TAB 3: Unified Anti-Fraud Security Workspace (Profile Screening + Clone/Collusion Finder) */}
-      {innerTab === 'antifraud' ? (
-        <div style={{ flex: '1 1 0', minHeight: 0, display: 'flex', flexDirection: 'column', gap: 8 }}>
+      {/* INNER TAB 3: Unified Anti-Fraud Security Workspace (lazy-mounted once, kept alive across tab switches!) */}
+      {antiFraudMounted ? (
+        <div
+          className="af-flex-pane"
+          style={{
+            display: innerTab === 'antifraud' ? undefined : 'none',
+            gap: 8,
+          }}
+        >
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
             <div className="pd-seg" role="tablist" aria-label={tr('Режимы антифрода', 'Anti-Fraud modes')}>
               <button
@@ -1986,7 +2332,10 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
                 role="tab"
                 aria-selected={antiFraudSubTab === 'screening'}
                 aria-pressed={antiFraudSubTab === 'screening'}
-                onClick={() => setAntiFraudSubTab('screening')}
+                onClick={() => {
+                  setScreeningMounted(true);
+                  setAntiFraudSubTab('screening');
+                }}
               >
                 <ShieldAlert size={12} style={{ marginRight: 5, verticalAlign: -1 }} />
                 {tr('Скрининг по профилю (JSON)', 'Profile Screening (JSON)')}
@@ -1996,7 +2345,10 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
                 role="tab"
                 aria-selected={antiFraudSubTab === 'similarity'}
                 aria-pressed={antiFraudSubTab === 'similarity'}
-                onClick={() => setAntiFraudSubTab('similarity')}
+                onClick={() => {
+                  setSimilarityMounted(true);
+                  setAntiFraudSubTab('similarity');
+                }}
               >
                 <GitCompare size={12} style={{ marginRight: 5, verticalAlign: -1 }} />
                 {tr('Клоны и связи (6 осей)', 'Clones & Links (6 axes)')}
@@ -2015,45 +2367,56 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
             </span>
           </div>
 
-          <div
-            style={{
-              display: antiFraudSubTab === 'screening' ? 'flex' : 'none',
-              flex: '1 1 0',
-              minHeight: 0,
-              flexDirection: 'column',
-            }}
-          >
-            <FieldScreeningPanel
-              visible={visible && innerTab === 'antifraud' && antiFraudSubTab === 'screening'}
-              dbKey={dbKey}
-              dbIdentity={stableDb}
-              filter={filter}
-              onOpenHand={onOpenHand}
-              onInspectSimilarity={(pid) => {
-                setSimSeedPlayerId(pid);
-                setAntiFraudSubTab('similarity');
+          {screeningMounted ? (
+            <div
+              className="af-flex-pane"
+              style={{
+                display: antiFraudSubTab === 'screening' ? undefined : 'none',
               }}
-              onNotify={onNotify}
-            />
-          </div>
+            >
+              <FieldScreeningPanel
+                visible={visible && innerTab === 'antifraud' && antiFraudSubTab === 'screening'}
+                dbKey={dbKey}
+                dbIdentity={stableDb}
+                filter={filter}
+                runFolders={runFolders}
+                loadedRun={loadedScreeningRun}
+                onConsumedLoadedRun={clearLoadedScreeningRun}
+                onSavedRun={handleChildSavedRun}
+                onOpenHand={onOpenHand}
+                onInspectSimilarity={(pid, pname) => {
+                  setSimSeedPlayerId(pid);
+                  setSimSeedPlayerName(pname || null);
+                  setSimilarityMounted(true);
+                  setAntiFraudSubTab('similarity');
+                }}
+                onNotify={onNotify}
+              />
+            </div>
+          ) : null}
 
-          <div
-            style={{
-              display: antiFraudSubTab === 'similarity' ? 'flex' : 'none',
-              flex: '1 1 0',
-              minHeight: 0,
-              flexDirection: 'column',
-            }}
-          >
-            <PlayerSimilarityPanel
-              visible={visible && innerTab === 'antifraud' && antiFraudSubTab === 'similarity'}
-              dbKey={dbKey}
-              dbIdentity={stableDb}
-              filter={filter}
-              initialPlayerId={simSeedPlayerId}
-              onNotify={onNotify}
-            />
-          </div>
+          {similarityMounted ? (
+            <div
+              className="af-flex-pane"
+              style={{
+                display: antiFraudSubTab === 'similarity' ? undefined : 'none',
+              }}
+            >
+              <PlayerSimilarityPanel
+                visible={visible && innerTab === 'antifraud' && antiFraudSubTab === 'similarity'}
+                dbKey={dbKey}
+                dbIdentity={stableDb}
+                filter={filter}
+                runFolders={runFolders}
+                loadedRun={loadedSimilarityRun}
+                onConsumedLoadedRun={clearLoadedSimilarityRun}
+                onSavedRun={handleChildSavedRun}
+                initialPlayerId={simSeedPlayerId}
+                initialPlayerName={simSeedPlayerName}
+                onNotify={onNotify}
+              />
+            </div>
+          ) : null}
         </div>
       ) : null}
 
@@ -2083,6 +2446,7 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
             onBulochkaChanged={() => onBulochkaChanged?.()}
             onSubjectsChanged={onSubjectsChanged}
             onOpenSettings={() => onOpenSettings?.()}
+            onOpenExport={onOpenExport}
             onNotify={onNotify}
           />
         </div>
@@ -2326,6 +2690,45 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
             </pre>
           </div>
         ) : null}
+      </Modal>
+
+      <Modal
+        open={confirmDialog != null}
+        onClose={() => {
+          if (!confirmBusy) setConfirmDialog(null);
+        }}
+        title={confirmDialog?.title ?? ''}
+        footer={
+          <>
+            <button
+              type="button"
+              className="pd-btn sm ghost"
+              disabled={confirmBusy}
+              onClick={() => setConfirmDialog(null)}
+            >
+              {tr('Отмена', 'Cancel')}
+            </button>
+            <button
+              type="button"
+              className="pd-btn sm danger"
+              disabled={confirmBusy}
+              onClick={async () => {
+                if (!confirmDialog || confirmBusy) return;
+                setConfirmBusy(true);
+                try {
+                  await confirmDialog.onConfirm();
+                  setConfirmDialog(null);
+                } finally {
+                  setConfirmBusy(false);
+                }
+              }}
+            >
+              {confirmBusy ? tr('Удаляю…', 'Deleting…') : (confirmDialog?.confirmLabel ?? tr('Удалить', 'Delete'))}
+            </button>
+          </>
+        }
+      >
+        <p style={{ margin: 0, fontSize: 13 }}>{confirmDialog?.message}</p>
       </Modal>
     </div>
   );

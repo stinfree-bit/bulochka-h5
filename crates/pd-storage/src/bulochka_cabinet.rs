@@ -55,6 +55,9 @@ CREATE TABLE IF NOT EXISTS cabinet_asks (
     ask_id          TEXT PRIMARY KEY,
     scope_key       TEXT NOT NULL,
     remote_hand_id  TEXT NOT NULL,
+    eval_key        TEXT NOT NULL DEFAULT '',
+    dedup_key       INTEGER NOT NULL DEFAULT 0,
+    room_hand_id    TEXT NOT NULL DEFAULT '',
     hero_nick       TEXT NOT NULL DEFAULT '',
     thread_id       TEXT NOT NULL DEFAULT '',
     model           TEXT NOT NULL DEFAULT 'neon',
@@ -209,12 +212,29 @@ pub struct BulochkaCabinetMistakeRecord {
     pub updated_at: i64,
 }
 
-/// Global Ask Bulochka discussion item bound to `(scope_key, remote_hand_id)`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// Normalize a room hand ID for cross-screen ask linking (trims whitespace/# and lowercases ASCII;
+/// returns empty string if shorter than 6 characters to avoid degenerate collisions).
+pub fn normalize_room_hand_id_for_link(raw: &str) -> String {
+    let s = raw.trim().trim_start_matches('#').trim().to_ascii_lowercase();
+    if s.len() >= 6 && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')) {
+        s
+    } else {
+        String::new()
+    }
+}
+
+/// Global Ask Bulochka discussion item bound to a hand across local DB, study sets, cabinet, and cloud.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct BulochkaCabinetAskRecord {
     pub ask_id: String,
     pub scope_key: String,
     pub remote_hand_id: String,
+    #[serde(default)]
+    pub eval_key: String,
+    #[serde(default)]
+    pub dedup_key: u64,
+    #[serde(default)]
+    pub room_hand_id: String,
     pub hero_nick: String,
     pub thread_id: String,
     pub model: String,
@@ -229,10 +249,169 @@ pub struct BulochkaCabinetAskRecord {
     pub updated_at: i64,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct AskPresenceSet {
+    pub remote_hand_ids: HashSet<String>,
+    pub eval_keys: HashSet<String>,
+    pub dedup_keys: HashSet<u64>,
+    pub norm_room_hand_ids: HashSet<String>,
+    remote_hid_heroes: HashMap<String, Vec<String>>,
+    eval_key_heroes: HashMap<String, Vec<String>>,
+    dedup_heroes: HashMap<u64, Vec<String>>,
+    room_hid_heroes: HashMap<String, Vec<String>>,
+}
+
+fn ask_row_matches_hero_strict(
+    row_nick: &str,
+    want_hn: Option<&str>,
+    allow_hero_alias: bool,
+    other_seat_nicks: &[String],
+) -> bool {
+    let row_hn = row_nick.trim();
+    match want_hn {
+        Some(w) if row_hn.eq_ignore_ascii_case(w) => true,
+        Some(_)
+            if !row_hn.is_empty()
+                && other_seat_nicks
+                    .iter()
+                    .any(|s| s.trim().eq_ignore_ascii_case(row_hn)) =>
+        {
+            false
+        }
+        Some(w)
+            if allow_hero_alias
+                && (row_hn.is_empty()
+                    || w.eq_ignore_ascii_case("Hero")
+                    || row_hn.eq_ignore_ascii_case("Hero")) =>
+        {
+            true
+        }
+        Some(_) => false,
+        None => {
+            if !row_hn.is_empty()
+                && other_seat_nicks
+                    .iter()
+                    .any(|s| s.trim().eq_ignore_ascii_case(row_hn))
+            {
+                return false;
+            }
+            !row_hn.is_empty() || allow_hero_alias
+        }
+    }
+}
+
+impl AskPresenceSet {
+    pub fn is_empty(&self) -> bool {
+        self.remote_hand_ids.is_empty()
+            && self.eval_keys.is_empty()
+            && self.dedup_keys.is_empty()
+            && self.norm_room_hand_ids.is_empty()
+    }
+
+    pub fn matches_hand(
+        &self,
+        remote_hand_id: Option<&str>,
+        eval_key: Option<&str>,
+        dedup_keys: &[u64],
+        room_hand_id: Option<&str>,
+    ) -> bool {
+        self.matches_hand_strict(
+            remote_hand_id,
+            eval_key,
+            dedup_keys,
+            room_hand_id,
+            None,
+            false,
+            &[],
+        )
+    }
+
+    pub fn matches_hand_for_hero(
+        &self,
+        remote_hand_id: Option<&str>,
+        eval_key: Option<&str>,
+        dedup_keys: &[u64],
+        room_hand_id: Option<&str>,
+        hero_nick: Option<&str>,
+    ) -> bool {
+        let allow_hero_alias = hero_nick
+            .map(str::trim)
+            .is_some_and(|n| n.eq_ignore_ascii_case("Hero"));
+        self.matches_hand_strict(
+            remote_hand_id,
+            eval_key,
+            dedup_keys,
+            room_hand_id,
+            hero_nick,
+            allow_hero_alias,
+            &[],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn matches_hand_strict(
+        &self,
+        remote_hand_id: Option<&str>,
+        eval_key: Option<&str>,
+        dedup_keys: &[u64],
+        room_hand_id: Option<&str>,
+        hero_nick: Option<&str>,
+        allow_hero_alias: bool,
+        other_seat_nicks: &[String],
+    ) -> bool {
+        let want_hn = hero_nick.map(str::trim).filter(|s| !s.is_empty());
+        let list_allows = |stored_nicks: Option<&Vec<String>>| -> bool {
+            let Some(list) = stored_nicks else {
+                return ask_row_matches_hero_strict(
+                    "",
+                    want_hn,
+                    allow_hero_alias,
+                    other_seat_nicks,
+                );
+            };
+            list.iter()
+                .any(|s| ask_row_matches_hero_strict(s, want_hn, allow_hero_alias, other_seat_nicks))
+        };
+        if let Some(ek) = eval_key.map(str::trim).filter(|s| !s.is_empty()) {
+            if (self.eval_keys.contains(ek) && list_allows(self.eval_key_heroes.get(ek)))
+                || (self.remote_hand_ids.contains(ek) && list_allows(self.remote_hid_heroes.get(ek)))
+            {
+                return true;
+            }
+        }
+        if let Some(rh) = remote_hand_id.map(str::trim).filter(|s| !s.is_empty()) {
+            if (self.remote_hand_ids.contains(rh) && list_allows(self.remote_hid_heroes.get(rh)))
+                || (self.eval_keys.contains(rh) && list_allows(self.eval_key_heroes.get(rh)))
+            {
+                return true;
+            }
+        }
+        for &dk in dedup_keys {
+            if dk != 0
+                && self.dedup_keys.contains(&dk)
+                && list_allows(self.dedup_heroes.get(&dk))
+            {
+                return true;
+            }
+        }
+        if let Some(rid) = room_hand_id {
+            let norm = normalize_room_hand_id_for_link(rid);
+            if !norm.is_empty()
+                && self.norm_room_hand_ids.contains(&norm)
+                && list_allows(self.room_hid_heroes.get(&norm))
+            {
+                return true;
+            }
+        }
+        false
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct GlobalEvalBadgeRow {
     pub dedup_key: u64,
     pub hero_nick: String,
+    pub payload_hero: Option<String>,
     pub source: String,
     pub worst_zone: String,
     pub primary_topic: String,
@@ -241,6 +420,8 @@ pub struct GlobalEvalBadgeRow {
     pub min_hero_prob: f64,
     pub reviewed: bool,
     pub starred: bool,
+    pub updated_at: i64,
+    pub model_ver: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -248,6 +429,7 @@ pub struct CabinetMistakeBadgeRow {
     pub dedup_key: u64,
     pub remote_hand_id: String,
     pub hero_nick: String,
+    pub payload_hero: Option<String>,
     pub worst_zone: String,
     pub primary_topic: String,
     pub primary_street: String,
@@ -256,6 +438,77 @@ pub struct CabinetMistakeBadgeRow {
     pub reviewed: bool,
     pub starred: bool,
     pub has_ask: bool,
+    pub updated_at: i64,
+    pub model_ver: u32,
+}
+
+pub(crate) fn extract_json_model_ver(json: &str) -> u32 {
+    let bytes = json.as_bytes();
+    let needle = b"\"model_ver\"";
+    let Some(pos) = bytes.windows(needle.len()).position(|w| w == needle) else {
+        return 0;
+    };
+    let mut i = pos + needle.len();
+    while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b':') {
+        i += 1;
+    }
+    let start = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == start {
+        return 0;
+    }
+    json[start..i].parse::<u32>().unwrap_or(0)
+}
+
+pub fn extract_json_hero_nick(json: &str) -> Option<String> {
+    #[derive(Deserialize)]
+    struct HeroOnly {
+        #[serde(default)]
+        hero: Option<String>,
+    }
+    if !json.contains("\"hero\"") {
+        return None;
+    }
+    serde_json::from_str::<HeroOnly>(json)
+        .ok()
+        .and_then(|h| h.hero)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CabinetEvalFilterRow {
+    pub dedup_key: u64,
+    pub room_hand_id: String,
+    pub room: String,
+    pub hero_nick: String,
+    pub source_hand_uid: u64,
+}
+
+fn push_eval_zone_sql_cond(
+    conds: &mut Vec<String>,
+    vals: &mut Vec<rusqlite::types::Value>,
+    col_prefix: &str,
+    zone: Option<&str>,
+) {
+    match zone {
+        Some("10") | Some("<10%") => {
+            conds.push(format!("{col_prefix}worst_zone = '<10%'"));
+        }
+        Some("10-20") | Some("10-20%") => {
+            conds.push(format!("{col_prefix}worst_zone = '10-20%'"));
+        }
+        Some("20") | Some("<20%") | Some("mistakes") => {
+            conds.push(format!("{col_prefix}worst_zone IN ('<10%', '10-20%')"));
+        }
+        Some("all") | Some("evaluated") | None => {}
+        Some(other) => {
+            conds.push(format!("{col_prefix}worst_zone = ?{}", vals.len() + 1));
+            vals.push(rusqlite::types::Value::Text(other.to_string()));
+        }
+    }
 }
 
 #[inline]
@@ -277,6 +530,28 @@ pub fn compute_global_eval_key(
     hand_uid: u64,
     hero_player_id: u64,
 ) -> String {
+    compute_global_eval_key_for_room(
+        dedup_key,
+        "",
+        room_hand_id,
+        hero_nick,
+        source_db_key,
+        hand_uid,
+        hero_player_id,
+    )
+}
+
+/// Room-aware deterministic `eval_key` ensuring two different rooms sharing the same
+/// hand ID and hero nick with `dedup_key == 0` never collide on `rh:` keys.
+pub fn compute_global_eval_key_for_room(
+    dedup_key: u64,
+    room: &str,
+    room_hand_id: &str,
+    hero_nick: &str,
+    source_db_key: &str,
+    hand_uid: u64,
+    hero_player_id: u64,
+) -> String {
     let nick_norm = hero_nick.trim().to_lowercase();
     let nick_hash = fnv1a_64(nick_norm.as_bytes());
     if dedup_key != 0 {
@@ -285,7 +560,13 @@ pub fn compute_global_eval_key(
         let rid = room_hand_id.trim();
         if !rid.is_empty() {
             let rid_hash = fnv1a_64(rid.as_bytes());
-            format!("rh:{rid_hash:016x}:{nick_hash:016x}")
+            let room_norm = room.trim().to_ascii_lowercase();
+            if !room_norm.is_empty() && room_norm != "unknown" {
+                let room_hash = fnv1a_64(room_norm.as_bytes());
+                format!("rh:{room_hash:016x}:{rid_hash:016x}:{nick_hash:016x}")
+            } else {
+                format!("rh:{rid_hash:016x}:{nick_hash:016x}")
+            }
         } else {
             let db_hash = fnv1a_64(source_db_key.as_bytes());
             format!("db:{db_hash:016x}:{hand_uid}:{hero_player_id}")
@@ -406,9 +687,30 @@ impl BulochkaCabinetStore {
             "remote_updated_at_ms",
             "ALTER TABLE global_study_sets ADD COLUMN remote_updated_at_ms INTEGER NOT NULL DEFAULT 0",
         )?;
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_global_evals_pay_key ON global_hand_evals(pay_key)",
-            [],
+        ensure_cabinet_column(
+            &conn,
+            "cabinet_asks",
+            "eval_key",
+            "ALTER TABLE cabinet_asks ADD COLUMN eval_key TEXT NOT NULL DEFAULT ''",
+        )?;
+        ensure_cabinet_column(
+            &conn,
+            "cabinet_asks",
+            "dedup_key",
+            "ALTER TABLE cabinet_asks ADD COLUMN dedup_key INTEGER NOT NULL DEFAULT 0",
+        )?;
+        ensure_cabinet_column(
+            &conn,
+            "cabinet_asks",
+            "room_hand_id",
+            "ALTER TABLE cabinet_asks ADD COLUMN room_hand_id TEXT NOT NULL DEFAULT ''",
+        )?;
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_global_evals_pay_key ON global_hand_evals(pay_key);
+             CREATE INDEX IF NOT EXISTS idx_cab_asks_eval_key ON cabinet_asks(eval_key, created_at ASC);
+             CREATE INDEX IF NOT EXISTS idx_cab_asks_dedup_key ON cabinet_asks(dedup_key, created_at ASC);
+             CREATE INDEX IF NOT EXISTS idx_cab_asks_room_hid ON cabinet_asks(room_hand_id, created_at ASC);
+             CREATE INDEX IF NOT EXISTS idx_cab_asks_thread_id ON cabinet_asks(thread_id, created_at ASC);",
         )?;
         Ok(Self { path, conn })
     }
@@ -456,10 +758,22 @@ impl BulochkaCabinetStore {
         &mut self,
         recs: &[BulochkaCabinetMistakeRecord],
     ) -> Result<usize> {
+        self.upsert_cabinet_mistakes_with_flags(recs, false)
+    }
+
+    /// Insert or refresh synced cabinet mistakes. When `overwrite_flags` is `true`
+    /// (full remote cabinet sync), remote `reviewed`/`starred` booleans authoritatively
+    /// replace local flags so `1 -> 0` un-star/un-review changes propagate cleanly.
+    pub fn upsert_cabinet_mistakes_with_flags(
+        &mut self,
+        recs: &[BulochkaCabinetMistakeRecord],
+        overwrite_flags: bool,
+    ) -> Result<usize> {
         if recs.is_empty() {
             return Ok(0);
         }
         let now = now_unix_secs();
+        let overwrite_flag_int = i64::from(overwrite_flags);
         let tx = self.conn.transaction()?;
         {
             let mut stmt = tx.prepare_cached(
@@ -488,8 +802,8 @@ impl BulochkaCabinetStore {
                     primary_street = excluded.primary_street,
                     hero_dec_index = excluded.hero_dec_index,
                     min_hero_prob = excluded.min_hero_prob,
-                    reviewed = CASE WHEN excluded.reviewed != 0 THEN 1 ELSE cabinet_mistakes.reviewed END,
-                    starred = CASE WHEN excluded.starred != 0 THEN 1 ELSE cabinet_mistakes.starred END,
+                    reviewed = CASE WHEN ?22 != 0 OR excluded.reviewed != 0 THEN excluded.reviewed ELSE cabinet_mistakes.reviewed END,
+                    starred = CASE WHEN ?22 != 0 OR excluded.starred != 0 THEN excluded.starred ELSE cabinet_mistakes.starred END,
                     payload_json = excluded.payload_json,
                     raw_text = CASE WHEN excluded.raw_text != '' THEN excluded.raw_text ELSE cabinet_mistakes.raw_text END,
                     dedup_key = CASE WHEN excluded.dedup_key != 0 THEN excluded.dedup_key ELSE cabinet_mistakes.dedup_key END,
@@ -518,11 +832,88 @@ impl BulochkaCabinetStore {
                     rec.raw_text,
                     rec.dedup_key as i64,
                     if rec.updated_at > 0 { rec.updated_at } else { now },
+                    overwrite_flag_int,
                 ])?;
             }
         }
         tx.commit()?;
         Ok(recs.len())
+    }
+
+    /// Delete stale local cabinet mistakes in `month` (`YYYY-MM`) that are absent from `keep_remote_ids`.
+    pub fn prune_cabinet_mistakes_for_month(
+        &mut self,
+        scope_key: &str,
+        month: &str,
+        keep_remote_ids: &HashSet<String>,
+    ) -> Result<usize> {
+        let tx = self.conn.transaction()?;
+        let to_delete: Vec<String> = {
+            let mut stmt = tx.prepare(
+                "SELECT remote_hand_id, payload_json, timestamp_utc
+                 FROM cabinet_mistakes
+                 WHERE scope_key = ?1",
+            )?;
+            let rows = stmt.query_map(params![scope_key], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            })?;
+            let mut doomed = Vec::new();
+            for row in rows {
+                let (rid, payload_json, ts) = row?;
+                if !keep_remote_ids.contains(&rid)
+                    && mistake_row_month(&payload_json, ts).as_deref() == Some(month)
+                {
+                    doomed.push(rid);
+                }
+            }
+            doomed
+        };
+        if !to_delete.is_empty() {
+            let mut del = tx.prepare_cached(
+                "DELETE FROM cabinet_mistakes WHERE scope_key = ?1 AND remote_hand_id = ?2",
+            )?;
+            for rid in &to_delete {
+                del.execute(params![scope_key, rid])?;
+            }
+        }
+        tx.commit()?;
+        Ok(to_delete.len())
+    }
+
+    /// Delete all local cabinet mistakes for `scope_key` absent from a complete remote snapshot `keep_remote_ids`.
+    pub fn prune_cabinet_mistakes_not_in(
+        &mut self,
+        scope_key: &str,
+        keep_remote_ids: &HashSet<String>,
+    ) -> Result<usize> {
+        let tx = self.conn.transaction()?;
+        let to_delete: Vec<String> = {
+            let mut stmt =
+                tx.prepare("SELECT remote_hand_id FROM cabinet_mistakes WHERE scope_key = ?1")?;
+            let rows = stmt.query_map(params![scope_key], |r| r.get::<_, String>(0))?;
+            let mut doomed = Vec::new();
+            for row in rows {
+                let rid = row?;
+                if !keep_remote_ids.contains(&rid) {
+                    doomed.push(rid);
+                }
+            }
+            doomed
+        };
+        if !to_delete.is_empty() {
+            let mut del = tx.prepare_cached(
+                "DELETE FROM cabinet_mistakes WHERE scope_key = ?1 AND remote_hand_id = ?2",
+            )?;
+            for rid in &to_delete {
+                del.execute(params![scope_key, rid])?;
+            }
+        }
+        tx.commit()?;
+        Ok(to_delete.len())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -542,22 +933,7 @@ impl BulochkaCabinetStore {
         let mut vals: Vec<rusqlite::types::Value> =
             vec![rusqlite::types::Value::Text(scope_key.to_string())];
 
-        match zone {
-            Some("10") | Some("<10%") => {
-                conds.push("m.worst_zone = '<10%'".to_string());
-            }
-            Some("10-20") | Some("10-20%") => {
-                conds.push("m.worst_zone = '10-20%'".to_string());
-            }
-            Some("20") | Some("<20%") | Some("mistakes") => {
-                conds.push("m.worst_zone IN ('<10%', '10-20%')".to_string());
-            }
-            Some("all") | None => {}
-            Some(other) => {
-                conds.push(format!("m.worst_zone = ?{}", vals.len() + 1));
-                vals.push(rusqlite::types::Value::Text(other.to_string()));
-            }
-        }
+        push_eval_zone_sql_cond(&mut conds, &mut vals, "m.", zone);
         if let Some(t) = topic.filter(|s| !s.trim().is_empty()) {
             conds.push(format!("m.primary_topic = ?{}", vals.len() + 1));
             vals.push(rusqlite::types::Value::Text(t.trim().to_string()));
@@ -617,6 +993,129 @@ impl BulochkaCabinetStore {
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         Ok((total.max(0) as u64, rows))
+    }
+
+    /// Collect lightweight `(dedup_key, room_hand_id, room, hero_nick, source_hand_uid)` descriptors
+    /// from both `global_hand_evals` and (optionally) `cabinet_mistakes` matching Vychitka filters.
+    #[allow(clippy::too_many_arguments)]
+    pub fn list_eval_filter_rows(
+        &self,
+        scope_key: Option<&str>,
+        zone: Option<&str>,
+        topic: Option<&str>,
+        street: Option<&str>,
+        hero_nick: Option<&str>,
+        only_unreviewed: bool,
+        only_starred: bool,
+    ) -> Result<Vec<CabinetEvalFilterRow>> {
+        let mut out = Vec::new();
+        let append_extra = |conds: &mut Vec<String>, vals: &mut Vec<rusqlite::types::Value>| {
+            if let Some(t) = topic.filter(|s| !s.trim().is_empty()) {
+                conds.push(format!("primary_topic = ?{}", vals.len() + 1));
+                vals.push(rusqlite::types::Value::Text(t.trim().to_string()));
+            }
+            if let Some(st) = street.filter(|s| !s.trim().is_empty()) {
+                conds.push(format!("primary_street = ?{}", vals.len() + 1));
+                vals.push(rusqlite::types::Value::Text(st.trim().to_string()));
+            }
+            if let Some(nick) = hero_nick.filter(|s| !s.trim().is_empty()) {
+                conds.push(format!("LOWER(hero_nick) = LOWER(?{})", vals.len() + 1));
+                vals.push(rusqlite::types::Value::Text(nick.trim().to_string()));
+            }
+            if only_unreviewed {
+                conds.push("reviewed = 0".to_string());
+            }
+            if only_starred {
+                conds.push("starred = 1".to_string());
+            }
+        };
+
+        {
+            let mut conds: Vec<String> = Vec::new();
+            let mut vals: Vec<rusqlite::types::Value> = Vec::new();
+            push_eval_zone_sql_cond(&mut conds, &mut vals, "", zone);
+            append_extra(&mut conds, &mut vals);
+            let where_sql = if conds.is_empty() {
+                String::new()
+            } else {
+                format!("WHERE {}", conds.join(" AND "))
+            };
+            let sql = format!(
+                "SELECT dedup_key, room_hand_id, room, hero_nick, source_hand_uid
+                 FROM global_hand_evals
+                 {where_sql}"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(vals.iter()), |r| {
+                Ok(CabinetEvalFilterRow {
+                    dedup_key: r.get::<_, i64>(0)? as u64,
+                    room_hand_id: r.get(1)?,
+                    room: r.get(2)?,
+                    hero_nick: r.get(3)?,
+                    source_hand_uid: r.get::<_, i64>(4)?.max(0) as u64,
+                })
+            })?;
+            for r in rows {
+                out.push(r?);
+            }
+        }
+
+        if let Some(sk) = scope_key.filter(|s| !s.trim().is_empty()) {
+            let mut conds: Vec<String> = vec!["scope_key = ?1".to_string()];
+            let mut vals: Vec<rusqlite::types::Value> =
+                vec![rusqlite::types::Value::Text(sk.to_string())];
+            push_eval_zone_sql_cond(&mut conds, &mut vals, "", zone);
+            append_extra(&mut conds, &mut vals);
+            let where_sql = format!("WHERE {}", conds.join(" AND "));
+            let sql = format!(
+                "SELECT dedup_key, room_hand_id, room, hero_nick
+                 FROM cabinet_mistakes
+                 {where_sql}"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(vals.iter()), |r| {
+                Ok(CabinetEvalFilterRow {
+                    dedup_key: r.get::<_, i64>(0)? as u64,
+                    room_hand_id: r.get(1)?,
+                    room: r.get(2)?,
+                    hero_nick: r.get(3)?,
+                    source_hand_uid: 0,
+                })
+            })?;
+            for r in rows {
+                out.push(r?);
+            }
+        }
+
+        Ok(out)
+    }
+
+    /// O(1) existence check whether any evaluated hands exist globally or inside `scope_key`.
+    pub fn has_any_evals(&self, scope_key: Option<&str>) -> bool {
+        let has_global = self
+            .conn
+            .query_row("SELECT 1 FROM global_hand_evals LIMIT 1", [], |_| Ok(1i64))
+            .optional()
+            .ok()
+            .flatten()
+            .is_some();
+        if has_global {
+            return true;
+        }
+        if let Some(sk) = scope_key.filter(|s| !s.trim().is_empty()) {
+            return self
+                .conn
+                .query_row(
+                    "SELECT 1 FROM cabinet_mistakes WHERE scope_key = ?1 LIMIT 1",
+                    params![sk],
+                    |_| Ok(1i64),
+                )
+                .optional()
+                .ok()
+                .flatten()
+                .is_some();
+        }
+        false
     }
 
     pub fn get_cabinet_mistake(
@@ -736,6 +1235,7 @@ impl BulochkaCabinetStore {
         room_hand_ids: &[String],
         hero_nick: Option<&str>,
         allow_hero_alias: bool,
+        other_seat_nicks: &[String],
     ) -> Result<Option<BulochkaCabinetMistakeRecord>> {
         let mut clean_dedups: Vec<u64> = Vec::with_capacity(dedup_keys.len());
         for &dk in dedup_keys {
@@ -798,8 +1298,13 @@ impl BulochkaCabinetStore {
         let mut best: Option<(u8, BulochkaCabinetMistakeRecord)> = None;
         for row in rows {
             let row_hn = row.hero_nick.trim();
+            let is_other_seat = !row_hn.is_empty()
+                && other_seat_nicks
+                    .iter()
+                    .any(|s| s.trim().eq_ignore_ascii_case(row_hn));
             let tier = match want_hn {
                 Some(w) if row_hn.eq_ignore_ascii_case(w) => 0u8,
+                Some(_) if is_other_seat => continue,
                 Some(w)
                     if allow_hero_alias
                         && (w.eq_ignore_ascii_case("Hero") || row_hn.eq_ignore_ascii_case("Hero")) =>
@@ -809,6 +1314,9 @@ impl BulochkaCabinetStore {
                 Some(_) if row_hn.is_empty() && allow_hero_alias => 2u8,
                 Some(_) => continue,
                 None => {
+                    if is_other_seat {
+                        continue;
+                    }
                     if row_hn.is_empty() {
                         2u8
                     } else {
@@ -865,7 +1373,8 @@ impl BulochkaCabinetStore {
                         WHERE a.scope_key = m.scope_key
                           AND a.remote_hand_id = m.remote_hand_id
                           AND a.status = 'done'
-                    ) AS has_ask
+                    ) AS has_ask,
+                    m.updated_at, m.payload_json
              FROM cabinet_mistakes m
              WHERE m.scope_key = ?1 AND m.dedup_key IN ({})
              ORDER BY m.updated_at DESC",
@@ -874,10 +1383,14 @@ impl BulochkaCabinetStore {
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt
             .query_map(rusqlite::params_from_iter(vals.iter()), |r| {
+                let payload_str = r.get_ref(12).ok().and_then(|v| v.as_str().ok());
+                let model_ver = payload_str.map(extract_json_model_ver).unwrap_or(0);
+                let payload_hero = payload_str.and_then(extract_json_hero_nick);
                 Ok(CabinetMistakeBadgeRow {
                     dedup_key: r.get::<_, i64>(0)? as u64,
                     remote_hand_id: r.get(1)?,
                     hero_nick: r.get(2)?,
+                    payload_hero,
                     worst_zone: r.get(3)?,
                     primary_topic: r.get(4)?,
                     primary_street: r.get(5)?,
@@ -886,6 +1399,8 @@ impl BulochkaCabinetStore {
                     reviewed: r.get::<_, i64>(8)? != 0,
                     starred: r.get::<_, i64>(9)? != 0,
                     has_ask: r.get::<_, i64>(10)? != 0,
+                    updated_at: r.get(11)?,
+                    model_ver,
                 })
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -929,26 +1444,40 @@ impl BulochkaCabinetStore {
 
     pub fn upsert_cabinet_ask(&self, rec: &BulochkaCabinetAskRecord) -> Result<()> {
         let now = now_unix_secs();
+        let clean_rid = rec.room_hand_id.trim().trim_start_matches('#').trim();
         self.conn.execute(
             "INSERT INTO cabinet_asks (
-                ask_id, scope_key, remote_hand_id, hero_nick, thread_id,
-                model, effort, prompt_text, status, answer_md, answered_by,
-                price_credits, error_text, created_at, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+                ask_id, scope_key, remote_hand_id, eval_key, dedup_key, room_hand_id,
+                hero_nick, thread_id, model, effort, prompt_text, status, answer_md,
+                answered_by, price_credits, error_text, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
              ON CONFLICT(ask_id) DO UPDATE SET
+                eval_key = CASE WHEN excluded.eval_key != '' THEN excluded.eval_key ELSE cabinet_asks.eval_key END,
+                dedup_key = CASE WHEN excluded.dedup_key != 0 THEN excluded.dedup_key ELSE cabinet_asks.dedup_key END,
+                room_hand_id = CASE WHEN excluded.room_hand_id != '' THEN excluded.room_hand_id ELSE cabinet_asks.room_hand_id END,
+                hero_nick = CASE WHEN excluded.hero_nick != '' THEN excluded.hero_nick ELSE cabinet_asks.hero_nick END,
                 thread_id = CASE WHEN excluded.thread_id != '' THEN excluded.thread_id ELSE cabinet_asks.thread_id END,
-                status = excluded.status,
+                status = CASE
+                    WHEN cabinet_asks.status IN ('done', 'refused') AND excluded.status = 'running' THEN cabinet_asks.status
+                    ELSE excluded.status
+                END,
                 answer_md = CASE WHEN excluded.answer_md != '' THEN excluded.answer_md ELSE cabinet_asks.answer_md END,
                 answered_by = CASE WHEN excluded.answered_by != '' THEN excluded.answered_by ELSE cabinet_asks.answered_by END,
                 price_credits = excluded.price_credits,
-                error_text = excluded.error_text,
-                updated_at = excluded.updated_at",
+                error_text = CASE
+                    WHEN cabinet_asks.status IN ('done', 'refused') AND excluded.status = 'running' THEN cabinet_asks.error_text
+                    ELSE excluded.error_text
+                END,
+                updated_at = MAX(cabinet_asks.updated_at, excluded.updated_at)",
             params![
                 rec.ask_id,
                 rec.scope_key,
                 rec.remote_hand_id,
-                rec.hero_nick,
-                rec.thread_id,
+                rec.eval_key.trim(),
+                rec.dedup_key as i64,
+                clean_rid,
+                rec.hero_nick.trim(),
+                rec.thread_id.trim(),
                 rec.model,
                 rec.effort,
                 rec.prompt_text,
@@ -970,12 +1499,12 @@ impl BulochkaCabinetStore {
         remote_hand_id: &str,
     ) -> Result<Vec<BulochkaCabinetAskRecord>> {
         let mut stmt = self.conn.prepare(
-            "SELECT ask_id, scope_key, remote_hand_id, hero_nick, thread_id,
-                    model, effort, prompt_text, status, answer_md, answered_by,
-                    price_credits, error_text, created_at, updated_at
+            "SELECT ask_id, scope_key, remote_hand_id, eval_key, dedup_key, room_hand_id,
+                    hero_nick, thread_id, model, effort, prompt_text, status, answer_md,
+                    answered_by, price_credits, error_text, created_at, updated_at
              FROM cabinet_asks
              WHERE scope_key = ?1 AND remote_hand_id = ?2
-             ORDER BY created_at ASC",
+             ORDER BY created_at ASC, ask_id ASC",
         )?;
         let rows = stmt
             .query_map(params![scope_key, remote_hand_id], map_cabinet_ask_row)?
@@ -986,9 +1515,9 @@ impl BulochkaCabinetStore {
     pub fn get_cabinet_ask(&self, ask_id: &str) -> Result<Option<BulochkaCabinetAskRecord>> {
         self.conn
             .query_row(
-                "SELECT ask_id, scope_key, remote_hand_id, hero_nick, thread_id,
-                        model, effort, prompt_text, status, answer_md, answered_by,
-                        price_credits, error_text, created_at, updated_at
+                "SELECT ask_id, scope_key, remote_hand_id, eval_key, dedup_key, room_hand_id,
+                        hero_nick, thread_id, model, effort, prompt_text, status, answer_md,
+                        answered_by, price_credits, error_text, created_at, updated_at
                  FROM cabinet_asks
                  WHERE ask_id = ?1",
                 params![ask_id],
@@ -996,6 +1525,313 @@ impl BulochkaCabinetStore {
             )
             .optional()
             .map_err(Into::into)
+    }
+
+    /// Unified cross-view query returning all ask records for a hand matched by
+    /// `(scope_key, remote_hand_id)`, `eval_key`, `dedup_keys`, or normalized `room_hand_id`
+    /// with a hero-nick guard when both stored and query hero names are known.
+    pub fn list_asks_for_hand(
+        &self,
+        scope_key: Option<&str>,
+        remote_hand_id: Option<&str>,
+        eval_key: Option<&str>,
+        dedup_keys: &[u64],
+        room_hand_id: Option<&str>,
+        hero_nick: Option<&str>,
+    ) -> Result<Vec<BulochkaCabinetAskRecord>> {
+        let allow_hero_alias = hero_nick
+            .map(str::trim)
+            .is_some_and(|n| n.eq_ignore_ascii_case("Hero"));
+        self.list_asks_for_hand_strict(
+            scope_key,
+            remote_hand_id,
+            eval_key,
+            dedup_keys,
+            room_hand_id,
+            hero_nick,
+            allow_hero_alias,
+            &[],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn list_asks_for_hand_strict(
+        &self,
+        scope_key: Option<&str>,
+        remote_hand_id: Option<&str>,
+        eval_key: Option<&str>,
+        dedup_keys: &[u64],
+        room_hand_id: Option<&str>,
+        hero_nick: Option<&str>,
+        allow_hero_alias: bool,
+        other_seat_nicks: &[String],
+    ) -> Result<Vec<BulochkaCabinetAskRecord>> {
+        let mut vals: Vec<rusqlite::types::Value> = Vec::new();
+        let mut ors: Vec<String> = Vec::new();
+
+        let sk_clean = scope_key.map(str::trim).filter(|s| !s.is_empty());
+        let rh_clean = remote_hand_id.map(str::trim).filter(|s| !s.is_empty());
+        if let (Some(sk), Some(rh)) = (sk_clean, rh_clean) {
+            vals.push(rusqlite::types::Value::Text(sk.to_string()));
+            let p_sk = vals.len();
+            vals.push(rusqlite::types::Value::Text(rh.to_string()));
+            let p_rh = vals.len();
+            ors.push(format!("(scope_key = ?{p_sk} AND remote_hand_id = ?{p_rh})"));
+        }
+
+        let ek_clean = eval_key.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(ek) = ek_clean {
+            vals.push(rusqlite::types::Value::Text(ek.to_string()));
+            let p_ek = vals.len();
+            ors.push(format!(
+                "((eval_key != '' AND eval_key = ?{p_ek}) OR (scope_key = 'global_study' AND remote_hand_id = ?{p_ek}))"
+            ));
+        }
+
+        let mut clean_dedups: Vec<u64> = Vec::new();
+        for &dk in dedup_keys {
+            if dk != 0 && !clean_dedups.contains(&dk) {
+                clean_dedups.push(dk);
+                if clean_dedups.len() >= 32 {
+                    break;
+                }
+            }
+        }
+        if !clean_dedups.is_empty() {
+            let mut phs = Vec::with_capacity(clean_dedups.len());
+            for &dk in &clean_dedups {
+                vals.push(rusqlite::types::Value::Integer(dk as i64));
+                phs.push(format!("?{}", vals.len()));
+            }
+            ors.push(format!("(dedup_key != 0 AND dedup_key IN ({}))", phs.join(",")));
+        }
+
+        let norm_rid = room_hand_id
+            .map(normalize_room_hand_id_for_link)
+            .filter(|s| !s.is_empty());
+        if let Some(ref nr) = norm_rid {
+            vals.push(rusqlite::types::Value::Text(nr.clone()));
+            let p_nr = vals.len();
+            ors.push(format!(
+                "(room_hand_id != '' AND LTRIM(TRIM(LOWER(room_hand_id)), '#') = ?{p_nr})"
+            ));
+        }
+
+        if ors.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let sql = format!(
+            "SELECT ask_id, scope_key, remote_hand_id, eval_key, dedup_key, room_hand_id,
+                    hero_nick, thread_id, model, effort, prompt_text, status, answer_md,
+                    answered_by, price_credits, error_text, created_at, updated_at
+             FROM cabinet_asks
+             WHERE {}
+             ORDER BY created_at ASC, ask_id ASC",
+            ors.join(" OR ")
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(vals.iter()), map_cabinet_ask_row)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+
+        let want_hn = hero_nick.map(str::trim).filter(|s| !s.is_empty());
+        let mut seen_ids: HashSet<String> = HashSet::new();
+        let mut out: Vec<BulochkaCabinetAskRecord> = Vec::with_capacity(rows.len());
+        for row in rows {
+            if !seen_ids.insert(row.ask_id.clone()) {
+                continue;
+            }
+            // Reject cross-room room_hand_id collisions whenever both query and row carry non-zero dedup keys.
+            if !clean_dedups.is_empty() && row.dedup_key != 0 && !clean_dedups.contains(&row.dedup_key) {
+                let exact_eval = ek_clean.is_some_and(|ek| {
+                    row.eval_key == ek
+                        || (row.scope_key == "global_study" && row.remote_hand_id == ek)
+                });
+                if !exact_eval {
+                    continue;
+                }
+            }
+            if !ask_row_matches_hero_strict(
+                &row.hero_nick,
+                want_hn,
+                allow_hero_alias,
+                other_seat_nicks,
+            ) {
+                continue;
+            }
+            out.push(row);
+        }
+        Ok(out)
+    }
+
+    pub fn find_ask_by_thread_id(&self, thread_id: &str) -> Result<Option<BulochkaCabinetAskRecord>> {
+        let tid = thread_id.trim();
+        if tid.is_empty() {
+            return Ok(None);
+        }
+        self.conn
+            .query_row(
+                "SELECT ask_id, scope_key, remote_hand_id, eval_key, dedup_key, room_hand_id,
+                        hero_nick, thread_id, model, effort, prompt_text, status, answer_md,
+                        answered_by, price_credits, error_text, created_at, updated_at
+                 FROM cabinet_asks
+                 WHERE thread_id = ?1
+                 ORDER BY CASE WHEN eval_key != '' OR dedup_key != 0 OR room_hand_id != '' THEN 0 ELSE 1 END,
+                          created_at ASC, ask_id ASC
+                 LIMIT 1",
+                params![tid],
+                map_cabinet_ask_row,
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    /// Look up `(eval_key, dedup_key, hero_nick, remote_hand_id)` from synced `global_hand_evals`,
+    /// `global_study_set_hands`, or `cabinet_mistakes` matching `room_hand_id`.
+    pub fn find_hand_link_by_room_hand_id(
+        &self,
+        room_hand_id: &str,
+        hero_nick: Option<&str>,
+    ) -> Result<Option<(String, u64, String, String)>> {
+        let norm = normalize_room_hand_id_for_link(room_hand_id);
+        if norm.is_empty() {
+            return Ok(None);
+        }
+        let want_hn = hero_nick.map(str::trim).filter(|s| !s.is_empty());
+        let pick_best = |candidates: Vec<(String, u64, String, String)>| -> Option<(String, u64, String, String)> {
+            if let Some(want) = want_hn {
+                if let Some(exact) = candidates
+                    .iter()
+                    .find(|(_, _, hn, _)| !hn.trim().is_empty() && hn.trim().eq_ignore_ascii_case(want))
+                {
+                    return Some(exact.clone());
+                }
+                if let Some(empty_hn) = candidates.iter().find(|(_, _, hn, _)| hn.trim().is_empty()) {
+                    return Some(empty_hn.clone());
+                }
+                return None;
+            }
+            candidates.into_iter().next()
+        };
+
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT eval_key, dedup_key, hero_nick
+                 FROM global_hand_evals
+                 WHERE room_hand_id != '' AND LTRIM(TRIM(LOWER(room_hand_id)), '#') = ?1
+                 ORDER BY (source = 'evaluate') DESC, updated_at DESC
+                 LIMIT 8",
+            )?;
+            let rows = stmt
+                .query_map(params![norm], |r| {
+                    let ek: String = r.get(0)?;
+                    let dk = r.get::<_, i64>(1)? as u64;
+                    let hn: String = r.get(2)?;
+                    Ok((ek.clone(), dk, hn, ek))
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            if let Some(hit) = pick_best(rows) {
+                return Ok(Some(hit));
+            }
+        }
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT eval_key, dedup_key, hero_nick
+                 FROM global_study_set_hands
+                 WHERE room_hand_id != '' AND LTRIM(TRIM(LOWER(room_hand_id)), '#') = ?1
+                 LIMIT 8",
+            )?;
+            let rows = stmt
+                .query_map(params![norm], |r| {
+                    let ek: String = r.get(0)?;
+                    let dk = r.get::<_, i64>(1)? as u64;
+                    let hn: String = r.get(2)?;
+                    Ok((ek.clone(), dk, hn, ek))
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            if let Some(hit) = pick_best(rows) {
+                return Ok(Some(hit));
+            }
+        }
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT remote_hand_id, dedup_key, hero_nick, room_hand_id
+                 FROM cabinet_mistakes
+                 WHERE room_hand_id != '' AND LTRIM(TRIM(LOWER(room_hand_id)), '#') = ?1
+                 ORDER BY updated_at DESC
+                 LIMIT 8",
+            )?;
+            let rows = stmt
+                .query_map(params![norm], |r| {
+                    let remote_hid: String = r.get(0)?;
+                    let dk = r.get::<_, i64>(1)? as u64;
+                    let hn: String = r.get(2)?;
+                    let rid: String = r.get(3)?;
+                    let ek = compute_global_eval_key(dk, &rid, &hn, "cabinet", 0, 0);
+                    Ok((ek, dk, hn, remote_hid))
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            if let Some(hit) = pick_best(rows) {
+                return Ok(Some(hit));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Fast O(asks) scan returning all known ask identifiers for list badges (`status != 'error'`).
+    pub fn load_ask_presence(&self) -> Result<AskPresenceSet> {
+        let mut stmt = self.conn.prepare(
+            "SELECT remote_hand_id, eval_key, dedup_key, room_hand_id, hero_nick
+             FROM cabinet_asks
+             WHERE status != 'error'",
+        )?;
+        let mut out = AskPresenceSet::default();
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)? as u64,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+            ))
+        })?;
+        for r in rows {
+            let (rh, ek, dk, rid, hn) = r?;
+            let hn_norm = hn.trim().to_string();
+            let rh_t = rh.trim();
+            if !rh_t.is_empty() {
+                out.remote_hand_ids.insert(rh_t.to_string());
+                let vec = out.remote_hid_heroes.entry(rh_t.to_string()).or_default();
+                if !vec.iter().any(|s| s.eq_ignore_ascii_case(&hn_norm)) {
+                    vec.push(hn_norm.clone());
+                }
+            }
+            let ek_t = ek.trim();
+            if !ek_t.is_empty() {
+                out.eval_keys.insert(ek_t.to_string());
+                let vec = out.eval_key_heroes.entry(ek_t.to_string()).or_default();
+                if !vec.iter().any(|s| s.eq_ignore_ascii_case(&hn_norm)) {
+                    vec.push(hn_norm.clone());
+                }
+            }
+            if dk != 0 {
+                out.dedup_keys.insert(dk);
+                let vec = out.dedup_heroes.entry(dk).or_default();
+                if !vec.iter().any(|s| s.eq_ignore_ascii_case(&hn_norm)) {
+                    vec.push(hn_norm.clone());
+                }
+            }
+            let nr = normalize_room_hand_id_for_link(&rid);
+            if !nr.is_empty() {
+                out.norm_room_hand_ids.insert(nr.clone());
+                let vec = out.room_hid_heroes.entry(nr).or_default();
+                if !vec.iter().any(|s| s.eq_ignore_ascii_case(&hn_norm)) {
+                    vec.push(hn_norm);
+                }
+            }
+        }
+        Ok(out)
     }
 
     // ------------------------------------------------------------------------
@@ -1182,31 +2018,87 @@ impl BulochkaCabinetStore {
             .map_err(Into::into)
     }
 
+    /// All global evaluation rows for a `dedup_key` regardless of nick (`evaluate` rows first, newest first).
+    pub fn list_global_hand_evals_by_dedup(
+        &self,
+        dedup_key: u64,
+    ) -> Result<Vec<BulochkaGlobalEvalRecord>> {
+        if dedup_key == 0 {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT eval_key, dedup_key, room_hand_id, room, hero_nick, position,
+                    hole_cards, board_cards, timestamp_utc, net_bb, source, worst_zone,
+                    primary_topic, primary_street, hero_dec_index, min_hero_prob,
+                    reviewed, starred, payload_json, raw_text, source_db_path,
+                    source_hand_uid, source_hero_pid, updated_at
+             FROM global_hand_evals
+             WHERE dedup_key = ?1
+             ORDER BY (source = 'evaluate') DESC, updated_at DESC",
+        )?;
+        let rows = stmt.query_map(params![dedup_key as i64], map_global_eval_row)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
     pub fn list_global_single_eval_hands(
         &self,
         hero_nicks: Option<&[String]>,
         limit: usize,
     ) -> Result<Vec<BulochkaGlobalEvalRecord>> {
+        let scopes: Option<Vec<(Option<String>, String)>> =
+            hero_nicks.map(|nicks| nicks.iter().map(|n| (None, n.clone())).collect());
+        let (rows, _) = self.list_global_single_eval_hands_scoped(scopes.as_deref(), limit)?;
+        Ok(rows)
+    }
+
+    pub fn list_global_single_eval_hands_scoped(
+        &self,
+        hero_scopes: Option<&[(Option<String>, String)]>,
+        limit: usize,
+    ) -> Result<(Vec<BulochkaGlobalEvalRecord>, u64)> {
         let mut conds = vec!["source = 'evaluate'".to_string()];
         let mut vals: Vec<rusqlite::types::Value> = Vec::new();
-        if let Some(nicks) = hero_nicks {
-            let clean: Vec<&str> = nicks
-                .iter()
-                .map(|s| s.trim())
-                .filter(|s| !s.is_empty())
-                .collect();
-            if clean.is_empty() {
-                return Ok(Vec::new());
+        if let Some(scopes) = hero_scopes {
+            let mut scope_parts: Vec<String> = Vec::new();
+            for (rm_opt, nick_raw) in scopes {
+                let n = nick_raw.trim();
+                if n.is_empty() {
+                    continue;
+                }
+                vals.push(rusqlite::types::Value::Text(n.to_string()));
+                let nick_idx = vals.len();
+                let rm_clean = rm_opt
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("unknown"));
+                if let Some(rm) = rm_clean {
+                    vals.push(rusqlite::types::Value::Text(rm.to_string()));
+                    let rm_idx = vals.len();
+                    scope_parts.push(format!(
+                        "(LOWER(hero_nick) = LOWER(?{nick_idx}) AND LOWER(room) = LOWER(?{rm_idx}))"
+                    ));
+                } else {
+                    scope_parts.push(format!("LOWER(hero_nick) = LOWER(?{nick_idx})"));
+                }
             }
-            let phs: Vec<String> = clean
-                .into_iter()
-                .map(|n| {
-                    vals.push(rusqlite::types::Value::Text(n.to_string()));
-                    format!("LOWER(?{})", vals.len())
-                })
-                .collect();
-            conds.push(format!("LOWER(hero_nick) IN ({})", phs.join(",")));
+            if scope_parts.is_empty() {
+                return Ok((Vec::new(), 0));
+            }
+            conds.push(format!("({})", scope_parts.join(" OR ")));
         }
+        let where_sql = conds.join(" AND ");
+        let total_sql = format!("SELECT COUNT(*) FROM global_hand_evals WHERE {where_sql}");
+        let total_matched: u64 = self
+            .conn
+            .query_row(&total_sql, rusqlite::params_from_iter(vals.iter()), |r| {
+                r.get::<_, i64>(0)
+            })?
+            .max(0) as u64;
+
         vals.push(rusqlite::types::Value::Integer(limit.clamp(1, 5_000) as i64));
         let sql = format!(
             "SELECT eval_key, dedup_key, room_hand_id, room, hero_nick, position,
@@ -1215,17 +2107,16 @@ impl BulochkaCabinetStore {
                     reviewed, starred, payload_json, raw_text, source_db_path,
                     source_hand_uid, source_hero_pid, updated_at
              FROM global_hand_evals
-             WHERE {}
+             WHERE {where_sql}
              ORDER BY updated_at DESC, timestamp_utc DESC
              LIMIT ?{}",
-            conds.join(" AND "),
             vals.len()
         );
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt
             .query_map(rusqlite::params_from_iter(vals.iter()), map_global_eval_row)?
             .collect::<std::result::Result<Vec<_>, _>>()?;
-        Ok(rows)
+        Ok((rows, total_matched))
     }
 
     pub fn list_global_eval_badges_by_dedups(
@@ -1256,7 +2147,8 @@ impl BulochkaCabinetStore {
             .collect();
         let sql = format!(
             "SELECT dedup_key, hero_nick, source, worst_zone, primary_topic,
-                    primary_street, hero_dec_index, min_hero_prob, reviewed, starred
+                    primary_street, hero_dec_index, min_hero_prob, reviewed, starred,
+                    updated_at, payload_json
              FROM global_hand_evals
              WHERE dedup_key IN ({})
              ORDER BY (source = 'evaluate') DESC, updated_at DESC",
@@ -1265,9 +2157,13 @@ impl BulochkaCabinetStore {
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt
             .query_map(rusqlite::params_from_iter(vals.iter()), |r| {
+                let payload_str = r.get_ref(11).ok().and_then(|v| v.as_str().ok());
+                let model_ver = payload_str.map(extract_json_model_ver).unwrap_or(0);
+                let payload_hero = payload_str.and_then(extract_json_hero_nick);
                 Ok(GlobalEvalBadgeRow {
                     dedup_key: r.get::<_, i64>(0)? as u64,
                     hero_nick: r.get(1)?,
+                    payload_hero,
                     source: r.get(2)?,
                     worst_zone: r.get(3)?,
                     primary_topic: r.get(4)?,
@@ -1276,6 +2172,8 @@ impl BulochkaCabinetStore {
                     min_hero_prob: r.get(7)?,
                     reviewed: r.get::<_, i64>(8)? != 0,
                     starred: r.get::<_, i64>(9)? != 0,
+                    updated_at: r.get(10)?,
+                    model_ver,
                 })
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -1433,6 +2331,20 @@ impl BulochkaCabinetStore {
     }
 
     pub fn list_global_study_sets(&self, limit: usize) -> Result<Vec<BulochkaStudySetRecord>> {
+        if limit == 0 {
+            let mut stmt = self.conn.prepare(
+                "SELECT set_id, name, mode, subject_label, hero_player_id, alias_id,
+                        focus_street, stat_id, remote_upload_id, status,
+                        total_hands, done_hands, cached_hands, failed_hands, charged_hands,
+                        error_text, created_at, updated_at
+                 FROM global_study_sets
+                 ORDER BY created_at DESC, updated_at DESC",
+            )?;
+            let rows = stmt
+                .query_map([], map_global_study_set_row)?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            return Ok(rows);
+        }
         let mut stmt = self.conn.prepare(
             "SELECT set_id, name, mode, subject_label, hero_player_id, alias_id,
                     focus_street, stat_id, remote_upload_id, status,
@@ -1443,7 +2355,7 @@ impl BulochkaCabinetStore {
              LIMIT ?1",
         )?;
         let rows = stmt
-            .query_map(params![limit.max(1) as i64], map_global_study_set_row)?
+            .query_map(params![limit as i64], map_global_study_set_row)?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         Ok(rows)
     }
@@ -1983,6 +2895,100 @@ impl BulochkaCabinetStore {
             .map_err(Into::into)
     }
 
+    pub fn find_global_eval_by_room_hand_and_hero_scoped(
+        &self,
+        room: &str,
+        room_hand_id: &str,
+        hero_nick: &str,
+        dedup_key: u64,
+    ) -> Result<Option<BulochkaGlobalEvalRecord>> {
+        let rid = room_hand_id.trim();
+        if rid.is_empty() {
+            return Ok(None);
+        }
+        let room_norm = room.trim();
+        let room_filter = if room_norm.eq_ignore_ascii_case("unknown") {
+            ""
+        } else {
+            room_norm
+        };
+        let nick = hero_nick.trim();
+        let dk_i64 = dedup_key as i64;
+        if nick.is_empty() {
+            let sql = "SELECT eval_key, dedup_key, room_hand_id, room, hero_nick, position,
+                              hole_cards, board_cards, timestamp_utc, net_bb, source, worst_zone,
+                              primary_topic, primary_street, hero_dec_index, min_hero_prob,
+                              reviewed, starred, payload_json, raw_text, source_db_path,
+                              source_hand_uid, source_hero_pid, updated_at
+                       FROM global_hand_evals
+                       WHERE room_hand_id = ?1
+                         AND hero_nick = ''
+                         AND (?2 = '' OR LOWER(room) = LOWER(?2))
+                         AND (?3 = 0 OR dedup_key = 0 OR dedup_key = ?3)
+                       ORDER BY (LOWER(room) = LOWER(?2)) DESC,
+                                (source = 'evaluate') DESC,
+                                updated_at DESC";
+            if room_filter.is_empty() && dedup_key == 0 {
+                let mut stmt = self.conn.prepare(sql)?;
+                let mut rows = Vec::new();
+                let mut rooms = std::collections::HashSet::new();
+                for r in stmt.query_map(params![rid, room_filter, dk_i64], map_global_eval_row)? {
+                    let rec = r?;
+                    rooms.insert(rec.room.trim().to_ascii_lowercase());
+                    rows.push(rec);
+                }
+                if rooms.len() > 1 {
+                    return Ok(None);
+                }
+                return Ok(rows.into_iter().next());
+            }
+            let limited = format!("{sql}\nLIMIT 1");
+            return self
+                .conn
+                .query_row(&limited, params![rid, room_filter, dk_i64], map_global_eval_row)
+                .optional()
+                .map_err(Into::into);
+        }
+        let sql = "SELECT eval_key, dedup_key, room_hand_id, room, hero_nick, position,
+                          hole_cards, board_cards, timestamp_utc, net_bb, source, worst_zone,
+                          primary_topic, primary_street, hero_dec_index, min_hero_prob,
+                          reviewed, starred, payload_json, raw_text, source_db_path,
+                          source_hand_uid, source_hero_pid, updated_at
+                   FROM global_hand_evals
+                   WHERE room_hand_id = ?1
+                     AND (LOWER(hero_nick) = LOWER(?2) OR (hero_nick = '' AND ?3 != '' AND LOWER(room) = LOWER(?3)))
+                     AND (?3 = '' OR room = '' OR LOWER(room) = LOWER(?3))
+                     AND (?4 = 0 OR dedup_key = 0 OR dedup_key = ?4)
+                   ORDER BY CASE WHEN LOWER(room) = LOWER(?3) AND LOWER(hero_nick) = LOWER(?2) THEN 0
+                                 WHEN LOWER(hero_nick) = LOWER(?2) THEN 1
+                                 ELSE 2 END,
+                            (source = 'evaluate') DESC,
+                            updated_at DESC";
+        if room_filter.is_empty() && dedup_key == 0 {
+            let mut stmt = self.conn.prepare(sql)?;
+            let mut rows = Vec::new();
+            let mut rooms = std::collections::HashSet::new();
+            for r in stmt.query_map(params![rid, nick, room_filter, dk_i64], map_global_eval_row)? {
+                let rec = r?;
+                rooms.insert(rec.room.trim().to_ascii_lowercase());
+                rows.push(rec);
+            }
+            if rooms.len() > 1 {
+                return Ok(None);
+            }
+            return Ok(rows.into_iter().next());
+        }
+        let limited = format!("{sql}\nLIMIT 1");
+        self.conn
+            .query_row(
+                &limited,
+                params![rid, nick, room_filter, dk_i64],
+                map_global_eval_row,
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
     pub fn set_study_set_remote_updated_at(
         &self,
         set_id: &str,
@@ -2136,18 +3142,21 @@ fn map_cabinet_ask_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<BulochkaCabine
         ask_id: r.get(0)?,
         scope_key: r.get(1)?,
         remote_hand_id: r.get(2)?,
-        hero_nick: r.get(3)?,
-        thread_id: r.get(4)?,
-        model: r.get(5)?,
-        effort: r.get(6)?,
-        prompt_text: r.get(7)?,
-        status: r.get(8)?,
-        answer_md: r.get(9)?,
-        answered_by: r.get(10)?,
-        price_credits: r.get::<_, i64>(11)?.max(0) as u32,
-        error_text: r.get(12)?,
-        created_at: r.get(13)?,
-        updated_at: r.get(14)?,
+        eval_key: r.get(3)?,
+        dedup_key: r.get::<_, i64>(4)? as u64,
+        room_hand_id: r.get(5)?,
+        hero_nick: r.get(6)?,
+        thread_id: r.get(7)?,
+        model: r.get(8)?,
+        effort: r.get(9)?,
+        prompt_text: r.get(10)?,
+        status: r.get(11)?,
+        answer_md: r.get(12)?,
+        answered_by: r.get(13)?,
+        price_credits: r.get::<_, i64>(14)?.max(0) as u32,
+        error_text: r.get(15)?,
+        created_at: r.get(16)?,
+        updated_at: r.get(17)?,
     })
 }
 
@@ -2225,6 +3234,37 @@ fn map_global_study_set_hand_row(
         status: r.get(15)?,
         error_text: r.get(16)?,
     })
+}
+
+fn utc_month_from_ts(ts_sec: i64) -> Option<String> {
+    if ts_sec <= 0 {
+        return None;
+    }
+    let days = ts_sec.div_euclid(86_400);
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    Some(format!("{year:04}-{m:02}"))
+}
+
+fn mistake_row_month(payload_json: &str, timestamp_utc: i64) -> Option<String> {
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(payload_json) {
+        if let Some(m) = v
+            .get("month")
+            .and_then(|x| x.as_str())
+            .map(str::trim)
+            .filter(|s| s.len() == 7 && s.as_bytes().get(4) == Some(&b'-'))
+        {
+            return Some(m.to_string());
+        }
+    }
+    utc_month_from_ts(timestamp_utc)
 }
 
 #[cfg(test)]
@@ -2391,6 +3431,9 @@ mod tests {
                 ask_id: "ask_1".to_string(),
                 scope_key: "s1".to_string(),
                 remote_hand_id: "rh2".to_string(),
+                eval_key: String::new(),
+                dedup_key: 42,
+                room_hand_id: "222".to_string(),
                 hero_nick: "HeroGG".to_string(),
                 thread_id: "thr_1".to_string(),
                 model: "neon".to_string(),
@@ -2748,5 +3791,254 @@ mod tests {
         assert!(remaining.contains(&"axb/sub".to_string()));
         assert!(!remaining.contains(&"100%/sub".to_string()));
         assert!(remaining.contains(&"1000/sub".to_string()));
+    }
+
+    #[test]
+    fn v5083_cabinet_asks_migration_cross_hand_link_and_presence() {
+        let dir = TestDir::new("ask_migrate_link");
+        let path = dir.path().join("bulochka_cabinet.sqlite");
+
+        // 1. Seed a legacy v5.0.82 cabinet_asks table without eval_key/dedup_key/room_hand_id
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE cabinet_asks (
+                    ask_id          TEXT PRIMARY KEY,
+                    scope_key       TEXT NOT NULL,
+                    remote_hand_id  TEXT NOT NULL,
+                    hero_nick       TEXT NOT NULL DEFAULT '',
+                    thread_id       TEXT NOT NULL DEFAULT '',
+                    model           TEXT NOT NULL DEFAULT 'neon',
+                    effort          TEXT NOT NULL DEFAULT 'high',
+                    prompt_text     TEXT NOT NULL,
+                    status          TEXT NOT NULL,
+                    answer_md       TEXT NOT NULL DEFAULT '',
+                    answered_by     TEXT NOT NULL DEFAULT '',
+                    price_credits   INTEGER NOT NULL DEFAULT 1,
+                    error_text      TEXT NOT NULL DEFAULT '',
+                    created_at      INTEGER NOT NULL,
+                    updated_at      INTEGER NOT NULL
+                );
+                INSERT INTO cabinet_asks (
+                    ask_id, scope_key, remote_hand_id, hero_nick, thread_id,
+                    model, effort, prompt_text, status, answer_md, answered_by,
+                    price_credits, error_text, created_at, updated_at
+                ) VALUES (
+                    'legacy_a1', 's1', 'rh_leg', 'HeroAlpha', 'th_leg',
+                    'neon', 'high', 'Old question', 'done', 'Old answer', 'Булочка',
+                    1, '', 100, 101
+                );",
+            )
+            .unwrap();
+        }
+
+        // 2. Open with v5.0.83 -> columns & indexes auto-migrate without losing legacy rows
+        let store = BulochkaCabinetStore::open_or_create(&path).unwrap();
+        let leg = store.get_cabinet_ask("legacy_a1").unwrap().expect("legacy ask preserved");
+        assert_eq!(leg.eval_key, "");
+        assert_eq!(leg.dedup_key, 0);
+        assert_eq!(leg.room_hand_id, "");
+
+        // 3. Verify ON CONFLICT preserves linkage keys and terminal status when a partial update arrives
+        let ek = compute_global_eval_key(u64::MAX - 9, "TM99887766", "HeroAlpha", "dbA", 1, 10);
+        store
+            .upsert_cabinet_ask(&BulochkaCabinetAskRecord {
+                ask_id: "ask_u1".into(),
+                scope_key: "global_study".into(),
+                remote_hand_id: ek.clone(),
+                eval_key: ek.clone(),
+                dedup_key: u64::MAX - 9,
+                room_hand_id: "#TM99887766".into(),
+                hero_nick: "HeroAlpha".into(),
+                thread_id: "th_shared".into(),
+                model: "neon".into(),
+                effort: "high".into(),
+                prompt_text: "Cbet flop?".into(),
+                status: "done".into(),
+                answer_md: "Check back.".into(),
+                answered_by: "neon".into(),
+                price_credits: 1,
+                error_text: "".into(),
+                created_at: 200,
+                updated_at: 205,
+            })
+            .unwrap();
+        store
+            .upsert_cabinet_ask(&BulochkaCabinetAskRecord {
+                ask_id: "ask_u1".into(),
+                scope_key: "s1".into(),
+                remote_hand_id: "cab_123".into(),
+                eval_key: String::new(),
+                dedup_key: 0,
+                room_hand_id: String::new(),
+                hero_nick: String::new(),
+                thread_id: String::new(),
+                model: "neon".into(),
+                effort: "high".into(),
+                prompt_text: "Cbet flop?".into(),
+                status: "running".into(),
+                answer_md: String::new(),
+                answered_by: String::new(),
+                price_credits: 1,
+                error_text: "stale".into(),
+                created_at: 200,
+                updated_at: 199,
+            })
+            .unwrap();
+        let after_partial = store.get_cabinet_ask("ask_u1").unwrap().unwrap();
+        assert_eq!(after_partial.eval_key, ek);
+        assert_eq!(after_partial.dedup_key, u64::MAX - 9);
+        assert_eq!(after_partial.room_hand_id, "TM99887766");
+        assert_eq!(after_partial.hero_nick, "HeroAlpha");
+        assert_eq!(after_partial.status, "done");
+        assert_eq!(after_partial.answer_md, "Check back.");
+        assert_eq!(after_partial.updated_at, 205);
+
+        // 4. Add an unattributed cloud ask sharing room_hand_id + another hero's ask + error ask
+        store
+            .upsert_cabinet_ask(&BulochkaCabinetAskRecord {
+                ask_id: "ask_cloud_anon".into(),
+                scope_key: "global_study".into(),
+                remote_hand_id: "cloud_999".into(),
+                eval_key: String::new(),
+                dedup_key: 0,
+                room_hand_id: "tm99887766".into(),
+                hero_nick: String::new(),
+                thread_id: "th_cloud".into(),
+                model: "neon".into(),
+                effort: "high".into(),
+                prompt_text: "Cloud follow".into(),
+                status: "done".into(),
+                answer_md: "Cloud answer".into(),
+                answered_by: "neon".into(),
+                price_credits: 1,
+                error_text: "".into(),
+                created_at: 210,
+                updated_at: 211,
+            })
+            .unwrap();
+        store
+            .upsert_cabinet_ask(&BulochkaCabinetAskRecord {
+                ask_id: "ask_villain".into(),
+                scope_key: "global_study".into(),
+                remote_hand_id: "rh_vill".into(),
+                eval_key: "ek_vill".into(),
+                dedup_key: u64::MAX - 9,
+                room_hand_id: "TM99887766".into(),
+                hero_nick: "VillainSeat".into(),
+                thread_id: "th_v".into(),
+                model: "neon".into(),
+                effort: "high".into(),
+                prompt_text: "Villain?".into(),
+                status: "done".into(),
+                answer_md: "Villain only".into(),
+                answered_by: "neon".into(),
+                price_credits: 1,
+                error_text: "".into(),
+                created_at: 220,
+                updated_at: 221,
+            })
+            .unwrap();
+        store
+            .upsert_cabinet_ask(&BulochkaCabinetAskRecord {
+                ask_id: "ask_err_only".into(),
+                scope_key: "global_study".into(),
+                remote_hand_id: "ek_err".into(),
+                eval_key: "ek_err".into(),
+                dedup_key: 777_777,
+                room_hand_id: "RM777777".into(),
+                hero_nick: "HeroAlpha".into(),
+                thread_id: "".into(),
+                model: "neon".into(),
+                effort: "high".into(),
+                prompt_text: "Err".into(),
+                status: "error".into(),
+                answer_md: "".into(),
+                answered_by: "".into(),
+                price_credits: 0,
+                error_text: "timeout".into(),
+                created_at: 230,
+                updated_at: 231,
+            })
+            .unwrap();
+
+        // Cross-view lookup for HeroAlpha with allow_hero_alias=true matches ask_u1 + ask_cloud_anon, EXCLUDES VillainSeat!
+        let found = store
+            .list_asks_for_hand_strict(
+                Some("s1"),
+                Some("nonexistent_local_cab"),
+                Some(&ek),
+                &[u64::MAX - 9],
+                Some("#TM99887766"),
+                Some("heroalpha"),
+                true,
+                &["VillainSeat".to_string()],
+            )
+            .unwrap();
+        let ids: Vec<&str> = found.iter().map(|a| a.ask_id.as_str()).collect();
+        assert_eq!(ids, vec!["ask_u1", "ask_cloud_anon"]);
+
+        // Strict Villain lookup MUST NOT receive ask_cloud_anon (empty hero_nick) or ask_u1!
+        let villain_found = store
+            .list_asks_for_hand_strict(
+                Some("s1"),
+                Some("nonexistent_local_cab"),
+                Some(&ek),
+                &[u64::MAX - 9],
+                Some("#TM99887766"),
+                Some("OtherOpp"),
+                false,
+                &["HeroAlpha".to_string()],
+            )
+            .unwrap();
+        assert!(villain_found.is_empty(), "empty/Hero ask must never leak onto Villain");
+
+        // Thread lookup returns linked ask_u1
+        let thr_hit = store.find_ask_by_thread_id("th_shared").unwrap().unwrap();
+        assert_eq!(thr_hit.ask_id, "ask_u1");
+
+        // Presence excludes status == 'error' and matches valid asks across eval_key / dedup_key / room_hand_id
+        let presence = store.load_ask_presence().unwrap();
+        assert!(presence.matches_hand_strict(None, Some(&ek), &[], None, Some("heroalpha"), true, &[]));
+        assert!(presence.matches_hand_strict(None, None, &[u64::MAX - 9], None, Some("heroalpha"), true, &[]));
+        assert!(presence.matches_hand_strict(None, None, &[], Some("#TM99887766"), Some("heroalpha"), true, &[]));
+        assert!(!presence.matches_hand_strict(None, None, &[], Some("#TM99887766"), Some("OtherOpp"), false, &[]));
+        assert!(!presence.matches_hand(None, Some("ek_err"), &[777_777], Some("RM777777")));
+
+        // Verify find_hand_link_by_room_hand_id against global_hand_evals
+        store
+            .upsert_global_hand_eval(&BulochkaGlobalEvalRecord {
+                eval_key: ek.clone(),
+                dedup_key: u64::MAX - 9,
+                room_hand_id: "TM99887766".into(),
+                room: "GGPoker".into(),
+                hero_nick: "HeroAlpha".into(),
+                position: "BTN".into(),
+                hole_cards: "As Kh".into(),
+                board_cards: "".into(),
+                timestamp_utc: 1000,
+                net_bb: 1.5,
+                source: "evaluate".into(),
+                worst_zone: "ok".into(),
+                primary_topic: "RFI".into(),
+                primary_street: "preflop".into(),
+                hero_dec_index: 0,
+                min_hero_prob: 0.9,
+                reviewed: false,
+                starred: false,
+                payload_json: "{}".into(),
+                raw_text: "raw".into(),
+                source_db_path: "dbA".into(),
+                source_hand_uid: 1,
+                source_hero_pid: 10,
+                updated_at: 1001,
+            })
+            .unwrap();
+        let link = store
+            .find_hand_link_by_room_hand_id("#tm99887766", Some("heroalpha"))
+            .unwrap()
+            .expect("global eval room_hand_id match");
+        assert_eq!(link.0, ek);
+        assert_eq!(link.1, u64::MAX - 9);
     }
 }

@@ -3,6 +3,7 @@ pub mod clubgg;
 pub mod common;
 pub mod ipoker;
 pub mod partypoker;
+pub mod ps_rooms;
 pub mod suprema;
 pub mod winamax;
 pub mod wpn;
@@ -22,6 +23,10 @@ pub fn parsers() -> Vec<Box<dyn RoomParser>> {
         Box::new(wpt::WptParser),
         Box::new(chico::ChicoParser),
         Box::new(partypoker::PartyPokerParser),
+        Box::new(ps_rooms::PPPOKER),
+        Box::new(ps_rooms::POKERDOM),
+        Box::new(ps_rooms::XPOKER),
+        Box::new(ps_rooms::VBET),
         Box::new(suprema::SupremaAndH2n4Parser),
     ]
 }
@@ -414,7 +419,7 @@ Total pot 100 | Rake 0
                 let mut hands = Vec::new();
                 for i in 0..z.len().min(10) {
                     let mut e = z.by_index(i).unwrap();
-                    if !e.name().ends_with(".txt") {
+                    if !e.name().unwrap().ends_with(".txt") {
                         continue;
                     }
                     let mut s = String::new();
@@ -510,7 +515,7 @@ Total pot 100 | Rake 0
                 let mut files_checked = 0usize;
                 for i in 0..archive.len() {
                     let mut entry = archive.by_index(i).unwrap();
-                    if !entry.name().ends_with(".xml") || entry.size() < 200 {
+                    if !entry.name().unwrap().ends_with(".xml") || entry.size() < 200 {
                         continue;
                     }
                     let mut xml = String::new();
@@ -525,7 +530,7 @@ Total pot 100 | Rake 0
                             Err(e) => {
                                 bad += 1;
                                 if errs.len() < 10 {
-                                    errs.push(format!("{} game #{gidx}: {e}", entry.name()));
+                                    errs.push(format!("{} game #{gidx}: {e}", entry.name().unwrap()));
                                 }
                             }
                         }
@@ -600,7 +605,7 @@ Total pot 100 | Rake 0
                 let mut hands = Vec::new();
                 for i in 0..z.len().min(5) {
                     let mut e = z.by_index(i).unwrap();
-                    if !e.name().ends_with(".txt") {
+                    if !e.name().unwrap().ends_with(".txt") {
                         continue;
                     }
                     let mut s = String::new();
@@ -796,7 +801,7 @@ Total pot 100 | Rake 0
                 let mut hands = Vec::new();
                 for i in 0..z.len() {
                     let mut e = z.by_index(i).unwrap();
-                    if !e.name().ends_with(".txt") || e.size() < 200 {
+                    if !e.name().unwrap().ends_with(".txt") || e.size() < 200 {
                         continue;
                     }
                     let mut s = String::new();
@@ -844,6 +849,26 @@ Total pot 100 | Rake 0
             (
                 "PokerStars Hand #1005: Tournament #55, $50 USD Hold'em No Limit - Level I (50/100) - 2026/01/01 10:00:00 UTC\nTable 'SPMA_55 1' 6-max Seat #1 is the button\nSeat 1: A (1000 in chips)\nSeat 2: B (1000 in chips)\nA: posts small blind 50\nB: posts big blind 100\n*** HOLE CARDS ***\nA: folds\nUncalled bet (50) returned to B\nB collected 100 from pot\n*** SUMMARY ***\nTotal pot 100 | Rake 0\n",
                 Room::Suprema,
+            ),
+            (
+                "PokerStars Hand #1006: Tournament #55, $2 USD Hold'em No Limit - Level I (50/100) - 2026/01/01 10:00:00 UTC\nTable 'WPTG_55 1' 6-max Seat #1 is the button\nSeat 1: A (1000 in chips)\nSeat 2: B (1000 in chips)\nA: posts small blind 50\nB: posts big blind 100\n*** HOLE CARDS ***\nA: folds\nUncalled bet (50) returned to B\nB collected 100 from pot\n*** SUMMARY ***\nTotal pot 100 | Rake 0\n",
+                Room::WptGlobal,
+            ),
+            (
+                "PokerStars Hand #1007: Tournament #55, $2 USD Hold'em No Limit - Level I (50/100) - 2026/01/01 10:00:00 UTC\nTable 'PPP_55 0' 8-max Seat #1 is the button\nSeat 1: A (1000 in chips)\nSeat 2: B (1000 in chips)\nA: posts small blind 50\nB: posts big blind 100\n*** HOLE CARDS ***\nA: folds\nUncalled bet (50) returned to B\nB collected 100 from pot\n*** SUMMARY ***\nTotal pot 100 | Rake 0\n",
+                Room::PPPoker,
+            ),
+            (
+                "PokerStars Hand #1008: Tournament #55, $2 USD Hold'em No Limit - Level I (50/100) - 2026/01/01 10:00:00 UTC\nTable 'PDOM_55 0' 8-max Seat #1 is the button\nSeat 1: A (1000 in chips)\nSeat 2: B (1000 in chips)\nA: posts small blind 50\nB: posts big blind 100\n*** HOLE CARDS ***\nA: folds\nUncalled bet (50) returned to B\nB collected 100 from pot\n*** SUMMARY ***\nTotal pot 100 | Rake 0\n",
+                Room::Pokerdom,
+            ),
+            (
+                "PokerStars Hand #1009: Tournament #55, $2 USD Hold'em No Limit - Level I (50/100) - 2026/01/01 10:00:00 UTC\nTable 'XPK_55 0' 8-max Seat #1 is the button\nSeat 1: A (1000 in chips)\nSeat 2: B (1000 in chips)\nA: posts small blind 50\nB: posts big blind 100\n*** HOLE CARDS ***\nA: folds\nUncalled bet (50) returned to B\nB collected 100 from pot\n*** SUMMARY ***\nTotal pot 100 | Rake 0\n",
+                Room::XPoker,
+            ),
+            (
+                "PokerStars Hand #1010: Tournament #55, $2 USD Hold'em No Limit - Level I (50/100) - 2026/01/01 10:00:00 UTC\nTable 'VBET_55 0' 8-max Seat #1 is the button\nSeat 1: A (1000 in chips)\nSeat 2: B (1000 in chips)\nA: posts small blind 50\nB: posts big blind 100\n*** HOLE CARDS ***\nA: folds\nUncalled bet (50) returned to B\nB collected 100 from pot\n*** SUMMARY ***\nTotal pot 100 | Rake 0\n",
+                Room::VBet,
             ),
         ];
         for (i, &(raw, expected)) in cases.iter().enumerate() {
@@ -904,7 +929,7 @@ Total pot 100 | Rake 0
                 let mut bad = 0usize;
                 for i in 0..z.len() {
                     let entry = z.by_index(i).unwrap();
-                    if !entry.name().ends_with(".xml") || entry.size() < 200 {
+                    if !entry.name().unwrap().ends_with(".xml") || entry.size() < 200 {
                         continue;
                     }
                     crate::archive::split_hands_stream(entry, |raw_hand| {
@@ -1136,7 +1161,7 @@ Seat 8: 40874063 (button) folded before Flop
   <round no="1">
     <cards type="Pocket" player="Hero">Ah Kh</cards>
     <action no="3" player="Hero" type="23" sum="€10"/>
-    <action no="4" player="Villain" type="3" sum="€10"/>
+    <action no="4" player="Villain" type="3" sum="€9"/>
   </round>
   <round no="2"><cards type="Flop">2c 7d 9h</cards></round>
   <round no="3"><cards type="Turn">Jc</cards></round>
@@ -1174,10 +1199,14 @@ Seat 2: Villain (big blind) folded on the pre-flop
         // 3) iPoker XML with <currency>Chips</currency> + <tournamentcurrency>EUR</tournamentcurrency> resolves EUR buy-in
         let ipoker_tcur = ipoker_no_win
             .replace("<gametype>Holdem NL €0.50/€1</gametype>", "<tournamentcode>7788</tournamentcode>\n  <tournamentname>Daily Deepstack</tournamentname>\n  <buyin>10+1</buyin>\n  <currency>Chips</currency>\n  <tournamentcurrency>EUR</tournamentcurrency>\n  <gametype>Holdem NL</gametype>")
-            .replace("win=\"€0\" bet=\"€10\"", "win=\"0\" bet=\"10\"")
+            .replace("<smallblind>€0.50</smallblind>", "<smallblind>50</smallblind>")
+            .replace("<bigblind>€1</bigblind>", "<bigblind>100</bigblind>")
+            .replace("chips=\"€100\"", "chips=\"10000\"")
+            .replace("win=\"€0\" bet=\"€10\"", "win=\"0\" bet=\"1000\"")
             .replace("sum=\"€0.50\"", "sum=\"50\"")
             .replace("sum=\"€1\"", "sum=\"100\"")
-            .replace("sum=\"€10\"", "sum=\"1000\"");
+            .replace("sum=\"€10\"", "sum=\"1000\"")
+            .replace("sum=\"€9\"", "sum=\"900\"");
         let parsed_tcur = ipoker::parse_xml_session(&ipoker_tcur);
         assert_eq!(parsed_tcur.len(), 1);
         let raw_tcur = parsed_tcur.into_iter().next().unwrap().expect("parse ipoker tournamentcurrency");

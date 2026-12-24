@@ -7,6 +7,8 @@
 //! returning a handle return `NULL`.
 
 mod ingest;
+#[cfg(feature = "desktop-server")]
+mod desktop_host;
 #[cfg(test)]
 mod regress_player_id;
 
@@ -24,12 +26,12 @@ use pd_h2n::{
     sanitize_imported_popup, scan_h2n3_config, strip_nul, CompiledPopupBundle, ImportedPopup,
 };
 use pd_model::{
-    ActionKind, Card, Currency, EventV2Rec, GameFormat, GameType, HandRec, PlayerHandRec, Position,
-    Room, Street, UNIT_SCALE,
+    hand_flags, ActionKind, Card, Currency, EventV2Rec, GameFormat, GameType, HandRec,
+    PlayerHandRec, Position, Room, Street, UNIT_SCALE,
 };
 use pd_stats::{
-    build_plain_stat_from_spec, compile_custom_stat_spec_into_registry_with_group,
-    compile_custom_stats_two_pass_with_groups, compute_cell_distribution_cancellable,
+    build_plain_stat_from_spec, canonical_table_position, canonical_table_position_parts,
+    compile_custom_stat_spec_into_registry_with_group, compile_custom_stats_two_pass_with_groups, compute_cell_distribution_cancellable,
     compute_cell_distribution_with_hands_cancellable, core_builtin_pack, default_registry,
     is_core_builtin_stat_id, portrait_cubes_pack, query_stat_hands_cancellable,
     query_stat_hands_with_minus_set_cancellable, CellDistributionRequest, CustomStatStoredSpec,
@@ -40,12 +42,15 @@ use pd_stats::{
 use pd_storage::{default_global_config_path, AliasRecord, CustomStatRecord, Database, GlobalConfigStore};
 use serde_json::Value;
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ffi::{c_char, c_void, CStr, CString};
+use std::mem::ManuallyDrop;
+use std::ops::{Deref, DerefMut};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::ptr;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::Instant;
 
 pub const PD_ABI_VERSION: u32 = 1;
@@ -120,9 +125,92 @@ fn ffi_guard_void<F: FnOnce()>(fn_name: &str, f: F) {
     }
 }
 
-/// Opaque C handle wrapping a thread-safe `RwLock<pd_storage::Database>`.
+/// Opaque C handle type representing an entry in the open-handle registry.
+/// Never dereferenced: callers only pass the opaque token back into FFI functions.
 pub struct PdDbHandle {
-    db: RwLock<Database>,
+    _opaque: u8,
+}
+
+#[derive(Default)]
+struct HandleOps {
+    active_ops: usize,
+    closing: bool,
+}
+
+struct PdDbState {
+    db: RwLock<Option<Database>>,
+    active_scans: AtomicUsize,
+    ops: Mutex<HandleOps>,
+    ops_cond: Condvar,
+}
+
+static NEXT_HANDLE_ID: AtomicUsize = AtomicUsize::new(1);
+static OPEN_HANDLES: OnceLock<RwLock<HashMap<usize, Arc<PdDbState>>>> = OnceLock::new();
+
+fn open_handles() -> &'static RwLock<HashMap<usize, Arc<PdDbState>>> {
+    OPEN_HANDLES.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+struct OpGuard {
+    state: Arc<PdDbState>,
+}
+
+impl Drop for OpGuard {
+    fn drop(&mut self) {
+        let mut ops = self
+            .state
+            .ops
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        ops.active_ops = ops.active_ops.saturating_sub(1);
+        if ops.active_ops == 0 {
+            self.state.ops_cond.notify_all();
+        }
+    }
+}
+
+fn acquire_op(db: *mut PdDbHandle, fn_name: &str) -> Result<OpGuard, String> {
+    if db.is_null() {
+        return Err(format!("{fn_name}: null db handle"));
+    }
+    let key = db as usize;
+    let map = open_handles()
+        .read()
+        .map_err(|_| format!("{fn_name}: open-handle registry poisoned"))?;
+    let state = map
+        .get(&key)
+        .cloned()
+        .ok_or_else(|| format!("{fn_name}: database handle is closed or invalid"))?;
+    let mut ops = state
+        .ops
+        .lock()
+        .map_err(|_| format!("{fn_name}: handle state mutex poisoned"))?;
+    if ops.closing {
+        return Err(format!("{fn_name}: database handle is closing or closed"));
+    }
+    ops.active_ops = ops
+        .active_ops
+        .checked_add(1)
+        .ok_or_else(|| format!("{fn_name}: active op count overflow"))?;
+    drop(ops);
+    drop(map);
+    Ok(OpGuard { state })
+}
+
+struct ScanGuard {
+    _op: OpGuard,
+}
+
+impl Drop for ScanGuard {
+    fn drop(&mut self) {
+        self._op.state.active_scans.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn enter_scan(db: *mut PdDbHandle, fn_name: &str) -> Result<ScanGuard, String> {
+    let op = acquire_op(db, fn_name)?;
+    op.state.active_scans.fetch_add(1, Ordering::AcqRel);
+    Ok(ScanGuard { _op: op })
 }
 
 /// Opaque cooperative cancellation token shared safely across threads.
@@ -130,34 +218,104 @@ pub struct PdCancelToken {
     flag: Arc<AtomicBool>,
 }
 
-fn read_db<'a>(
-    db: *mut PdDbHandle,
-    fn_name: &str,
-) -> Result<std::sync::RwLockReadGuard<'a, Database>, String> {
-    let Some(handle) = (unsafe { db.as_ref() }) else {
-        return Err(format!("{fn_name}: null db handle"));
-    };
-    handle
-        .db
-        .read()
-        .map_err(|_| format!("{fn_name}: database RwLock poisoned"))
+struct DbReadGuard {
+    guard: ManuallyDrop<std::sync::RwLockReadGuard<'static, Option<Database>>>,
+    _op: OpGuard,
 }
 
-fn write_db<'a>(
-    db: *mut PdDbHandle,
-    fn_name: &str,
-) -> Result<std::sync::RwLockWriteGuard<'a, Database>, String> {
-    let Some(handle) = (unsafe { db.as_ref() }) else {
-        return Err(format!("{fn_name}: null db handle"));
-    };
-    handle
+impl Deref for DbReadGuard {
+    type Target = Database;
+    fn deref(&self) -> &Self::Target {
+        self.guard.as_ref().expect("open db")
+    }
+}
+
+impl Drop for DbReadGuard {
+    fn drop(&mut self) {
+        // SAFETY: `guard` borrows `_op.state.db`; drop `guard` before `_op`.
+        unsafe { ManuallyDrop::drop(&mut self.guard) };
+    }
+}
+
+struct DbWriteGuard {
+    guard: ManuallyDrop<std::sync::RwLockWriteGuard<'static, Option<Database>>>,
+    _op: OpGuard,
+}
+
+impl Deref for DbWriteGuard {
+    type Target = Database;
+    fn deref(&self) -> &Self::Target {
+        self.guard.as_ref().expect("open db")
+    }
+}
+
+impl DerefMut for DbWriteGuard {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.guard.as_mut().expect("open db")
+    }
+}
+
+impl Drop for DbWriteGuard {
+    fn drop(&mut self) {
+        // SAFETY: `guard` borrows `_op.state.db`; drop `guard` before `_op`.
+        unsafe { ManuallyDrop::drop(&mut self.guard) };
+    }
+}
+
+fn read_db(db: *mut PdDbHandle, fn_name: &str) -> Result<DbReadGuard, String> {
+    let op = acquire_op(db, fn_name)?;
+    let lock_guard = op
+        .state
+        .db
+        .read()
+        .map_err(|_| format!("{fn_name}: database RwLock poisoned"))?;
+    if lock_guard.is_none() {
+        return Err(format!("{fn_name}: database handle is closed"));
+    }
+    // SAFETY: `DbReadGuard` retains `op` owning `Arc<PdDbState>` on heap and drops `guard` before `_op`.
+    let static_guard: std::sync::RwLockReadGuard<'static, Option<Database>> =
+        unsafe { std::mem::transmute(lock_guard) };
+    Ok(DbReadGuard {
+        guard: ManuallyDrop::new(static_guard),
+        _op: op,
+    })
+}
+
+fn write_db(db: *mut PdDbHandle, fn_name: &str) -> Result<DbWriteGuard, String> {
+    let op = acquire_op(db, fn_name)?;
+    if op.state.active_scans.load(Ordering::Acquire) > 0 {
+        return Err(format!(
+            "{fn_name}: database handle has active streaming scan callback(s); finish scan before writing"
+        ));
+    }
+    let lock_guard = op
+        .state
         .db
         .write()
-        .map_err(|_| format!("{fn_name}: database RwLock poisoned"))
+        .map_err(|_| format!("{fn_name}: database RwLock poisoned"))?;
+    if lock_guard.is_none() {
+        return Err(format!("{fn_name}: database handle is closed"));
+    }
+    // SAFETY: `DbWriteGuard` retains `op` owning `Arc<PdDbState>` on heap and drops `guard` before `_op`.
+    let static_guard: std::sync::RwLockWriteGuard<'static, Option<Database>> =
+        unsafe { std::mem::transmute(lock_guard) };
+    Ok(DbWriteGuard {
+        guard: ManuallyDrop::new(static_guard),
+        _op: op,
+    })
 }
 
 fn cancel_flag_from_ptr(tok: *const PdCancelToken) -> Option<Arc<AtomicBool>> {
     unsafe { tok.as_ref() }.map(|t| Arc::clone(&t.flag))
+}
+
+#[inline]
+fn apply_overlay_and_redact_pending_ev(db: &Database, rec: &mut PlayerHandRec, ev_pending: bool) {
+    db.apply_card_overlay(rec);
+    if ev_pending {
+        rec.ev_net_units = pd_model::EV_NET_UNITS_PENDING;
+        rec.preflop_flags |= pd_model::pf_flags::EV_PENDING;
+    }
 }
 
 /// Zero-copy `#[repr(C)]` item delivered in batches to [`pd_iter_player_hands`] callbacks.
@@ -287,6 +445,10 @@ fn parse_room_str(s: &str) -> Option<Room> {
         "suprema" => Some(Room::Suprema),
         "clawpoker" | "claw" => Some(Room::ClawPoker),
         "party" | "partypoker" | "bwin" => Some(Room::PartyPoker),
+        "pppoker" | "ppp" => Some(Room::PPPoker),
+        "pokerdom" | "pdom" => Some(Room::Pokerdom),
+        "xpoker" | "x-poker" | "xpk" => Some(Room::XPoker),
+        "vbet" => Some(Room::VBet),
         _ => None,
     }
 }
@@ -347,84 +509,367 @@ fn lookup_alias_global_or_db(
 }
 
 fn resolve_subject_from_val(db: &Database, obj: &Value) -> Result<Subject, String> {
+    let parse_strict_room = |v: &Value| -> Result<Room, String> {
+        let s = v
+            .as_str()
+            .ok_or_else(|| "invalid room: expected string".to_string())?;
+        parse_room_str(s).ok_or_else(|| format!("unknown room: '{s}'"))
+    };
+    let has_nn = |map: &serde_json::Map<String, Value>, k: &str| {
+        map.get(k).is_some_and(|v| !v.is_null())
+    };
+    let validate_player_id_room = |pid: u64, room_v: Option<&Value>| -> Result<Subject, String> {
+        if let Some(rv) = room_v {
+            let expected_room = parse_strict_room(rv)?;
+            let actual_room = if let Some((r, _)) = db.player_name(pid) {
+                Some(r)
+            } else {
+                db.get_player(pid)
+                    .map_err(|e| e.to_string())?
+                    .map(|p| Room::from_u8(p.room_id))
+            };
+            let Some(actual) = actual_room else {
+                return Err(format!(
+                    "player_id={pid} not found for room '{expected_room:?}'"
+                ));
+            };
+            if actual != expected_room {
+                return Err(format!(
+                    "player_id={pid} belongs to room '{actual:?}', not requested room '{expected_room:?}'"
+                ));
+            }
+        }
+        Ok(Subject::player(pid))
+    };
+
+    if let Some(top_map) = obj.as_object() {
+        let mut present: Vec<&str> = Vec::new();
+        for k in [
+            "subject",
+            "player_id",
+            "alias_name",
+            "alias_id",
+            "cohort_name",
+            "player_name",
+        ] {
+            if has_nn(top_map, k) {
+                present.push(k);
+            }
+        }
+        if present.len() > 1 {
+            return Err(format!(
+                "conflicting subject selectors: {}",
+                present.join(", ")
+            ));
+        }
+        if has_nn(top_map, "room") {
+            let allow_room = if present.is_empty() {
+                true
+            } else if present == ["player_name"] || present == ["player_id"] {
+                true
+            } else if present == ["subject"] {
+                top_map
+                    .get("subject")
+                    .and_then(|v| v.as_object())
+                    .and_then(|m| m.get("kind"))
+                    .and_then(|k| k.as_str())
+                    .is_some_and(|k| k.trim().eq_ignore_ascii_case("player"))
+            } else {
+                false
+            };
+            if !allow_room {
+                return Err(format!(
+                    "conflicting selector: room cannot be combined with {}",
+                    present.join(", ")
+                ));
+            }
+        }
+    }
+
     if let Some(sub_val) = obj.get("subject").filter(|v| !v.is_null()) {
         if let Some(sub_obj) = sub_val.as_object() {
-            let is_alias = sub_obj
-                .get("kind")
-                .and_then(|v| v.as_str())
-                .is_some_and(|k| k.trim().eq_ignore_ascii_case("alias"));
-            if is_alias {
-                let sub_name = sub_obj
-                    .get("alias_name")
-                    .or_else(|| sub_obj.get("name"))
-                    .and_then(|v| v.as_str())
+            if let Some(kind_val) = sub_obj.get("kind") {
+                let kind = kind_val
+                    .as_str()
                     .map(str::trim)
-                    .filter(|s| !s.is_empty());
-                let sub_id = sub_obj.get("alias_id").and_then(|v| v.as_i64());
-                if sub_name.is_some() || sub_id.is_some() {
-                    let (rec, _) = lookup_alias_global_or_db(db, obj, sub_name, sub_id)?
-                        .ok_or_else(|| {
-                            if let Some(n) = sub_name {
-                                format!("alias not found: '{n}'")
-                            } else {
-                                format!("alias not found: id={}", sub_id.unwrap_or_default())
+                    .map(str::to_ascii_lowercase)
+                    .ok_or_else(|| "invalid subject.kind: expected string".to_string())?;
+                return match kind.as_str() {
+                    "all" => {
+                        for k in [
+                            "player_id",
+                            "player_name",
+                            "name",
+                            "alias_name",
+                            "alias_id",
+                            "cohort_name",
+                            "room",
+                        ] {
+                            if has_nn(sub_obj, k) {
+                                return Err(format!(
+                                    "conflicting selector in subject.kind='all': unexpected {k}"
+                                ));
                             }
-                        })?;
-                    return Subject::from_alias_record(db, &rec).map_err(|e| e.to_string());
-                }
+                        }
+                        Ok(Subject::AllPlayers)
+                    }
+                    "alias" => {
+                        for k in ["player_id", "player_name", "cohort_name", "room"] {
+                            if has_nn(sub_obj, k) {
+                                return Err(format!(
+                                    "conflicting selector in subject.kind='alias': unexpected {k}"
+                                ));
+                            }
+                        }
+                        let raw_name = sub_obj.get("alias_name").or_else(|| sub_obj.get("name"));
+                        let sub_name = match raw_name.filter(|v| !v.is_null()) {
+                            Some(v) => {
+                                let s = v.as_str().map(str::trim).ok_or_else(|| {
+                                    "invalid subject.alias_name: expected string".to_string()
+                                })?;
+                                if s.is_empty() {
+                                    return Err("alias_name cannot be empty".to_string());
+                                }
+                                Some(s)
+                            }
+                            None => None,
+                        };
+                        let sub_id = match sub_obj.get("alias_id").filter(|v| !v.is_null()) {
+                            Some(v) => Some(v.as_i64().ok_or_else(|| {
+                                format!("invalid subject.alias_id: {v} (expected 64-bit signed integer)")
+                            })?),
+                            None => None,
+                        };
+                        if sub_name.is_some() && sub_id.is_some() {
+                            return Err(
+                                "conflicting selectors in subject.kind='alias': provide alias_name or alias_id, not both"
+                                    .to_string(),
+                            );
+                        }
+                        if sub_name.is_none() && sub_id.is_none() {
+                            return Err("subject.kind='alias' requires alias_name or alias_id".to_string());
+                        }
+                        let (rec, _) = lookup_alias_global_or_db(db, obj, sub_name, sub_id)?
+                            .ok_or_else(|| {
+                                if let Some(n) = sub_name {
+                                    format!("alias not found: '{n}'")
+                                } else {
+                                    format!("alias not found: id={}", sub_id.unwrap_or_default())
+                                }
+                            })?;
+                        Subject::from_alias_record(db, &rec).map_err(|e| e.to_string())
+                    }
+                    "player" => {
+                        for k in ["alias_name", "alias_id", "cohort_name"] {
+                            if has_nn(sub_obj, k) {
+                                return Err(format!(
+                                    "conflicting selector in subject.kind='player': unexpected {k}"
+                                ));
+                            }
+                        }
+                        let sub_room = sub_obj.get("room").filter(|v| !v.is_null());
+                        let top_room = obj.get("room").filter(|v| !v.is_null());
+                        let effective_room = match (sub_room, top_room) {
+                            (Some(sr), Some(tr)) => {
+                                let r1 = parse_strict_room(sr)?;
+                                let r2 = parse_strict_room(tr)?;
+                                if r1 != r2 {
+                                    return Err(format!(
+                                        "conflicting rooms in player selector: subject.room='{r1:?}' vs room='{r2:?}'"
+                                    ));
+                                }
+                                Some(sr)
+                            }
+                            (Some(sr), None) => Some(sr),
+                            (None, Some(tr)) => Some(tr),
+                            (None, None) => None,
+                        };
+                        let has_sub_name =
+                            has_nn(sub_obj, "player_name") || has_nn(sub_obj, "name");
+                        if let Some(pv) = sub_obj.get("player_id").filter(|v| !v.is_null()) {
+                            if has_sub_name {
+                                return Err(
+                                    "conflicting selectors in subject.kind='player': provide player_id or player_name, not both"
+                                        .to_string(),
+                                );
+                            }
+                            let pid = pv.as_u64().ok_or_else(|| {
+                                format!("invalid subject.player_id: {pv} (expected non-negative integer)")
+                            })?;
+                            return validate_player_id_room(pid, effective_room);
+                        }
+                        let pn_opt = sub_obj.get("player_name").filter(|v| !v.is_null());
+                        let alt_n_opt = sub_obj.get("name").filter(|v| !v.is_null());
+                        if let (Some(pn_v), Some(alt_v)) = (pn_opt, alt_n_opt) {
+                            let conflict = match (pn_v.as_str(), alt_v.as_str()) {
+                                (Some(a), Some(b)) => !a.trim().eq_ignore_ascii_case(b.trim()),
+                                _ => pn_v != alt_v,
+                            };
+                            if conflict {
+                                return Err(
+                                    "conflicting selectors in subject.kind='player': player_name and name differ"
+                                        .to_string(),
+                                );
+                            }
+                        }
+                        let mut merged = serde_json::Map::new();
+                        if let Some(n) = pn_opt.or(alt_n_opt) {
+                            merged.insert("player_name".into(), n.clone());
+                        }
+                        if let Some(r) = effective_room {
+                            merged.insert("room".into(), r.clone());
+                        }
+                        if merged.contains_key("player_name") {
+                            return resolve_subject_from_val(db, &Value::Object(merged));
+                        }
+                        Err("subject.kind='player' requires player_id or player_name".to_string())
+                    }
+                    "cohort" => {
+                        for k in ["player_id", "player_name", "alias_name", "alias_id", "room"] {
+                            if has_nn(sub_obj, k) {
+                                return Err(format!(
+                                    "conflicting selector in subject.kind='cohort': unexpected {k}"
+                                ));
+                            }
+                        }
+                        let coh = sub_obj
+                            .get("cohort_name")
+                            .or_else(|| sub_obj.get("name"))
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .ok_or_else(|| "subject.kind='cohort' requires non-empty cohort_name".to_string())?;
+                        let rec = db
+                            .get_cohort_by_name(coh)
+                            .map_err(|e| e.to_string())?
+                            .ok_or_else(|| format!("cohort not found: '{coh}'"))?;
+                        Subject::from_cohort_record(&rec).map_err(|e| e.to_string())
+                    }
+                    "room" => {
+                        for k in [
+                            "player_id",
+                            "player_name",
+                            "name",
+                            "alias_name",
+                            "alias_id",
+                            "cohort_name",
+                        ] {
+                            if has_nn(sub_obj, k) {
+                                return Err(format!(
+                                    "conflicting selector in subject.kind='room': unexpected {k}"
+                                ));
+                            }
+                        }
+                        let rv = sub_obj
+                            .get("room")
+                            .filter(|v| !v.is_null())
+                            .ok_or_else(|| "subject.kind='room' requires room".to_string())?;
+                        Ok(Subject::RoomFilter(vec![parse_strict_room(rv)?]))
+                    }
+                    other => Err(format!("unknown subject.kind: '{other}'")),
+                };
             }
         }
         return serde_json::from_value(sub_val.clone())
             .map_err(|e| format!("invalid subject JSON: {e}"));
     }
+
     if let Some(pv) = obj.get("player_id").filter(|v| !v.is_null()) {
         let pid = pv
             .as_u64()
             .ok_or_else(|| format!("invalid player_id: {pv} (expected a non-negative integer)"))?;
-        return Ok(Subject::player(pid));
+        return validate_player_id_room(pid, obj.get("room").filter(|v| !v.is_null()));
     }
-    if let Some(alias) = obj
-        .get("alias_name")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+    if let Some(av) = obj.get("alias_name").filter(|v| !v.is_null()) {
+        let alias = av
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "invalid alias_name: expected non-empty string".to_string())?;
         let (rec, _) = lookup_alias_global_or_db(db, obj, Some(alias), None)?
             .ok_or_else(|| format!("alias not found: '{alias}'"))?;
         return Subject::from_alias_record(db, &rec).map_err(|e| e.to_string());
     }
-    if let Some(aid) = obj.get("alias_id").and_then(|v| v.as_i64()) {
+    if let Some(aiv) = obj.get("alias_id").filter(|v| !v.is_null()) {
+        let aid = aiv.as_i64().ok_or_else(|| {
+            format!("invalid alias_id: {aiv} (expected a 64-bit signed integer)")
+        })?;
         let (rec, _) = lookup_alias_global_or_db(db, obj, None, Some(aid))?
             .ok_or_else(|| format!("alias not found: id={aid}"))?;
         return Subject::from_alias_record(db, &rec).map_err(|e| e.to_string());
     }
-    if let Some(coh) = obj.get("cohort_name").and_then(|v| v.as_str()) {
+    if let Some(cv) = obj.get("cohort_name").filter(|v| !v.is_null()) {
+        let coh = cv
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "invalid cohort_name: expected non-empty string".to_string())?;
         let rec = db
             .get_cohort_by_name(coh)
             .map_err(|e| e.to_string())?
             .ok_or_else(|| format!("cohort not found: '{coh}'"))?;
         return Subject::from_cohort_record(&rec).map_err(|e| e.to_string());
     }
-    if let Some(name) = obj.get("player_name").and_then(|v| v.as_str()) {
-        let room_opt = obj
-            .get("room")
-            .and_then(|v| v.as_str())
-            .and_then(parse_room_str);
+    if let Some(pnv) = obj.get("player_name").filter(|v| !v.is_null()) {
+        let name = pnv
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "invalid player_name: expected non-empty string".to_string())?;
+        let room_opt = match obj.get("room").filter(|v| !v.is_null()) {
+            Some(rv) => Some(parse_strict_room(rv)?),
+            None => None,
+        };
         if let Some(r) = room_opt {
-            if let Some(pid) = db.resolve_player_id(r, name).map_err(|e| e.to_string())? {
-                return Ok(Subject::player(pid));
-            }
+            let in_room: Vec<_> = db
+                .resolve_players_by_exact_name(name)
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .filter(|(_, rid, _)| *rid == r as u8)
+                .collect();
+            return match in_room.len() {
+                0 => Err(format!("player not found in room {}: '{name}'", r.as_str())),
+                1 => Ok(Subject::player(in_room[0].0)),
+                n => {
+                    let ids: Vec<String> = in_room
+                        .iter()
+                        .take(5)
+                        .map(|(pid, _, stored)| format!("{stored} (id={pid})"))
+                        .collect();
+                    let suffix = if n > 5 { ", ..." } else { "" };
+                    Err(format!(
+                        "ambiguous player_name '{name}' matched {n} players in room {} ({}{suffix}); specify player_id",
+                        r.as_str(),
+                        ids.join(", ")
+                    ))
+                }
+            };
         }
         let matches = db
-            .list_players(room_opt, Some(name), 50, 0)
+            .resolve_players_by_exact_name(name)
             .map_err(|e| e.to_string())?;
-        if let Some(exact) = matches
-            .iter()
-            .find(|p| p.name.eq_ignore_ascii_case(name))
-        {
-            return Ok(Subject::player(exact.player_id));
-        }
-        return Err(format!("player not found: '{name}'"));
+        return match matches.len() {
+            0 => Err(format!("player not found: '{name}'")),
+            1 => Ok(Subject::player(matches[0].0)),
+            n => {
+                let desc: Vec<String> = matches
+                    .iter()
+                    .take(5)
+                    .map(|(pid, rid, stored)| {
+                        let rname = Room::from_u8(*rid).as_str();
+                        format!("{stored} ({rname}, id={pid})")
+                    })
+                    .collect();
+                let suffix = if n > 5 { ", ..." } else { "" };
+                Err(format!(
+                    "ambiguous player_name '{name}' matched {n} players ({}{suffix}); specify room or player_id",
+                    desc.join(", ")
+                ))
+            }
+        };
+    }
+    if let Some(rv) = obj.get("room").filter(|v| !v.is_null()) {
+        return Ok(Subject::RoomFilter(vec![parse_strict_room(rv)?]));
     }
     Ok(Subject::AllPlayers)
 }
@@ -440,11 +885,14 @@ fn parse_optional_query(obj: &Value) -> Result<QueryFilter, String> {
     }
 }
 
-fn parse_hand_set_str(s: &str) -> HandSet {
+fn parse_hand_set_str(s: &str) -> Result<HandSet, String> {
     match s.trim().to_ascii_lowercase().as_str() {
-        "miss" => HandSet::Miss,
-        "opp" | "opportunity" => HandSet::Opportunity,
-        _ => HandSet::Action,
+        "action" => Ok(HandSet::Action),
+        "miss" => Ok(HandSet::Miss),
+        "opp" | "opportunity" => Ok(HandSet::Opportunity),
+        other => Err(format!(
+            "invalid hand_set '{other}': expected 'action', 'miss', or 'opp'"
+        )),
     }
 }
 
@@ -543,7 +991,30 @@ pub extern "C" fn pd_open_db(path: *const c_char, read_only: i32) -> *mut PdDbHa
             Database::open_or_create(path_str)
         };
         match res {
-            Ok(db) => Box::into_raw(Box::new(PdDbHandle { db: RwLock::new(db) })),
+            Ok(db) => {
+                let state = Arc::new(PdDbState {
+                    db: RwLock::new(Some(db)),
+                    active_scans: AtomicUsize::new(0),
+                    ops: Mutex::new(HandleOps::default()),
+                    ops_cond: Condvar::new(),
+                });
+                let key = loop {
+                    let raw = NEXT_HANDLE_ID.fetch_add(1, Ordering::Relaxed).wrapping_shl(3);
+                    if raw != 0 {
+                        break raw;
+                    }
+                };
+                match open_handles().write() {
+                    Ok(mut map) => {
+                        map.insert(key, state);
+                        key as *mut PdDbHandle
+                    }
+                    Err(_) => {
+                        set_last_error("pd_open_db failed: open-handle registry poisoned");
+                        ptr::null_mut()
+                    }
+                }
+            }
             Err(e) => {
                 set_last_error(format!("pd_open_db failed for '{path_str}': {e}"));
                 ptr::null_mut()
@@ -552,17 +1023,72 @@ pub extern "C" fn pd_open_db(path: *const c_char, read_only: i32) -> *mut PdDbHa
     })
 }
 
-/// Close a `.pddb` handle and release all `mmap` and SQLite resources. Safe to call with `NULL`.
+/// Close a `.pddb` handle, waiting deterministically for in-flight ops (except active streaming
+/// scan callbacks, which refuse close cleanly to avoid same-thread deadlock), and release all
+/// `mmap` and SQLite resources. Safe to call with `NULL` or an already-closed handle.
 #[unsafe(no_mangle)]
 pub extern "C" fn pd_close_db(db: *mut PdDbHandle) {
     ffi_guard_void("pd_close_db", || {
-        if !db.is_null() {
-            // SAFETY: Allocated via `Box::into_raw` in `pd_open_db`.
-            unsafe {
-                let _ = Box::from_raw(db);
-            }
+        clear_last_error();
+        if db.is_null() {
+            return;
         }
+        let key = db as usize;
+        let state = {
+            let mut map = match open_handles().write() {
+                Ok(m) => m,
+                Err(_) => {
+                    set_last_error("pd_close_db failed: open-handle registry poisoned");
+                    return;
+                }
+            };
+            let Some(state) = map.get(&key).cloned() else {
+                return;
+            };
+            let mut ops = state
+                .ops
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if state.active_scans.load(Ordering::Acquire) > 0 {
+                set_last_error(
+                    "pd_close_db refused: database handle has active streaming scan callback(s)",
+                );
+                return;
+            }
+            if ops.closing {
+                return;
+            }
+            ops.closing = true;
+            map.remove(&key);
+            drop(ops);
+            state
+        };
+        {
+            let ops = state
+                .ops
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let _drained = state
+                .ops_cond
+                .wait_while(ops, |o| o.active_ops > 0)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+        if let Ok(mut g) = state.db.write() {
+            let _ = g.take();
+        }
+        drop(state);
     });
+}
+
+/// Convert raw physical seat `Position` into canonical table position (`EP1`/`EP2`/`MP`/`LJ`/`HJ`/`CO`/`BTN`/`SB`/`BB`).
+#[unsafe(no_mangle)]
+pub extern "C" fn pd_canonical_position(
+    raw_position: u8,
+    n_players: u8,
+    preflop_flags: u64,
+    hand_flags: u32,
+) -> u8 {
+    canonical_table_position_parts(raw_position, n_players, hand_flags, preflop_flags)
 }
 
 /// Return struct sizes in bytes (`HandRec`, `PlayerHandRec`, `EventV2Rec`, `PdPlayerHandBatchItem`)
@@ -578,6 +1104,8 @@ pub extern "C" fn pd_struct_sizes_json() -> *mut c_char {
             "batch_item": std::mem::size_of::<PdPlayerHandBatchItem>(),
             "hand_batch_item": std::mem::size_of::<PdHandBatchItem>(),
             "hand_batch_item_v2": std::mem::size_of::<PdHandBatchItemV2>(),
+            "ev_net_units_pending": pd_model::EV_NET_UNITS_PENDING,
+            "pf_flag_ev_pending": pd_model::pf_flags::EV_PENDING,
         }))
     })
 }
@@ -594,14 +1122,36 @@ pub extern "C" fn pd_db_summary_json(db: *mut PdDbHandle) -> *mut c_char {
             Err(e) => return err_json(e),
         };
         match db_guard.stats_summary() {
-            Ok(summary) => ok_value(serde_json::json!({
-                "ok": true,
-                "summary": summary,
-                "db_snapshot_sig": db_guard.db_snapshot_sig(),
-                "read_only": db_guard.is_read_only(),
-            })),
+            Ok(summary) => {
+                let ev_pending = db_guard.has_ev_overlay_backfill_pending();
+                ok_value(serde_json::json!({
+                    "ok": true,
+                    "summary": summary,
+                    "db_snapshot_sig": db_guard.db_snapshot_sig(),
+                    "read_only": db_guard.is_read_only(),
+                    "ev_overlay_backfill_pending": ev_pending,
+                    "ev_pending": ev_pending,
+                    "summary_dirty": db_guard.is_summary_dirty(),
+                }))
+            }
             Err(e) => err_json(format!("stats_summary failed: {e}")),
         }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pd_db_identity_json(db: *mut PdDbHandle) -> *mut c_char {
+    ffi_guard_json("pd_db_identity_json", || {
+        let db_guard = match read_db(db, "pd_db_identity_json") {
+            Ok(g) => g,
+            Err(e) => return err_json(e),
+        };
+        ok_value(serde_json::json!({
+            "ok": true,
+            "db_uuid": db_guard.db_uuid(),
+            "db_snapshot_sig": db_guard.db_snapshot_sig(),
+            "read_only": db_guard.is_read_only(),
+        }))
     })
 }
 
@@ -623,23 +1173,27 @@ pub extern "C" fn pd_list_players_json(
         } else {
             None
         };
-        let q = cstr_to_str(query).filter(|s| !s.is_empty());
+        let q = match cstr_to_opt_str(query, "query") {
+            Ok(v) => v.filter(|s| !s.is_empty()),
+            Err(e) => return err_json(format!("pd_list_players_json: {e}")),
+        };
         let lim = if limit == 0 { 100 } else { limit as usize };
         match db_guard.list_players(room_filter, q, lim, offset as usize) {
             Ok(list) => {
-                let players: Vec<Value> = list
-                    .into_iter()
-                    .map(|p| {
-                        let hands = db_guard.player_hand_count(p.player_id);
-                        serde_json::json!({
-                            "player_id": p.player_id,
-                            "room_id": p.room_id,
-                            "room": Room::from_u8(p.room_id).as_str(),
-                            "name": p.name,
-                            "hands": hands,
-                        })
-                    })
-                    .collect();
+                let mut players: Vec<Value> = Vec::with_capacity(list.len());
+                for p in list {
+                    let hands = match db_guard.try_player_hand_count(p.player_id) {
+                        Ok(h) => h,
+                        Err(e) => return err_json(format!("player_hand_count failed: {e}")),
+                    };
+                    players.push(serde_json::json!({
+                        "player_id": p.player_id,
+                        "room_id": p.room_id,
+                        "room": Room::from_u8(p.room_id).as_str(),
+                        "name": p.name,
+                        "hands": hands,
+                    }));
+                }
                 ok_value(serde_json::json!({
                     "ok": true,
                     "count": players.len(),
@@ -765,6 +1319,46 @@ pub extern "C" fn pd_compact_db_json(db: *mut PdDbHandle) -> *mut c_char {
 // Fast Zero-Copy Batch Player-Hand Iterator (`pd_iter_player_hands`)
 // ============================================================================
 
+fn build_checked_fallback_hp(
+    seg: &pd_storage::SegmentReader,
+    n_hands: usize,
+    players_buf: &[PlayerHandRec],
+) -> Result<(Vec<u64>, Vec<u32>), String> {
+    seg.ensure_no_hp_fallback_valid()
+        .map_err(|e| format!("missing hand_players.idx validation failed: {e}"))?;
+    let mut counts = vec![0u32; n_hands];
+    for r in players_buf {
+        let idx = r.hand_local_idx as usize;
+        if idx < n_hands {
+            counts[idx] += 1;
+        }
+    }
+    let mut offsets = Vec::with_capacity(n_hands + 1);
+    let mut acc = 0u64;
+    for &c in &counts {
+        offsets.push(acc);
+        acc += c as u64;
+    }
+    offsets.push(acc);
+    let mut cursors: Vec<usize> = offsets[..n_hands].iter().map(|&o| o as usize).collect();
+    let mut positions = vec![0u32; acc as usize];
+    for (pos, r) in players_buf.iter().enumerate() {
+        let idx = r.hand_local_idx as usize;
+        if idx < n_hands {
+            positions[cursors[idx]] = pos as u32;
+            cursors[idx] += 1;
+        }
+    }
+    for h_idx in 0..n_hands {
+        let s = offsets[h_idx] as usize;
+        let e = offsets[h_idx + 1] as usize;
+        if e - s > 1 {
+            positions[s..e].sort_unstable_by_key(|&p| players_buf[p as usize].seat_idx);
+        }
+    }
+    Ok((offsets, positions))
+}
+
 /// Zero-copy batched iterator over live hands for `player_id` (or ALL live player-hands when `player_id == 0`).
 ///
 /// Delivers slices of [`PdPlayerHandBatchItem`] up to `batch_size` (defaults to `1024` if `0`),
@@ -780,6 +1374,13 @@ pub extern "C" fn pd_iter_player_hands(
 ) -> i64 {
     ffi_guard_i64("pd_iter_player_hands", || {
         clear_last_error();
+        let _scan_guard = match enter_scan(db, "pd_iter_player_hands") {
+            Ok(g) => g,
+            Err(e) => {
+                set_last_error(e);
+                return -1;
+            }
+        };
         let db_guard = match read_db(db, "pd_iter_player_hands") {
             Ok(g) => g,
             Err(e) => {
@@ -797,6 +1398,7 @@ pub extern "C" fn pd_iter_player_hands(
         } else {
             (batch_size as usize).clamp(1, 65_536)
         };
+        let ev_backfill_pending = db_guard.has_ev_overlay_backfill_pending();
         let mut batch: Vec<PdPlayerHandBatchItem> = Vec::with_capacity(cap);
         let mut total: i64 = 0;
         let mut stopped = false;
@@ -815,36 +1417,95 @@ pub extern "C" fn pd_iter_player_hands(
         };
 
         if player_id != 0 {
+            let expected_room = match db_guard.player_room_id(player_id) {
+                Ok(r) => r,
+                Err(e) => {
+                    set_last_error(format!("pd_iter_player_hands: player_room_id failed: {e}"));
+                    return -1;
+                }
+            };
+            let mut hp_blk_cache: HashMap<(u32, usize), Vec<PlayerHandRec>> = HashMap::new();
+            let mut candidate_segs: Vec<&pd_storage::SegmentReader> = Vec::new();
             for seg in db_guard.segments() {
                 let hdr = seg.header();
                 if hdr.upload_id != 0 && db_guard.is_upload_tombstoned(hdr.upload_id) {
                     continue;
                 }
-                if seg.player_csr_entry(player_id).is_none() {
-                    continue;
+                if let Err(e) = seg.ensure_csr_integrity() {
+                    set_last_error(format!("ensure_csr_integrity failed: {e}"));
+                    return -1;
                 }
-                let seg_id = hdr.segment_id;
+                match seg.checked_player_csr_entry_with_cache(player_id, &mut hp_blk_cache) {
+                    Ok(Some(_)) => {
+                        if let Err(e) = db_guard.validate_pid_hands_in_segment(
+                            seg,
+                            player_id,
+                            &mut hp_blk_cache,
+                        ) {
+                            set_last_error(format!("validate_pid_hands_in_segment failed: {e}"));
+                            return -1;
+                        }
+                        if let Err(e) = seg.ensure_events_binding_valid() {
+                            set_last_error(format!("ensure_events_binding_valid failed: {e}"));
+                            return -1;
+                        }
+                        candidate_segs.push(seg);
+                    }
+                    Ok(None) => continue,
+                    Err(e) => {
+                        set_last_error(format!("checked_player_csr_entry failed: {e}"));
+                        return -1;
+                    }
+                }
+            }
+            for seg in candidate_segs {
+                let seg_id = seg.header().segment_id;
                 let hands = seg.hands();
-                let recs = match seg.read_player_hands_ephemeral(player_id) {
+                let recs = match seg.read_player_hands_from_cache(player_id, &mut hp_blk_cache) {
                     Ok(v) => v,
                     Err(e) => {
-                        set_last_error(format!("read_player_hands_ephemeral failed: {e}"));
+                        set_last_error(format!("read_player_hands_from_cache failed: {e}"));
                         return -1;
                     }
                 };
+                for &raw_rec in &recs {
+                    let Some(hand) = hands.get(raw_rec.hand_local_idx as usize) else {
+                        set_last_error(format!(
+                            "corrupt PlayerHandRec in segment {seg_id}: hand_local_idx={} >= {}",
+                            raw_rec.hand_local_idx,
+                            hands.len()
+                        ));
+                        return -1;
+                    };
+                    if raw_rec.player_id != player_id
+                        || raw_rec.seat_no == 0
+                        || raw_rec.seat_no > pd_storage::segment::max_valid_seat_no(hand)
+                    {
+                        set_last_error(format!(
+                            "corrupt PlayerHandRec in segment {seg_id}: player_id={} seat_no={}",
+                            raw_rec.player_id, raw_rec.seat_no
+                        ));
+                        return -1;
+                    }
+                    if expected_room != Some(hand.room_id) {
+                        set_last_error(format!(
+                            "corrupt/cross-room PlayerHandRec in segment {seg_id}: player_id={} room={:?} hand.room_id={}",
+                            raw_rec.player_id, expected_room, hand.room_id
+                        ));
+                        return -1;
+                    }
+                }
                 let mut cur_blk: Option<(usize, u64, Vec<EventV2Rec>)> = None;
                 for raw_rec in recs {
                     if db_guard.is_upload_tombstoned(raw_rec.upload_id) {
                         continue;
                     }
-                    let Some(hand) = hands.get(raw_rec.hand_local_idx as usize) else {
-                        continue;
-                    };
+                    let hand = &hands[raw_rec.hand_local_idx as usize];
                     if db_guard.is_upload_tombstoned(hand.upload_id) {
                         continue;
                     }
                     let mut rec = raw_rec;
-                    db_guard.apply_card_overlay(&mut rec);
+                    apply_overlay_and_redact_pending_ev(&db_guard, &mut rec, ev_backfill_pending);
                     let b_idx = seg.event_block_for_hand_idx(raw_rec.hand_local_idx);
                     if cur_blk.as_ref().is_none_or(|(b, _, _)| *b != b_idx) {
                         // Flush pending batch BEFORE replacing `cur_blk` so event pointers stay valid!
@@ -893,140 +1554,159 @@ pub extern "C" fn pd_iter_player_hands(
                 }
             }
         } else {
+            let mut room_cache: HashMap<u64, u8> = HashMap::new();
             for seg in db_guard.segments() {
                 let hdr = seg.header();
                 if hdr.upload_id != 0 && db_guard.is_upload_tombstoned(hdr.upload_id) {
                     continue;
                 }
+                if let Err(e) = db_guard.validate_segment_all_player_rooms_and_recs(seg) {
+                    set_last_error(format!(
+                        "validate_segment_all_player_rooms_and_recs failed: {e}"
+                    ));
+                    return -1;
+                }
+                if let Err(e) = seg.ensure_events_binding_valid() {
+                    set_last_error(format!("ensure_events_binding_valid failed: {e}"));
+                    return -1;
+                }
+            }
+            let mut hand_recs: Vec<PlayerHandRec> = Vec::with_capacity(10);
+            for seg in db_guard.segments() {
+                let hdr = seg.header();
+                if hdr.upload_id != 0 && db_guard.is_upload_tombstoned(hdr.upload_id) {
+                    continue;
+                }
+                if let Err(e) = seg.ensure_csr_valid() {
+                    set_last_error(format!("ensure_csr_valid failed: {e}"));
+                    return -1;
+                }
                 let seg_id = hdr.segment_id;
                 let hands = seg.hands();
-                if let Some((hp_offsets, hp_positions)) = seg.hand_players_index() {
-                    let players_buf = match seg.read_all_player_hands_ephemeral() {
-                        Ok(v) => v,
-                        Err(e) => {
-                            set_last_error(format!("read_all_player_hands_ephemeral failed: {e}"));
+                let hp_idx_opt = match seg.checked_hand_players_index() {
+                    Ok(opt) => opt,
+                    Err(e) => {
+                        set_last_error(format!("checked_hand_players_index failed: {e}"));
+                        return -1;
+                    }
+                };
+                let players_buf = match seg.read_all_player_hands_ephemeral() {
+                    Ok(v) => v,
+                    Err(e) => {
+                        set_last_error(format!("read_all_player_hands_ephemeral failed: {e}"));
+                        return -1;
+                    }
+                };
+                let fallback_hp = if hp_idx_opt.is_none() {
+                    match build_checked_fallback_hp(seg, hands.len(), &players_buf) {
+                        Ok(pair) => Some(pair),
+                        Err(msg) => {
+                            set_last_error(msg);
                             return -1;
-                        }
-                    };
-                    let n_blocks = seg.event_block_count();
-                    for blk_idx in 0..n_blocks {
-                        let Some((h_start, h_end, base_ev_off, ev_buf)) =
-                            (match seg.read_event_block_ephemeral(blk_idx) {
-                                Ok(opt) => opt,
-                                Err(e) => {
-                                    set_last_error(format!("read_event_block_ephemeral failed: {e}"));
-                                    return -1;
-                                }
-                            })
-                        else {
-                            continue;
-                        };
-                        for h_idx in h_start..h_end {
-                            let Some(hand) = hands.get(h_idx) else {
-                                continue;
-                            };
-                            if db_guard.is_upload_tombstoned(hand.upload_id) {
-                                continue;
-                            }
-                            let ev_slice: &[EventV2Rec] = if hand.event_count == 0 {
-                                &[]
-                            } else {
-                                let rs = hand.event_offset.saturating_sub(base_ev_off) as usize;
-                                let re = rs.saturating_add(hand.event_count as usize);
-                                ev_buf.get(rs..re).unwrap_or(&[])
-                            };
-                            let (Some(&p_start_u64), Some(&p_end_u64)) = (
-                                hp_offsets.get(h_idx),
-                                hp_offsets.get(h_idx.saturating_add(1)),
-                            ) else {
-                                continue;
-                            };
-                            let p_start = p_start_u64 as usize;
-                            let p_end = p_end_u64 as usize;
-                            for &pos in hp_positions.get(p_start..p_end).unwrap_or(&[]) {
-                                let Some(&raw_rec) = players_buf.get(pos as usize) else {
-                                    continue;
-                                };
-                                if db_guard.is_upload_tombstoned(raw_rec.upload_id) {
-                                    continue;
-                                }
-                                let mut rec = raw_rec;
-                                db_guard.apply_card_overlay(&mut rec);
-                                batch.push(PdPlayerHandBatchItem {
-                                    hand: hand as *const HandRec,
-                                    events: if ev_slice.is_empty() {
-                                        ptr::null()
-                                    } else {
-                                        ev_slice.as_ptr()
-                                    },
-                                    event_count: ev_slice.len() as u32,
-                                    segment_id: seg_id,
-                                    player: rec,
-                                });
-                                if batch.len() >= cap {
-                                    flush(&mut batch, &mut total, &mut stopped);
-                                    if stopped {
-                                        break;
-                                    }
-                                }
-                            }
-                            if stopped {
-                                break;
-                            }
-                        }
-                        // Always flush before `ev_buf` drops!
-                        flush(&mut batch, &mut total, &mut stopped);
-                        if stopped {
-                            break;
                         }
                     }
                 } else {
-                    // Legacy segment without hand_players.idx: ephemeral sequential fallback
-                    let mut err_msg: Option<String> = None;
-                    let mut cur_blk: Option<(usize, u64, Vec<EventV2Rec>)> = None;
-                    if let Err(e) = seg.for_each_player_block_serial(|blk| {
-                        if stopped || err_msg.is_some() {
-                            return;
+                    None
+                };
+                let (hp_offsets, hp_positions): (&[u64], &[u32]) =
+                    if let Some((o, p)) = hp_idx_opt {
+                        (o, p)
+                    } else if let Some((ref o, ref p)) = fallback_hp {
+                        (o.as_slice(), p.as_slice())
+                    } else {
+                        (&[], &[])
+                    };
+                let n_blocks = seg.event_block_count();
+                for blk_idx in 0..n_blocks {
+                    let Some((h_start, h_end, base_ev_off, ev_buf)) =
+                        (match seg.read_event_block_ephemeral(blk_idx) {
+                            Ok(opt) => opt,
+                            Err(e) => {
+                                set_last_error(format!("read_event_block_ephemeral failed: {e}"));
+                                return -1;
+                            }
+                        })
+                    else {
+                        continue;
+                    };
+                    for h_idx in h_start..h_end {
+                        let Some(hand) = hands.get(h_idx) else {
+                            continue;
+                        };
+                        if db_guard.is_upload_tombstoned(hand.upload_id) {
+                            continue;
                         }
-                        for &raw_rec in blk {
+                        let ev_slice: &[EventV2Rec] = if hand.event_count == 0 {
+                            &[]
+                        } else {
+                            let rs = hand.event_offset.saturating_sub(base_ev_off) as usize;
+                            let re = rs.saturating_add(hand.event_count as usize);
+                            ev_buf.get(rs..re).unwrap_or(&[])
+                        };
+                        let (Some(&p_start_u64), Some(&p_end_u64)) = (
+                            hp_offsets.get(h_idx),
+                            hp_offsets.get(h_idx.saturating_add(1)),
+                        ) else {
+                            set_last_error(format!(
+                                "segment {seg_id} missing hand_players.idx offset for hand {h_idx}"
+                            ));
+                            return -1;
+                        };
+                        let p_start = p_start_u64 as usize;
+                        let p_end = p_end_u64 as usize;
+                        if p_start > p_end
+                            || p_end > hp_positions.len()
+                            || (p_end - p_start) != (hand.n_players as usize)
+                        {
+                            set_last_error(format!(
+                                "segment {seg_id} corrupt hand_players.idx slice {p_start}..{p_end} (len={}) for hand {h_idx} (n_players={})",
+                                hp_positions.len(),
+                                hand.n_players
+                            ));
+                            return -1;
+                        }
+                        hand_recs.clear();
+                        let mut seen_seat_idxs = 0u32;
+                        let mut seen_seat_nos = 0u32;
+                        let mut seen_pids = [0u64; 32];
+                        let mut seen_pid_cnt = 0usize;
+                        for &pos in &hp_positions[p_start..p_end] {
+                            let Some(&raw_rec) = players_buf.get(pos as usize) else {
+                                set_last_error(format!(
+                                    "segment {seg_id} player_hands pos {pos} out of bounds ({}) for hand {h_idx}",
+                                    players_buf.len()
+                                ));
+                                return -1;
+                            };
+                            if let Err(e) = seg.validate_hand_player_rec(
+                                hand,
+                                h_idx as u32,
+                                &raw_rec,
+                                &mut seen_seat_idxs,
+                                &mut seen_seat_nos,
+                                &mut seen_pids,
+                                &mut seen_pid_cnt,
+                            ) {
+                                set_last_error(format!("corrupt player hand record: {e}"));
+                                return -1;
+                            }
+                            if let Err(e) = db_guard.validate_player_room_cached(
+                                &mut room_cache,
+                                raw_rec.player_id,
+                                hand.room_id,
+                                "pd_iter_player_hands",
+                            ) {
+                                set_last_error(format!("corrupt player hand room: {e}"));
+                                return -1;
+                            }
                             if db_guard.is_upload_tombstoned(raw_rec.upload_id) {
                                 continue;
                             }
-                            let Some(hand) = hands.get(raw_rec.hand_local_idx as usize) else {
-                                continue;
-                            };
-                            if db_guard.is_upload_tombstoned(hand.upload_id) {
-                                continue;
-                            }
                             let mut rec = raw_rec;
-                            db_guard.apply_card_overlay(&mut rec);
-                            let b_idx = seg.event_block_for_hand_idx(raw_rec.hand_local_idx);
-                            if cur_blk.as_ref().is_none_or(|(b, _, _)| *b != b_idx) {
-                                flush(&mut batch, &mut total, &mut stopped);
-                                if stopped {
-                                    return;
-                                }
-                                match seg.read_event_block_ephemeral(b_idx) {
-                                    Ok(opt) => {
-                                        cur_blk =
-                                            opt.map(|(_, _, base_off, buf)| (b_idx, base_off, buf));
-                                    }
-                                    Err(e) => {
-                                        err_msg =
-                                            Some(format!("read_event_block_ephemeral failed: {e}"));
-                                        return;
-                                    }
-                                }
-                            }
-                            let ev_slice: &[EventV2Rec] = if hand.event_count == 0 {
-                                &[]
-                            } else if let Some((_, base_off, ref buf)) = cur_blk {
-                                let s_off = hand.event_offset.saturating_sub(base_off) as usize;
-                                let e_off = s_off.saturating_add(hand.event_count as usize);
-                                buf.get(s_off..e_off).unwrap_or(&[])
-                            } else {
-                                &[]
-                            };
+                            apply_overlay_and_redact_pending_ev(&db_guard, &mut rec, ev_backfill_pending);
+                            hand_recs.push(rec);
+                        }
+                        for &rec in &hand_recs {
                             batch.push(PdPlayerHandBatchItem {
                                 hand: hand as *const HandRec,
                                 events: if ev_slice.is_empty() {
@@ -1041,19 +1721,18 @@ pub extern "C" fn pd_iter_player_hands(
                             if batch.len() >= cap {
                                 flush(&mut batch, &mut total, &mut stopped);
                                 if stopped {
-                                    return;
+                                    break;
                                 }
                             }
                         }
-                    }) {
-                        if err_msg.is_none() {
-                            err_msg = Some(format!("for_each_player_block_serial failed: {e}"));
+                        if stopped {
+                            break;
                         }
                     }
+                    // Always flush before `ev_buf` drops!
                     flush(&mut batch, &mut total, &mut stopped);
-                    if let Some(m) = err_msg {
-                        set_last_error(m);
-                        return -1;
+                    if stopped {
+                        break;
                     }
                 }
                 if stopped {
@@ -1089,6 +1768,13 @@ pub extern "C" fn pd_iter_hands(
 ) -> i64 {
     ffi_guard_i64("pd_iter_hands", || {
         clear_last_error();
+        let _scan_guard = match enter_scan(db, "pd_iter_hands") {
+            Ok(g) => g,
+            Err(e) => {
+                set_last_error(e);
+                return -1;
+            }
+        };
         let db_guard = match read_db(db, "pd_iter_hands") {
             Ok(g) => g,
             Err(e) => {
@@ -1125,6 +1811,33 @@ pub extern "C" fn pd_iter_hands(
             }
         };
 
+        let ev_backfill_pending = db_guard.has_ev_overlay_backfill_pending();
+        let mut room_cache: HashMap<u64, u8> = HashMap::new();
+        for seg in db_guard.segments() {
+            let hdr = seg.header();
+            if hdr.upload_id != 0 && db_guard.is_upload_tombstoned(hdr.upload_id) {
+                continue;
+            }
+            if let Err(e) = seg.ensure_csr_integrity() {
+                set_last_error(format!("ensure_csr_integrity failed: {e}"));
+                return -1;
+            }
+            if game_type_filter >= 0 && game_type_filter < 32 {
+                if (hdr.game_mask & (1u32 << (game_type_filter as u32))) == 0 {
+                    continue;
+                }
+            }
+            if let Err(e) = db_guard.validate_segment_all_player_rooms_and_recs(seg) {
+                set_last_error(format!(
+                    "validate_segment_all_player_rooms_and_recs failed: {e}"
+                ));
+                return -1;
+            }
+            if let Err(e) = seg.ensure_events_binding_valid() {
+                set_last_error(format!("ensure_events_binding_valid failed: {e}"));
+                return -1;
+            }
+        }
         for seg in db_guard.segments() {
             let hdr = seg.header();
             if hdr.upload_id != 0 && db_guard.is_upload_tombstoned(hdr.upload_id) {
@@ -1134,6 +1847,10 @@ pub extern "C" fn pd_iter_hands(
                 if (hdr.game_mask & (1u32 << (game_type_filter as u32))) == 0 {
                     continue;
                 }
+            }
+            if let Err(e) = seg.ensure_csr_valid() {
+                set_last_error(format!("ensure_csr_valid failed: {e}"));
+                return -1;
             }
             let seg_id = hdr.segment_id;
             let hands = seg.hands();
@@ -1146,40 +1863,21 @@ pub extern "C" fn pd_iter_hands(
             };
 
             // Build or borrow hand -> player_hand positions index
-            let existing_hp = seg.hand_players_index();
+            let existing_hp = match seg.checked_hand_players_index() {
+                Ok(opt) => opt,
+                Err(e) => {
+                    set_last_error(format!("checked_hand_players_index failed: {e}"));
+                    return -1;
+                }
+            };
             let fallback_hp: Option<(Vec<u64>, Vec<u32>)> = if existing_hp.is_none() {
-                let n_h = hands.len();
-                let mut counts = vec![0u32; n_h];
-                for r in &players_buf {
-                    let idx = r.hand_local_idx as usize;
-                    if idx < n_h {
-                        counts[idx] += 1;
+                match build_checked_fallback_hp(seg, hands.len(), &players_buf) {
+                    Ok(pair) => Some(pair),
+                    Err(msg) => {
+                        set_last_error(msg);
+                        return -1;
                     }
                 }
-                let mut offsets = Vec::with_capacity(n_h + 1);
-                let mut acc = 0u64;
-                for &c in &counts {
-                    offsets.push(acc);
-                    acc += c as u64;
-                }
-                offsets.push(acc);
-                let mut cursors: Vec<usize> = offsets[..n_h].iter().map(|&o| o as usize).collect();
-                let mut positions = vec![0u32; acc as usize];
-                for (pos, r) in players_buf.iter().enumerate() {
-                    let idx = r.hand_local_idx as usize;
-                    if idx < n_h {
-                        positions[cursors[idx]] = pos as u32;
-                        cursors[idx] += 1;
-                    }
-                }
-                for h_idx in 0..n_h {
-                    let s = offsets[h_idx] as usize;
-                    let e = offsets[h_idx + 1] as usize;
-                    if e - s > 1 {
-                        positions[s..e].sort_unstable_by_key(|&p| players_buf[p as usize].seat_idx);
-                    }
-                }
-                Some((offsets, positions))
             } else {
                 None
             };
@@ -1251,19 +1949,62 @@ pub extern "C" fn pd_iter_hands(
                         hp_offsets.get(h_idx),
                         hp_offsets.get(h_idx.saturating_add(1)),
                     ) else {
-                        continue;
+                        set_last_error(format!(
+                            "segment {seg_id} missing hand_players.idx offset for hand {h_idx}"
+                        ));
+                        return -1;
                     };
                     let p_start = p_start_u64 as usize;
                     let p_end = p_end_u64 as usize;
-                    for &pos in hp_positions.get(p_start..p_end).unwrap_or(&[]) {
+                    if p_start > p_end
+                        || p_end > hp_positions.len()
+                        || (p_end - p_start) != (h.n_players as usize)
+                    {
+                        set_last_error(format!(
+                            "segment {seg_id} corrupt hand_players.idx slice {p_start}..{p_end} (len={}) for hand {h_idx} (n_players={})",
+                            hp_positions.len(),
+                            h.n_players
+                        ));
+                        return -1;
+                    }
+                    let mut seen_seat_idxs = 0u32;
+                    let mut seen_seat_nos = 0u32;
+                    let mut seen_pids = [0u64; 32];
+                    let mut seen_pid_cnt = 0usize;
+                    for &pos in &hp_positions[p_start..p_end] {
                         let Some(&raw_rec) = players_buf.get(pos as usize) else {
-                            continue;
+                            set_last_error(format!(
+                                "segment {seg_id} player_hands pos {pos} out of bounds ({}) for hand {h_idx}",
+                                players_buf.len()
+                            ));
+                            return -1;
                         };
+                        if let Err(e) = seg.validate_hand_player_rec(
+                            h,
+                            h_idx as u32,
+                            &raw_rec,
+                            &mut seen_seat_idxs,
+                            &mut seen_seat_nos,
+                            &mut seen_pids,
+                            &mut seen_pid_cnt,
+                        ) {
+                            set_last_error(format!("corrupt player hand record: {e}"));
+                            return -1;
+                        }
+                        if let Err(e) = db_guard.validate_player_room_cached(
+                            &mut room_cache,
+                            raw_rec.player_id,
+                            h.room_id,
+                            "pd_iter_hands",
+                        ) {
+                            set_last_error(format!("corrupt player hand room: {e}"));
+                            return -1;
+                        }
                         if db_guard.is_upload_tombstoned(raw_rec.upload_id) {
                             continue;
                         }
                         let mut rec = raw_rec;
-                        db_guard.apply_card_overlay(&mut rec);
+                        apply_overlay_and_redact_pending_ev(&db_guard, &mut rec, ev_backfill_pending);
                         block_players.push(rec);
                     }
                     let bp_len = block_players.len() - bp_start;
@@ -1314,9 +2055,6 @@ pub extern "C" fn pd_iter_hands(
                     break;
                 }
             }
-            if stopped {
-                break;
-            }
         }
 
         flush(&mut batch, &mut total, &mut stopped);
@@ -1350,9 +2088,84 @@ pub extern "C" fn pd_iter_hands_filtered(
     cb: Option<PdHandBatchV2Cb>,
     user_data: *mut c_void,
 ) -> i64 {
-    ffi_guard_i64("pd_iter_hands_filtered", || {
+    iter_hands_filtered_impl(
+        "pd_iter_hands_filtered",
+        db,
+        player_id,
+        game_type_filter,
+        min_players,
+        batch_size,
+        0,
+        1,
+        cb,
+        user_data,
+    )
+}
+
+/// Sharded variant of [`pd_iter_hands_filtered`]: visits only live segments whose ordinal position
+/// satisfies `seg_pos % shard_count == shard_index` (`0 <= shard_index < shard_count`, `shard_count >= 1`).
+/// `N` worker processes running shards `0..N` together scan every matching hand exactly once.
+#[unsafe(no_mangle)]
+pub extern "C" fn pd_iter_hands_sharded(
+    db: *mut PdDbHandle,
+    player_id: u64,
+    game_type_filter: i32,
+    min_players: u32,
+    batch_size: u32,
+    shard_index: u32,
+    shard_count: u32,
+    cb: Option<PdHandBatchV2Cb>,
+    user_data: *mut c_void,
+) -> i64 {
+    iter_hands_filtered_impl(
+        "pd_iter_hands_sharded",
+        db,
+        player_id,
+        game_type_filter,
+        min_players,
+        batch_size,
+        shard_index,
+        shard_count,
+        cb,
+        user_data,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn iter_hands_filtered_impl(
+    fn_name: &'static str,
+    db: *mut PdDbHandle,
+    player_id: u64,
+    game_type_filter: i32,
+    min_players: u32,
+    batch_size: u32,
+    shard_index: u32,
+    shard_count: u32,
+    cb: Option<PdHandBatchV2Cb>,
+    user_data: *mut c_void,
+) -> i64 {
+    ffi_guard_i64(fn_name, || {
         clear_last_error();
-        let db_guard = match read_db(db, "pd_iter_hands_filtered") {
+        if shard_count == 0 {
+            set_last_error(format!("{fn_name}: shard_count must be >= 1"));
+            return -1;
+        }
+        if shard_index >= shard_count {
+            set_last_error(format!(
+                "{fn_name}: shard_index ({shard_index}) must be < shard_count ({shard_count})"
+            ));
+            return -1;
+        }
+        let sc = shard_count as usize;
+        let si = shard_index as usize;
+        let _scan_guard = match enter_scan(db, fn_name) {
+            Ok(g) => g,
+            Err(e) => {
+                set_last_error(e);
+                return -1;
+            }
+        };
+        let db_guard = match read_db(db, fn_name) {
             Ok(g) => g,
             Err(e) => {
                 set_last_error(e);
@@ -1360,7 +2173,7 @@ pub extern "C" fn pd_iter_hands_filtered(
             }
         };
         let Some(callback) = cb else {
-            set_last_error("pd_iter_hands_filtered: null callback");
+            set_last_error(format!("{fn_name}: null callback"));
             return -1;
         };
 
@@ -1432,7 +2245,76 @@ pub extern "C" fn pd_iter_hands_filtered(
             flush(batch, total, stopped);
         };
 
-        for seg in db_guard.segments() {
+        let ev_backfill_pending = db_guard.has_ev_overlay_backfill_pending();
+        let expected_room = if player_id != 0 {
+            match db_guard.player_room_id(player_id) {
+                Ok(r) => r,
+                Err(e) => {
+                    set_last_error(format!("{fn_name}: player_room_id failed: {e}"));
+                    return -1;
+                }
+            }
+        } else {
+            None
+        };
+        let mut room_cache: HashMap<u64, u8> = HashMap::new();
+        let mut hp_blk_cache: HashMap<(u32, usize), Vec<PlayerHandRec>> = HashMap::new();
+        for (seg_pos, seg) in db_guard.segments().iter().enumerate() {
+            if sc > 1 && (seg_pos % sc) != si {
+                continue;
+            }
+            let hdr = seg.header();
+            if hdr.upload_id != 0 && db_guard.is_upload_tombstoned(hdr.upload_id) {
+                continue;
+            }
+            if let Err(e) = seg.ensure_csr_integrity() {
+                set_last_error(format!("ensure_csr_integrity failed: {e}"));
+                return -1;
+            }
+            if game_type_filter >= 0 && game_type_filter < 32 {
+                if (hdr.game_mask & (1u32 << (game_type_filter as u32))) == 0 {
+                    continue;
+                }
+            }
+            if player_id != 0 {
+                match seg.checked_player_csr_entry_with_cache(player_id, &mut hp_blk_cache) {
+                    Ok(Some(_)) => {
+                        if let Err(e) = db_guard.validate_pid_hands_in_segment(
+                            seg,
+                            player_id,
+                            &mut hp_blk_cache,
+                        ) {
+                            set_last_error(format!("validate_pid_hands_in_segment failed: {e}"));
+                            return -1;
+                        }
+                        if let Err(e) = seg.ensure_events_binding_valid() {
+                            set_last_error(format!("ensure_events_binding_valid failed: {e}"));
+                            return -1;
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        set_last_error(format!("checked_player_csr_entry failed: {e}"));
+                        return -1;
+                    }
+                }
+            } else {
+                if let Err(e) = db_guard.validate_segment_all_player_rooms_and_recs(seg) {
+                    set_last_error(format!(
+                        "validate_segment_all_player_rooms_and_recs failed: {e}"
+                    ));
+                    return -1;
+                }
+                if let Err(e) = seg.ensure_events_binding_valid() {
+                    set_last_error(format!("ensure_events_binding_valid failed: {e}"));
+                    return -1;
+                }
+            }
+        }
+        for (seg_pos, seg) in db_guard.segments().iter().enumerate() {
+            if sc > 1 && (seg_pos % sc) != si {
+                continue;
+            }
             let hdr = seg.header();
             if hdr.upload_id != 0 && db_guard.is_upload_tombstoned(hdr.upload_id) {
                 continue;
@@ -1446,13 +2328,18 @@ pub extern "C" fn pd_iter_hands_filtered(
             let hands = seg.hands();
 
             if player_id != 0 {
-                if seg.player_csr_entry(player_id).is_none() {
-                    continue;
+                match seg.checked_player_csr_entry_with_cache(player_id, &mut hp_blk_cache) {
+                    Ok(Some(_)) => {}
+                    Ok(None) => continue,
+                    Err(e) => {
+                        set_last_error(format!("checked_player_csr_entry failed: {e}"));
+                        return -1;
+                    }
                 }
-                let mut recs = match seg.read_player_hands_ephemeral(player_id) {
+                let mut recs = match seg.read_player_hands_from_cache(player_id, &mut hp_blk_cache) {
                     Ok(v) => v,
                     Err(e) => {
-                        set_last_error(format!("read_player_hands_ephemeral failed: {e}"));
+                        set_last_error(format!("read_player_hands_from_cache failed: {e}"));
                         return -1;
                     }
                 };
@@ -1460,17 +2347,37 @@ pub extern "C" fn pd_iter_hands_filtered(
                 let mut matched_h_idxs: Vec<u32> = Vec::with_capacity(recs.len());
                 let mut last_h: Option<u32> = None;
                 for raw_rec in recs {
-                    if db_guard.is_upload_tombstoned(raw_rec.upload_id) {
-                        continue;
-                    }
                     let h_u32 = raw_rec.hand_local_idx;
-                    if last_h == Some(h_u32) {
+                    let Some(h) = hands.get(h_u32 as usize) else {
+                        set_last_error(format!(
+                            "corrupt PlayerHandRec in segment {seg_id}: hand_local_idx={h_u32} >= {}",
+                            hands.len()
+                        ));
+                        return -1;
+                    };
+                    if raw_rec.player_id != player_id
+                        || raw_rec.seat_no == 0
+                        || raw_rec.seat_no > pd_storage::segment::max_valid_seat_no(h)
+                    {
+                        set_last_error(format!(
+                            "corrupt PlayerHandRec in segment {seg_id}: player_id={} seat_no={}",
+                            raw_rec.player_id, raw_rec.seat_no
+                        ));
+                        return -1;
+                    }
+                    if expected_room != Some(h.room_id) {
+                        set_last_error(format!(
+                            "corrupt/cross-room PlayerHandRec in segment {seg_id}: player_id={player_id} room={:?} hand.room_id={}",
+                            expected_room, h.room_id
+                        ));
+                        return -1;
+                    }
+                    if db_guard.is_upload_tombstoned(raw_rec.upload_id)
+                        || db_guard.is_upload_tombstoned(h.upload_id)
+                    {
                         continue;
                     }
-                    let Some(h) = hands.get(h_u32 as usize) else {
-                        continue;
-                    };
-                    if db_guard.is_upload_tombstoned(h.upload_id) {
+                    if last_h == Some(h_u32) {
                         continue;
                     }
                     if game_type_filter >= 0 && (h.game_type as i32) != game_type_filter {
@@ -1486,8 +2393,55 @@ pub extern "C" fn pd_iter_hands_filtered(
                     continue;
                 }
 
-                let mut hp_blk_cache: std::collections::HashMap<(u32, usize), Vec<PlayerHandRec>> =
-                    std::collections::HashMap::new();
+                // R6-B2-SCALE: For legacy L0 segments lacking `hand_players.idx`, build ONE
+                // per-segment table of seated records for `matched_h_idxs` in a single streaming
+                // pass instead of re-scanning all `player_hands` per hand.
+                let fallback_hp_by_match: Option<Vec<Vec<pd_model::PlayerHandRec>>> =
+                    if !seg.has_hand_players_idx() {
+                        if let Err(e) = seg.ensure_no_hp_fallback_valid() {
+                            set_last_error(format!(
+                                "missing hand_players.idx validation failed: {e}"
+                            ));
+                            return -1;
+                        }
+                        let mut grouped: Vec<Vec<pd_model::PlayerHandRec>> =
+                            vec![Vec::new(); matched_h_idxs.len()];
+                        let mut overflow = false;
+                        if let Err(e) = seg.try_for_each_all_player_hands(|rec| {
+                            if overflow {
+                                return;
+                            }
+                            if let Ok(m_pos) = matched_h_idxs.binary_search(&rec.hand_local_idx) {
+                                grouped[m_pos].push(rec);
+                                if grouped[m_pos].len() > 32 {
+                                    overflow = true;
+                                }
+                            }
+                        }) {
+                            set_last_error(format!("try_for_each_all_player_hands failed: {e}"));
+                            return -1;
+                        }
+                        for (m_pos, bucket) in grouped.iter_mut().enumerate() {
+                            let h_u32 = matched_h_idxs[m_pos];
+                            let expected_n = hands
+                                .get(h_u32 as usize)
+                                .map_or(0usize, |h| h.n_players as usize);
+                            if overflow || bucket.len() != expected_n {
+                                set_last_error(format!(
+                                    "corrupt fallback player_hands count {} != hand.n_players {expected_n} for hand_local_idx {h_u32} in segment {seg_id}",
+                                    bucket.len()
+                                ));
+                                return -1;
+                            }
+                            if bucket.len() > 1 {
+                                bucket.sort_unstable_by_key(|r| r.seat_idx);
+                            }
+                        }
+                        Some(grouped)
+                    } else {
+                        None
+                    };
+
                 let mut idx_pos = 0usize;
                 while idx_pos < matched_h_idxs.len() {
                     let blk_idx = seg.event_block_for_hand_idx(matched_h_idxs[idx_pos]);
@@ -1513,18 +2467,47 @@ pub extern "C" fn pd_iter_hands_filtered(
 
                     block_players.clear();
                     pending_meta.clear();
-                    for &h_u32 in &matched_h_idxs[grp_start..idx_pos] {
+                    for m_pos in grp_start..idx_pos {
+                        let h_u32 = matched_h_idxs[m_pos];
                         let h_idx = h_u32 as usize;
                         let Some(hand) = hands.get(h_idx) else {
                             continue;
                         };
                         let bp_start = block_players.len();
-                        for mut rec in seg.hand_players_ephemeral_cached(h_u32, &mut hp_blk_cache)
-                        {
+                        let owned_hp: Vec<pd_model::PlayerHandRec>;
+                        let hp_slice: &[pd_model::PlayerHandRec] =
+                            if let Some(ref grouped) = fallback_hp_by_match {
+                                &grouped[m_pos]
+                            } else {
+                                owned_hp = match seg.try_hand_players_ephemeral_cached_trusted(
+                                    h_u32,
+                                    &mut hp_blk_cache,
+                                ) {
+                                    Ok(v) => v,
+                                    Err(e) => {
+                                        set_last_error(format!(
+                                            "try_hand_players_ephemeral_cached_trusted failed: {e}"
+                                        ));
+                                        return -1;
+                                    }
+                                };
+                                &owned_hp
+                            };
+                        for &raw_rec in hp_slice {
+                            let mut rec = raw_rec;
+                            if let Err(e) = db_guard.validate_player_room_cached(
+                                &mut room_cache,
+                                rec.player_id,
+                                hand.room_id,
+                                fn_name,
+                            ) {
+                                set_last_error(format!("corrupt player hand room: {e}"));
+                                return -1;
+                            }
                             if db_guard.is_upload_tombstoned(rec.upload_id) {
                                 continue;
                             }
-                            db_guard.apply_card_overlay(&mut rec);
+                            apply_overlay_and_redact_pending_ev(&db_guard, &mut rec, ev_backfill_pending);
                             block_players.push(rec);
                         }
                         let bp_len = block_players.len() - bp_start;
@@ -1560,6 +2543,10 @@ pub extern "C" fn pd_iter_hands_filtered(
                     }
                 }
             } else {
+                if let Err(e) = seg.ensure_csr_valid() {
+                    set_last_error(format!("ensure_csr_valid failed: {e}"));
+                    return -1;
+                }
                 let players_buf = match seg.read_all_player_hands_ephemeral() {
                     Ok(v) => v,
                     Err(e) => {
@@ -1567,42 +2554,21 @@ pub extern "C" fn pd_iter_hands_filtered(
                         return -1;
                     }
                 };
-                let existing_hp = seg.hand_players_index();
+                let existing_hp = match seg.checked_hand_players_index() {
+                    Ok(opt) => opt,
+                    Err(e) => {
+                        set_last_error(format!("checked_hand_players_index failed: {e}"));
+                        return -1;
+                    }
+                };
                 let fallback_hp: Option<(Vec<u64>, Vec<u32>)> = if existing_hp.is_none() {
-                    let n_h = hands.len();
-                    let mut counts = vec![0u32; n_h];
-                    for r in &players_buf {
-                        let idx = r.hand_local_idx as usize;
-                        if idx < n_h {
-                            counts[idx] += 1;
+                    match build_checked_fallback_hp(seg, hands.len(), &players_buf) {
+                        Ok(pair) => Some(pair),
+                        Err(msg) => {
+                            set_last_error(msg);
+                            return -1;
                         }
                     }
-                    let mut offsets = Vec::with_capacity(n_h + 1);
-                    let mut acc = 0u64;
-                    for &c in &counts {
-                        offsets.push(acc);
-                        acc += c as u64;
-                    }
-                    offsets.push(acc);
-                    let mut cursors: Vec<usize> =
-                        offsets[..n_h].iter().map(|&o| o as usize).collect();
-                    let mut positions = vec![0u32; acc as usize];
-                    for (pos, r) in players_buf.iter().enumerate() {
-                        let idx = r.hand_local_idx as usize;
-                        if idx < n_h {
-                            positions[cursors[idx]] = pos as u32;
-                            cursors[idx] += 1;
-                        }
-                    }
-                    for h_idx in 0..n_h {
-                        let s = offsets[h_idx] as usize;
-                        let e = offsets[h_idx + 1] as usize;
-                        if e - s > 1 {
-                            positions[s..e]
-                                .sort_unstable_by_key(|&p| players_buf[p as usize].seat_idx);
-                        }
-                    }
-                    Some((offsets, positions))
                 } else {
                     None
                 };
@@ -1673,19 +2639,62 @@ pub extern "C" fn pd_iter_hands_filtered(
                             hp_offsets.get(h_idx),
                             hp_offsets.get(h_idx.saturating_add(1)),
                         ) else {
-                            continue;
+                            set_last_error(format!(
+                                "segment {seg_id} missing hand_players.idx offset for hand {h_idx}"
+                            ));
+                            return -1;
                         };
                         let p_start = p_start_u64 as usize;
                         let p_end = p_end_u64 as usize;
-                        for &pos in hp_positions.get(p_start..p_end).unwrap_or(&[]) {
+                        if p_start > p_end
+                            || p_end > hp_positions.len()
+                            || (p_end - p_start) != (h.n_players as usize)
+                        {
+                            set_last_error(format!(
+                                "segment {seg_id} corrupt hand_players.idx slice {p_start}..{p_end} (len={}) for hand {h_idx} (n_players={})",
+                                hp_positions.len(),
+                                h.n_players
+                            ));
+                            return -1;
+                        }
+                        let mut seen_seat_idxs = 0u32;
+                        let mut seen_seat_nos = 0u32;
+                        let mut seen_pids = [0u64; 32];
+                        let mut seen_pid_cnt = 0usize;
+                        for &pos in &hp_positions[p_start..p_end] {
                             let Some(&raw_rec) = players_buf.get(pos as usize) else {
-                                continue;
+                                set_last_error(format!(
+                                    "segment {seg_id} player_hands pos {pos} out of bounds ({}) for hand {h_idx}",
+                                    players_buf.len()
+                                ));
+                                return -1;
                             };
+                            if let Err(e) = seg.validate_hand_player_rec(
+                                h,
+                                h_idx as u32,
+                                &raw_rec,
+                                &mut seen_seat_idxs,
+                                &mut seen_seat_nos,
+                                &mut seen_pids,
+                                &mut seen_pid_cnt,
+                            ) {
+                                set_last_error(format!("corrupt player hand record: {e}"));
+                                return -1;
+                            }
+                            if let Err(e) = db_guard.validate_player_room_cached(
+                                &mut room_cache,
+                                raw_rec.player_id,
+                                h.room_id,
+                                fn_name,
+                            ) {
+                                set_last_error(format!("corrupt player hand room: {e}"));
+                                return -1;
+                            }
                             if db_guard.is_upload_tombstoned(raw_rec.upload_id) {
                                 continue;
                             }
                             let mut rec = raw_rec;
-                            db_guard.apply_card_overlay(&mut rec);
+                            apply_overlay_and_redact_pending_ev(&db_guard, &mut rec, ev_backfill_pending);
                             block_players.push(rec);
                         }
                         let bp_len = block_players.len() - bp_start;
@@ -1720,9 +2729,9 @@ pub extern "C" fn pd_iter_hands_filtered(
                         break;
                     }
                 }
-            }
-            if stopped {
-                break;
+                if stopped {
+                    break;
+                }
             }
         }
 
@@ -1767,25 +2776,49 @@ fn resolve_config_path_opt(req: Option<&Value>) -> PathBuf {
     default_global_config_path()
 }
 
+enum PopupSelector<'a> {
+    Id(i64),
+    Name(&'a str),
+}
+
+fn parse_popup_selector_opt<'a>(req: Option<&'a Value>) -> Result<Option<PopupSelector<'a>>, String> {
+    let Some(r) = req else {
+        return Ok(None);
+    };
+    let pid_opt = match r.get("popup_id").filter(|v| !v.is_null()) {
+        Some(v) => Some(
+            v.as_i64()
+                .filter(|&id| id > 0)
+                .ok_or_else(|| "invalid popup_id: expected positive integer".to_string())?,
+        ),
+        None => None,
+    };
+    let pname_opt = match r.get("popup_name").filter(|v| !v.is_null()) {
+        Some(v) => Some(
+            v.as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "invalid popup_name: expected non-empty string".to_string())?,
+        ),
+        None => None,
+    };
+    Ok(match (pid_opt, pname_opt) {
+        (Some(pid), _) => Some(PopupSelector::Id(pid)),
+        (None, Some(pname)) => Some(PopupSelector::Name(pname)),
+        (None, None) => None,
+    })
+}
+
 fn merge_config_and_popup_into_registry_with_extras(
     reg: &mut StatRegistry,
     cfg: &GlobalConfigStore,
     req: Option<&Value>,
 ) -> Result<(Option<CompiledPopupBundle>, std::collections::HashSet<String>), String> {
-    let popup_rec = req.and_then(|r| {
-        if let Some(pid) = r.get("popup_id").and_then(|v| v.as_i64()) {
-            cfg.get_popup(pid).ok().flatten()
-        } else if let Some(pname) = r
-            .get("popup_name")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            cfg.get_popup_by_name(pname).ok().flatten()
-        } else {
-            None
-        }
-    });
+    let popup_rec = match parse_popup_selector_opt(req)? {
+        Some(PopupSelector::Id(pid)) => cfg.get_popup(pid).ok().flatten(),
+        Some(PopupSelector::Name(pname)) => cfg.get_popup_by_name(pname).ok().flatten(),
+        None => None,
+    };
     let mut compiled_bundle = None;
     if let Some(rec) = popup_rec {
         let mut imported: ImportedPopup = serde_json::from_str(&rec.layout_json).map_err(|e| {
@@ -1841,6 +2874,7 @@ fn merge_custom_stats_from_config_with_extras(
     reg: &mut StatRegistry,
     req: &Value,
 ) -> Result<(Option<CompiledPopupBundle>, std::collections::HashSet<String>), String> {
+    let _ = parse_popup_selector_opt(Some(req))?;
     let cfg_path = resolve_config_path_opt(Some(req));
     let Some(cfg) = GlobalConfigStore::open_readonly_if_exists(&cfg_path)
         .map_err(|e| format!("open config failed: {e}"))?
@@ -1885,15 +2919,15 @@ fn impl_eval_stats_json(
         Ok(q) => q,
         Err(e) => return err_json(e),
     };
-    let req_stat_ids: Vec<String> = req
-        .get("stat_ids")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|x| x.as_str().map(String::from))
-                .collect()
-        })
-        .unwrap_or_default();
+    let req_stat_ids: Vec<String> = match req.get("stat_ids").filter(|v| !v.is_null()) {
+        None => Vec::new(),
+        Some(v) => match serde_json::from_value::<Vec<String>>(v.clone()) {
+            Ok(ids) => ids,
+            Err(e) => {
+                return err_json(format!("invalid stat_ids: expected array of strings ({e})"));
+            }
+        },
+    };
     let pack_val = req.get("pack").filter(|v| !v.is_null());
     let pack = if let Some(pv) = pack_val {
         let Some(s) = pv.as_str() else {
@@ -1971,6 +3005,7 @@ fn impl_eval_stats_json(
             .as_ref()
             .is_some_and(|c| c.load(Ordering::Relaxed))
     };
+    let ev_backfill_pending = db_guard.has_ev_overlay_backfill_pending();
     match StatEngine::compute_cancellable(&db_guard, &reg, &subject, &query, &id_refs, &is_cancelled)
     {
         Ok(mut stats) => {
@@ -1981,9 +3016,14 @@ fn impl_eval_stats_json(
                     }
                 }
             }
+            let stats_json: std::collections::BTreeMap<String, serde_json::Value> = stats
+                .iter()
+                .map(|(k, r)| (k.clone(), pd_stats::stat_result_to_api_json(r)))
+                .collect();
             ok_value(serde_json::json!({
                 "ok": true,
-                "stats": stats,
+                "ev_backfill_pending": ev_backfill_pending,
+                "stats": stats_json,
             }))
         }
         Err(e) => err_json(format!("StatEngine::compute failed: {e}")),
@@ -2050,11 +3090,16 @@ fn impl_inspect_cell_json(
         .get("include_hands")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    let hand_set = req
-        .get("hand_set")
-        .and_then(|v| v.as_str())
-        .map(parse_hand_set_str)
-        .unwrap_or(HandSet::Action);
+    let hand_set = match req.get("hand_set").filter(|v| !v.is_null()) {
+        None => HandSet::Action,
+        Some(v) => match v.as_str() {
+            Some(s) => match parse_hand_set_str(s) {
+                Ok(hs) => hs,
+                Err(e) => return err_json(e),
+            },
+            None => return err_json("invalid hand_set: expected string"),
+        },
+    };
     let minus_stat_id = req.get("minus_stat_id").and_then(|v| v.as_str());
     let dd_filter: DrilldownFilter = match req.get("drilldown_filter").filter(|v| !v.is_null()) {
         Some(v) => match serde_json::from_value(v.clone()) {
@@ -2158,10 +3203,12 @@ fn impl_inspect_cell_json(
         (dist, hands)
     };
 
+    let ev_pending = db_guard.has_ev_overlay_backfill_pending();
     ok_value(serde_json::json!({
         "ok": true,
-        "distribution": dist,
-        "drilldown": hands,
+        "ev_pending": ev_pending,
+        "distribution": pd_stats::cell_distribution_to_api_json(&dist),
+        "drilldown": hands.as_ref().map(pd_stats::hand_drilldown_result_to_api_json),
     }))
 }
 
@@ -2216,6 +3263,7 @@ pub extern "C" fn pd_get_hand_json(db: *mut PdDbHandle, hand_uid: u64) -> *mut c
             boards.push(cards);
         }
 
+        let ev_backfill_pending = db_guard.has_ev_overlay_backfill_pending();
         let seats: Vec<Value> = stored
             .players
             .iter()
@@ -2232,15 +3280,17 @@ pub extern "C" fn pd_get_hand_json(db: *mut PdDbHandle, hand_uid: u64) -> *mut c
                     "player_name": name,
                     "seat_idx": p.seat_idx,
                     "seat_no": p.seat_no,
-                    "position": Position::from_u8(p.position).as_str(),
+                    "position": Position::from_u8(canonical_table_position(h, p)).as_str(),
                     "starting_stack_units": p.starting_stack,
                     "starting_stack_bb": p.starting_stack as f64 / bb,
                     "bounty_units": p.bounty_units,
                     "hole_cards": hole,
                     "net_units": p.net_units,
                     "net_bb": p.net_units as f64 / bb,
-                    "ev_net_units": p.ev_net_units,
-                    "ev_net_bb": p.ev_net_units as f64 / bb,
+                    "ev_net_units": (!ev_backfill_pending).then_some(p.ev_net_units),
+                    "ev_net_bb": (!ev_backfill_pending).then_some(p.ev_net_units as f64 / bb),
+                    "ev_diff_bb": (!ev_backfill_pending).then_some((p.ev_net_units - p.net_units) as f64 / bb),
+                    "ev_pending": ev_backfill_pending,
                     "rake_units": p.rake_units,
                     "splash_units": p.splash_units,
                     "preflop_flags": p.preflop_flags,
@@ -2308,10 +3358,19 @@ pub extern "C" fn pd_get_hand_json(db: *mut PdDbHandle, hand_uid: u64) -> *mut c
                 "splash": h.splash_units as f64 / scale,
                 "buyin_cents": h.buyin_cents,
                 "flags": h.flags,
+                "allin_ev_available": (h.flags & hand_flags::HAS_ALLIN_EQUITY) != 0,
+                "allin_ev_unavailable_reason": if (h.flags & hand_flags::ALLIN_EV_CONFLICTING_POT) != 0 {
+                    serde_json::Value::String("conflicting_main_pot".to_string())
+                } else if (h.flags & hand_flags::ALLIN_EV_TOO_MANY_PLAYERS) != 0 {
+                    serde_json::Value::String("too_many_players".to_string())
+                } else {
+                    serde_json::Value::Null
+                },
                 "board_texture_bits": h.board_texture_bits,
                 "boards": boards,
                 "seats": seats,
                 "events": events,
+                "ev_pending": ev_backfill_pending,
                 "raw_text": stored.raw_text,
             }
         }))
@@ -2321,6 +3380,85 @@ pub extern "C" fn pd_get_hand_json(db: *mut PdDbHandle, hand_uid: u64) -> *mut c
 // ============================================================================
 // Research Runs Persistence (`meta.sqlite::research_runs`)
 // ============================================================================
+
+fn save_research_run_impl(
+    db: *mut PdDbHandle,
+    title: *const c_char,
+    kind: *const c_char,
+    script_path: *const c_char,
+    script_hash: *const c_char,
+    params_json: *const c_char,
+    payload_json: *const c_char,
+    folder: *const c_char,
+    fn_name: &str,
+) -> *mut c_char {
+    ffi_guard_json(fn_name, || {
+        let db_guard = match read_db(db, fn_name) {
+            Ok(g) => g,
+            Err(e) => return err_json(e),
+        };
+        let title = match cstr_to_opt_str(title, "title") {
+            Ok(Some(s)) => s,
+            Ok(None) => return err_json(format!("{fn_name}: title is null")),
+            Err(e) => return err_json(e),
+        };
+        let kind = match cstr_to_opt_str(kind, "kind") {
+            Ok(opt) => opt.unwrap_or("table"),
+            Err(e) => return err_json(e),
+        };
+        let script_path = match cstr_to_opt_str(script_path, "script_path") {
+            Ok(opt) => opt.unwrap_or(""),
+            Err(e) => return err_json(e),
+        };
+        let script_hash = match cstr_to_opt_str(script_hash, "script_hash") {
+            Ok(opt) => opt.unwrap_or(""),
+            Err(e) => return err_json(e),
+        };
+        let raw_params = match cstr_to_opt_str(params_json, "params_json") {
+            Ok(opt) => opt.unwrap_or("{}"),
+            Err(e) => return err_json(e),
+        };
+        let raw_payload = match cstr_to_opt_str(payload_json, "payload_json") {
+            Ok(opt) => opt.unwrap_or("{}"),
+            Err(e) => return err_json(e),
+        };
+        let folder = match cstr_to_opt_str(folder, "folder") {
+            Ok(opt) => opt.unwrap_or(""),
+            Err(e) => return err_json(e),
+        };
+
+        let mut params_val: Value = match serde_json::from_str(raw_params) {
+            Ok(v) => v,
+            Err(e) => return err_json(format!("invalid params_json: {e}")),
+        };
+        if let Err(e) = serde_json::from_str::<Value>(raw_payload) {
+            return err_json(format!("invalid payload_json: {e}"));
+        }
+        if let Some(obj) = params_val.as_object_mut() {
+            obj.entry("db_uuid".to_string())
+                .or_insert_with(|| Value::String(db_guard.db_uuid().to_string()));
+            obj.entry("db_snapshot_sig".to_string())
+                .or_insert_with(|| Value::String(db_guard.db_snapshot_sig()));
+        }
+        let normalized_params = params_val.to_string();
+
+        match db_guard.create_research_run_in_folder(
+            title,
+            kind,
+            script_path,
+            script_hash,
+            &normalized_params,
+            raw_payload,
+            folder,
+        ) {
+            Ok(rec) => ok_value(serde_json::json!({
+                "ok": true,
+                "run": rec,
+            })),
+            Err(e) => err_json(format!("create_research_run failed: {e}")),
+        }
+    })
+}
 
 #[unsafe(no_mangle)]
 pub extern "C" fn pd_save_research_run_json(
@@ -2332,48 +3470,41 @@ pub extern "C" fn pd_save_research_run_json(
     params_json: *const c_char,
     payload_json: *const c_char,
 ) -> *mut c_char {
-    ffi_guard_json("pd_save_research_run_json", || {
-        let db_guard = match read_db(db, "pd_save_research_run_json") {
-            Ok(g) => g,
-            Err(e) => return err_json(e),
-        };
-        let Some(title) = cstr_to_str(title) else {
-            return err_json("pd_save_research_run_json: title is null");
-        };
-        let kind = cstr_to_str(kind).unwrap_or("table");
-        let script_path = cstr_to_str(script_path).unwrap_or("");
-        let script_hash = cstr_to_str(script_hash).unwrap_or("");
-        let raw_params = cstr_to_str(params_json).unwrap_or("{}");
-        let raw_payload = cstr_to_str(payload_json).unwrap_or("{}");
+    save_research_run_impl(
+        db,
+        title,
+        kind,
+        script_path,
+        script_hash,
+        params_json,
+        payload_json,
+        ptr::null(),
+        "pd_save_research_run_json",
+    )
+}
 
-        let mut params_val: Value = match serde_json::from_str(raw_params) {
-            Ok(v) => v,
-            Err(e) => return err_json(format!("invalid params_json: {e}")),
-        };
-        if let Err(e) = serde_json::from_str::<Value>(raw_payload) {
-            return err_json(format!("invalid payload_json: {e}"));
-        }
-        if let Some(obj) = params_val.as_object_mut() {
-            obj.entry("db_snapshot_sig".to_string())
-                .or_insert_with(|| Value::String(db_guard.db_snapshot_sig()));
-        }
-        let normalized_params = params_val.to_string();
-
-        match db_guard.create_research_run(
-            title,
-            kind,
-            script_path,
-            script_hash,
-            &normalized_params,
-            raw_payload,
-        ) {
-            Ok(rec) => ok_value(serde_json::json!({
-                "ok": true,
-                "run": rec,
-            })),
-            Err(e) => err_json(format!("create_research_run failed: {e}")),
-        }
-    })
+#[unsafe(no_mangle)]
+pub extern "C" fn pd_save_research_run_in_folder_json(
+    db: *mut PdDbHandle,
+    title: *const c_char,
+    kind: *const c_char,
+    script_path: *const c_char,
+    script_hash: *const c_char,
+    params_json: *const c_char,
+    payload_json: *const c_char,
+    folder: *const c_char,
+) -> *mut c_char {
+    save_research_run_impl(
+        db,
+        title,
+        kind,
+        script_path,
+        script_hash,
+        params_json,
+        payload_json,
+        folder,
+        "pd_save_research_run_in_folder_json",
+    )
 }
 
 #[unsafe(no_mangle)]
@@ -2388,7 +3519,10 @@ pub extern "C" fn pd_list_research_runs_json(
             Ok(g) => g,
             Err(e) => return err_json(e),
         };
-        let kind_opt = cstr_to_str(kind).filter(|s| !s.is_empty());
+        let kind_opt = match cstr_to_opt_str(kind, "kind") {
+            Ok(v) => v.filter(|s| !s.is_empty()),
+            Err(e) => return err_json(format!("pd_list_research_runs_json: {e}")),
+        };
         let lim = if limit == 0 { 50 } else { limit as usize };
         match db_guard.list_research_runs(kind_opt, lim, offset as usize) {
             Ok(runs) => ok_value(serde_json::json!({
@@ -3240,14 +4374,25 @@ fn impl_preview_stat_json(
             }
         };
 
+    let ev_backfill_pending = db_guard.has_ev_overlay_backfill_pending();
+    let action_hands_json: Vec<Value> = action_hands
+        .iter()
+        .map(|h| pd_stats::drilldown_entry_to_api_json(h, ev_backfill_pending))
+        .collect();
+    let miss_hands_json: Vec<Value> = miss_hands
+        .iter()
+        .map(|h| pd_stats::drilldown_entry_to_api_json(h, ev_backfill_pending))
+        .collect();
     ok_value(serde_json::json!({
         "ok": true,
         "eval_ms": t0.elapsed().as_secs_f64() * 1000.0,
+        "ev_backfill_pending": ev_backfill_pending,
+        "ev_pending": ev_backfill_pending,
         "stat_id": stat_id,
         "metric": metric,
-        "stat": res,
-        "action_hands": action_hands,
-        "miss_hands": miss_hands,
+        "stat": pd_stats::stat_result_to_api_json(res),
+        "action_hands": action_hands_json,
+        "miss_hands": miss_hands_json,
         "action_total": action_total,
         "miss_total": miss_total,
     }))
@@ -3929,19 +5074,20 @@ pub extern "C" fn pd_list_aliases_json(req_json: *const c_char) -> *mut c_char {
             Ok(r) => r,
             Err(e) => return err_json(format!("list_aliases failed: {e}")),
         };
-        let aliases: Vec<Value> = recs
-            .into_iter()
-            .map(|rec| {
-                let members: Value = serde_json::from_str(&rec.members_json)
-                    .unwrap_or_else(|_| Value::Array(Vec::new()));
-                serde_json::json!({
-                    "alias_id": rec.alias_id,
-                    "name": strip_nul(&rec.name),
-                    "members": members,
-                    "created_at": rec.created_at,
-                })
-            })
-            .collect();
+        let mut aliases = Vec::with_capacity(recs.len());
+        for rec in recs {
+            let clean_name = strip_nul(&rec.name);
+            let members = match pd_storage::parse_alias_members_array(&clean_name, &rec.members_json) {
+                Ok(m) => Value::Array(m),
+                Err(e) => return err_json(format!("invalid alias '{clean_name}': {e}")),
+            };
+            aliases.push(serde_json::json!({
+                "alias_id": rec.alias_id,
+                "name": clean_name,
+                "members": members,
+                "created_at": rec.created_at,
+            }));
+        }
         ok_value(serde_json::json!({
             "ok": true,
             "count": aliases.len(),
@@ -3991,16 +5137,21 @@ pub extern "C" fn pd_resolve_alias_json(
             Ok(s) => s,
             Err(e) => return err_json(format!("resolve alias members failed: {e}")),
         };
-        let raw_members: Value =
-            serde_json::from_str(&rec.members_json).unwrap_or_else(|_| Value::Array(Vec::new()));
+        let raw_members = Value::Array(
+            match pd_storage::parse_alias_members_array(&rec.name, &rec.members_json) {
+                Ok(m) => m,
+                Err(e) => return err_json(format!("invalid alias '{}' members: {e}", rec.name)),
+            },
+        );
         let mut resolved_members = Vec::new();
         let mut player_ids_set = std::collections::BTreeSet::new();
         if let Subject::Alias { members, .. } = subject {
             for m in members {
                 player_ids_set.insert(m.player_id);
-                let (room_id, room_str, pname) = match db_guard.player_name(m.player_id) {
-                    Some((r, n)) => (Some(r as u8), Some(r.as_str()), Some(n)),
-                    None => (None, None, None),
+                let (room_id, room_str, pname) = match db_guard.try_player_name_owned(m.player_id) {
+                    Ok(Some((r, n))) => (Some(r as u8), Some(r.as_str()), Some(n)),
+                    Ok(None) => (None, None, None),
+                    Err(e) => return err_json(format!("player metadata lookup failed: {e}")),
                 };
                 resolved_members.push(serde_json::json!({
                     "player_id": m.player_id,
@@ -5076,6 +6227,1428 @@ mod tests {
             .as_str()
             .unwrap_or("")
             .contains("failed to parse popup"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    extern "C" fn collect_v2_cb(
+        items: *const PdHandBatchItemV2,
+        count: usize,
+        user_data: *mut c_void,
+    ) -> i32 {
+        let out = unsafe { &mut *(user_data as *mut Vec<(u64, u32)>) };
+        let slice = unsafe { std::slice::from_raw_parts(items, count) };
+        for it in slice {
+            let hand = unsafe { &*it.hand };
+            out.push((hand.hand_uid, it.segment_id));
+        }
+        0
+    }
+
+    #[test]
+    fn v5098_pd_iter_hands_sharded_partition_and_validation() {
+        use pd_model::{canonicalize_and_verify, ActionKind, BoardSet, Currency, GameFormat, GameType, HoleCards, RawEvent, RawParsedHand, RawSeat, Room, Street};
+
+        let dir = temp_dir("sharded");
+        let db_path = dir.join("sharded.pddb");
+        let mut db = Database::open_or_create(&db_path).unwrap();
+        let bb = 10_000;
+        let mk = |idx: i64| {
+            let bs = BoardSet::EMPTY;
+            let raw = RawParsedHand {
+                room: Room::PokerStars,
+                room_hand_id: format!("sh_{idx}"),
+                tournament_id: None,
+                table_name: "T".into(),
+                game_type: GameType::Nlh,
+                format: GameFormat::Cash,
+                currency: Currency::Usd,
+                table_max: 6,
+                button_seat: 1,
+                timestamp_utc: 1_700_000_000 + idx,
+                sb_units: 5_000,
+                bb_units: bb,
+                ante_units: 0,
+                straddle_units: 0,
+                buyin_cents: 0,
+                bounty_pool_cents: 0,
+                buyin_currency: Currency::Chips,
+                buyin_known: false,
+                tournament_level: 0,
+                rake_units: 0,
+                splash_fee_units: 0,
+                splash_dropped_units: 0,
+                jackpot_units: 0,
+                cashout_fee_units: 0,
+                total_pot_reported: None,
+                is_rit: false,
+                is_two_boards: false,
+                is_bomb_pot: false,
+                fixed_short_bb: false,
+                seats: vec![
+                    RawSeat {
+                        seat_no: 1,
+                        player_name: "ShardHero".into(),
+                        starting_stack: 100 * bb,
+                        bounty: 0,
+                        hole_cards: HoleCards::parse_tokens("Ah Kh"),
+                        is_hero: true,
+                        is_sitting_out: false,
+                        showed_hand: false,
+                        mucked_hand: false,
+                    },
+                    RawSeat {
+                        seat_no: 2,
+                        player_name: "ShardVill".into(),
+                        starting_stack: 100 * bb,
+                        bounty: 0,
+                        hole_cards: HoleCards::EMPTY,
+                        is_hero: false,
+                        is_sitting_out: false,
+                        showed_hand: false,
+                        mucked_hand: false,
+                    },
+                ],
+                events: vec![
+                    RawEvent::simple(1, Street::Preflop, ActionKind::PostSb, 5_000),
+                    RawEvent::simple(2, Street::Preflop, ActionKind::PostBb, bb),
+                    RawEvent::simple(1, Street::Preflop, ActionKind::Fold, 0),
+                    RawEvent::simple(2, Street::Preflop, ActionKind::UncalledReturn, 5_000),
+                    RawEvent::simple(2, Street::Showdown, ActionKind::Collect, bb),
+                ],
+                boards: bs,
+                raw_text: format!("PS #{idx}"),
+            };
+            canonicalize_and_verify(raw, 0, 0).unwrap()
+        };
+        for seg_idx in 0..4 {
+            db.ingest_hands(
+                &format!("seg_{seg_idx}.txt"),
+                vec![mk(seg_idx * 2), mk(seg_idx * 2 + 1)],
+                vec![],
+            )
+            .unwrap();
+        }
+        let hero_pid = db.resolve_player_id(Room::PokerStars, "ShardHero").unwrap().unwrap();
+        drop(db);
+
+        let path_c = CString::new(db_path.to_string_lossy().as_ref()).unwrap();
+        let db_ptr = pd_open_db(path_c.as_ptr(), 1);
+        assert!(!db_ptr.is_null());
+
+        for target_pid in [0u64, hero_pid] {
+            let mut full: Vec<(u64, u32)> = Vec::new();
+            let rc_full = pd_iter_hands_filtered(
+                db_ptr,
+                target_pid,
+                -1,
+                0,
+                4,
+                Some(collect_v2_cb),
+                (&mut full as *mut Vec<(u64, u32)>).cast(),
+            );
+            assert_eq!(rc_full, 8);
+            full.sort_unstable();
+
+            // 1. shard_count = 3 over 4 segments -> disjoint exact partition
+            let mut shard_union: Vec<(u64, u32)> = Vec::new();
+            let mut per_shard_sets: Vec<Vec<(u64, u32)>> = Vec::new();
+            for s in 0..3u32 {
+                let mut part: Vec<(u64, u32)> = Vec::new();
+                let rc = pd_iter_hands_sharded(
+                    db_ptr,
+                    target_pid,
+                    -1,
+                    0,
+                    4,
+                    s,
+                    3,
+                    Some(collect_v2_cb),
+                    (&mut part as *mut Vec<(u64, u32)>).cast(),
+                );
+                assert!(rc >= 0);
+                assert_eq!(rc as usize, part.len());
+                shard_union.extend_from_slice(&part);
+                per_shard_sets.push(part);
+            }
+            assert_eq!(shard_union.len(), full.len());
+            shard_union.sort_unstable();
+            assert_eq!(shard_union, full);
+            for a in 0..per_shard_sets.len() {
+                for b in (a + 1)..per_shard_sets.len() {
+                    for item in &per_shard_sets[a] {
+                        assert!(!per_shard_sets[b].contains(item), "duplicate across shards");
+                    }
+                }
+            }
+
+            // 2. shard_count = 10 > 4 segments -> trailing shards visit 0 cleanly
+            let mut many_union: Vec<(u64, u32)> = Vec::new();
+            let mut non_empty = 0usize;
+            for s in 0..10u32 {
+                let mut part: Vec<(u64, u32)> = Vec::new();
+                let rc = pd_iter_hands_sharded(
+                    db_ptr,
+                    target_pid,
+                    -1,
+                    0,
+                    4,
+                    s,
+                    10,
+                    Some(collect_v2_cb),
+                    (&mut part as *mut Vec<(u64, u32)>).cast(),
+                );
+                assert!(rc >= 0);
+                if rc > 0 {
+                    non_empty += 1;
+                }
+                many_union.extend_from_slice(&part);
+            }
+            assert_eq!(non_empty, 4);
+            many_union.sort_unstable();
+            assert_eq!(many_union, full);
+        }
+
+        // 3. Invalid shard arguments -> -1 with last_error mentioning `pd_iter_hands_sharded`
+        let mut dummy: Vec<(u64, u32)> = Vec::new();
+        assert_eq!(
+            pd_iter_hands_sharded(
+                db_ptr,
+                0,
+                -1,
+                0,
+                4,
+                0,
+                0,
+                Some(collect_v2_cb),
+                (&mut dummy as *mut Vec<(u64, u32)>).cast(),
+            ),
+            -1
+        );
+        let err0 = unsafe { CStr::from_ptr(pd_last_error()) }.to_string_lossy().into_owned();
+        assert!(err0.contains("pd_iter_hands_sharded"), "err0={err0}");
+
+        assert_eq!(
+            pd_iter_hands_sharded(
+                db_ptr,
+                0,
+                -1,
+                0,
+                4,
+                3,
+                3,
+                Some(collect_v2_cb),
+                (&mut dummy as *mut Vec<(u64, u32)>).cast(),
+            ),
+            -1
+        );
+        let err1 = unsafe { CStr::from_ptr(pd_last_error()) }.to_string_lossy().into_owned();
+        assert!(err1.contains("pd_iter_hands_sharded"), "err1={err1}");
+
+        pd_close_db(db_ptr);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p0_06_p0_07_p1_10_ffi_guards_and_canonical_position() {
+        let dir = std::env::temp_dir().join(format!("pd_ffi_p06_p07_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        {
+            let _db = Database::open_or_create(&dir).unwrap();
+        }
+        let db_c = CString::new(dir.display().to_string()).unwrap();
+        let db_ptr = pd_open_db(db_c.as_ptr(), 0);
+        assert!(!db_ptr.is_null());
+
+        // P0-07: empty alias_name, overflowing alias_id, unknown room, and unknown subject.kind all Err!
+        let guard = read_db(db_ptr, "test").unwrap();
+        for bad_json in [
+            serde_json::json!({ "alias_name": "   " }),
+            serde_json::json!({ "alias_id": 9223372036854775808u64 }),
+            serde_json::json!({ "cohort_name": "" }),
+            serde_json::json!({ "player_name": "   " }),
+            serde_json::json!({ "room": "unknown001" }),
+            serde_json::json!({ "player_name": "Hero", "room": "unknown001" }),
+            serde_json::json!({ "subject": { "kind": "alias", "alias_name": "   " } }),
+            serde_json::json!({ "subject": { "kind": "mystery" } }),
+        ] {
+            assert!(
+                resolve_subject_from_val(&guard, &bad_json).is_err(),
+                "must reject invalid subject: {bad_json}"
+            );
+        }
+        assert!(matches!(
+            resolve_subject_from_val(&guard, &serde_json::json!({})),
+            Ok(Subject::AllPlayers)
+        ));
+        drop(guard);
+
+        // P0-06: active ScanGuard blocks write_db and pd_close_db cleanly without deadlock or UAF
+        {
+            let _scan = enter_scan(db_ptr, "test").unwrap();
+            assert!(write_db(db_ptr, "test_write").is_err());
+            pd_close_db(db_ptr);
+            let err = unsafe { CStr::from_ptr(pd_last_error()) }.to_string_lossy().into_owned();
+            assert!(err.contains("active streaming scan"), "unexpected close err: {err}");
+        }
+
+        // P1-10: pd_canonical_position shifts 7-max & 8-max UTG positions backwards from BTN
+        assert_eq!(pd_canonical_position(Position::Utg as u8, 7, 0, 0), Position::Utg2 as u8);
+        assert_eq!(pd_canonical_position(Position::Utg as u8, 8, 0, 0), Position::Utg1 as u8);
+        assert_eq!(pd_canonical_position(Position::Utg1 as u8, 8, 0, 0), Position::Utg2 as u8);
+        assert_eq!(pd_canonical_position(Position::Btn as u8, 2, 0, 0), Position::Btn as u8);
+
+        pd_close_db(db_ptr);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wave2_ffi_registry_close_strict_subjects_and_corrupt_idx() {
+        let dir = std::env::temp_dir().join(format!("pd_ffi_w2_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db_path = dir.join("w2.pddb");
+        {
+            let mut db = Database::open_or_create(&db_path).unwrap();
+            let raw = "PokerStars Hand #990001: Hold'em No Limit ($0.50/$1.00 USD) - 2026/12/01 12:00:00 UTC\n\
+                       Table 'Wave2' 6-max Seat #1 is the button\n\
+                       Seat 1: Alpha ($100.00 in chips)\n\
+                       Seat 2: Bravo ($100.00 in chips)\n\
+                       Alpha: posts small blind $0.50\n\
+                       Bravo: posts big blind $1.00\n\
+                       *** HOLE CARDS ***\n\
+                       Dealt to Alpha [As Ks]\n\
+                       Alpha: raises $1.50 to $2.00\n\
+                       Bravo: folds\n\
+                       Uncalled bet ($1.00) returned to Alpha\n\
+                       Alpha collected $2.00 from pot\n\
+                       *** SUMMARY ***\nTotal pot $2.00 | Rake $0\n";
+            let ch = pd_model::canonicalize_and_verify(
+                pd_parsers::parse_hand_auto(raw).unwrap(),
+                1,
+                1,
+            )
+            .unwrap();
+            db.ingest_hands("w2.txt", vec![ch], vec![]).unwrap();
+        }
+
+        let db_c = CString::new(db_path.display().to_string()).unwrap();
+        let db_ptr = pd_open_db(db_c.as_ptr(), 1);
+        assert!(!db_ptr.is_null());
+
+        let ident = unsafe { take_json(pd_db_identity_json(db_ptr)) };
+        assert_eq!(ident["ok"], true);
+        assert!(!ident["db_uuid"].as_str().unwrap_or("").is_empty());
+        assert!(!ident["db_snapshot_sig"].as_str().unwrap_or("").is_empty());
+
+        let players = unsafe { take_json(pd_list_players_json(db_ptr, -1, ptr::null(), 50, 0)) };
+        let alpha_id = players["players"][0]["player_id"].as_u64().unwrap();
+
+        // Strict subject conflict & room mismatch checks
+        {
+            let guard = read_db(db_ptr, "test_subj").unwrap();
+            for bad_json in [
+                serde_json::json!({ "player_id": alpha_id, "alias_name": "TeamA" }),
+                serde_json::json!({ "player_id": alpha_id, "player_name": "Alpha" }),
+                serde_json::json!({ "alias_name": "TeamA", "room": "PokerStars" }),
+                serde_json::json!({ "cohort_name": "RegPool", "room": "PokerStars" }),
+                serde_json::json!({ "subject": { "kind": "player", "player_id": alpha_id, "name": "Alpha" } }),
+                serde_json::json!({ "subject": { "kind": "alias", "alias_name": "TeamA", "alias_id": 1 } }),
+                serde_json::json!({ "subject": { "kind": "all", "room": "PokerStars" } }),
+                serde_json::json!({ "player_id": alpha_id, "room": "GGPoker" }),
+                serde_json::json!({ "player_id": alpha_id, "room": "unknown_room_xyz" }),
+                serde_json::json!({ "subject": { "kind": "player", "player_id": alpha_id, "room": "GGPoker" } }),
+            ] {
+                assert!(
+                    resolve_subject_from_val(&guard, &bad_json).is_err(),
+                    "must reject conflicting/mismatched selector: {bad_json}"
+                );
+            }
+            assert!(matches!(
+                resolve_subject_from_val(
+                    &guard,
+                    &serde_json::json!({ "player_id": alpha_id, "room": "PokerStars" })
+                ),
+                Ok(Subject::SinglePlayer(pid)) if pid == alpha_id
+            ));
+        }
+
+        // Concurrent readers + pd_close_db must synchronize cleanly without UAF/panic; post-close & double-close stay safe
+        let db_addr = db_ptr as usize;
+        let reader_jh = std::thread::spawn(move || {
+            let h = db_addr as *mut PdDbHandle;
+            for _ in 0..40 {
+                let res = unsafe { take_json(pd_db_summary_json(h)) };
+                assert!(res.get("ok").is_some(), "unexpected summary payload: {res}");
+            }
+        });
+        std::thread::yield_now();
+        pd_close_db(db_ptr);
+        reader_jh.join().expect("reader thread must exit cleanly");
+        pd_close_db(db_ptr); // Double close must be safe no-op
+
+        let after_close = unsafe { take_json(pd_db_summary_json(db_ptr)) };
+        assert_eq!(after_close["ok"], false);
+        assert!(
+            after_close["error"]
+                .as_str()
+                .unwrap_or("")
+                .to_ascii_lowercase()
+                .contains("closed"),
+            "post-close error should mention closed: {after_close}"
+        );
+
+        // Corrupt hand_players.idx -> FFI streaming iterators return -1 with pd_last_error
+        let mut idx_corrupted = 0usize;
+        for entry in std::fs::read_dir(db_path.join("segments")).unwrap().flatten() {
+            let p = entry.path();
+            if p.is_dir() && p.join("hand_players.idx").is_file() {
+                std::fs::write(p.join("hand_players.idx"), b"BADIDX").unwrap();
+                idx_corrupted += 1;
+            }
+        }
+        assert_eq!(idx_corrupted, 1);
+
+        let bad_ptr = pd_open_db(db_c.as_ptr(), 1);
+        assert!(!bad_ptr.is_null());
+        extern "C" fn noop_v2_cb(
+            _items: *const PdHandBatchItemV2,
+            _count: usize,
+            _ud: *mut c_void,
+        ) -> i32 {
+            0
+        }
+        let rc = pd_iter_hands_filtered(bad_ptr, 0, -1, 0, 16, Some(noop_v2_cb), ptr::null_mut());
+        assert_eq!(rc, -1, "corrupt hand_players.idx must fail closed with -1");
+        let err_s = unsafe { CStr::from_ptr(pd_last_error()) }.to_string_lossy().into_owned();
+        assert!(!err_s.is_empty());
+
+        pd_close_db(bad_ptr);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v5100_ffi_subject_disambiguation_conflicting_pot_and_corrupt_csr() {
+        let dir = std::env::temp_dir().join(format!("pd_ffi_v5100_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("ffi_v5100.pddb");
+
+        let mut h_ps_raw = "\
+PokerStars Hand #551001: Hold'em No Limit ($0.50/$1.00 USD) - 2026/12/01 12:00:00 UTC
+Table 'PS1' 6-max Seat #1 is the button
+Seat 1: SameNick ($20.00 in chips)
+Seat 2: SoloNick ($20.00 in chips)
+SameNick: posts small blind $0.50
+SoloNick: posts big blind $1.00
+*** HOLE CARDS ***
+Dealt to SameNick [As Ah]
+Dealt to SoloNick [Kd Kc]
+SameNick: raises $19.50 to $20.00 and is all-in
+SoloNick: calls $19.00 and is all-in
+*** FLOP *** [2c 7d 9h]
+*** TURN *** [Jc]
+*** RIVER *** [4s]
+SameNick collected $40.00 from pot
+*** SUMMARY ***
+Total pot $40.00 | Rake $0
+"
+        .to_string();
+        let h_gg_raw = "\
+Poker Hand #HD551002: Hold'em No Limit ($0.50/$1.00) - 2026/12/01 12:05:00
+Table 'GG1' 6-max Seat #1 is the button
+Seat 1: SameNick ($20.00 in chips)
+Seat 2: GgVillain ($20.00 in chips)
+SameNick: posts small blind $0.50
+GgVillain: posts big blind $1.00
+*** HOLE CARDS ***
+Dealt to SameNick [Qd Qs]
+SameNick: folds
+Uncalled bet ($0.50) returned to GgVillain
+GgVillain collected $1.00 from pot
+*** SUMMARY ***
+Total pot $1.00 | Rake $0
+";
+
+        let ps_ch = pd_model::canonicalize_and_verify(
+            pd_parsers::parse_hand_auto(&h_ps_raw).unwrap(),
+            1,
+            1,
+        )
+        .unwrap();
+        let gg_ch = pd_model::canonicalize_and_verify(
+            pd_parsers::parse_hand_auto(h_gg_raw).unwrap(),
+            2,
+            1,
+        )
+        .unwrap();
+        // Also ingest one hand marked ALLIN_EV_CONFLICTING_POT
+        h_ps_raw = h_ps_raw.replace("551001", "551003");
+        let mut conf_ch = pd_model::canonicalize_and_verify(
+            pd_parsers::parse_hand_auto(&h_ps_raw).unwrap(),
+            3,
+            1,
+        )
+        .unwrap();
+        conf_ch.raw_text = "*** SUMMARY ***\nTotal pot $40.00 | Main pot $5.00. Side pot $35.00.\n".to_string();
+        let ev_res = pd_equity::compute_allin_ev(&mut conf_ch);
+        assert_eq!(ev_res.method, pd_equity::EvMethod::ConflictingMainPot);
+        assert_ne!(conf_ch.hand_rec.flags & hand_flags::ALLIN_EV_CONFLICTING_POT, 0);
+
+        let (ps_same_pid, gg_same_pid, solo_pid, conf_uid) = {
+            let mut db = pd_storage::Database::open_or_create(&db_path).unwrap();
+            db.ingest_hands("v5100.txt", vec![ps_ch, gg_ch, conf_ch], vec![]).unwrap();
+            let p1 = db.resolve_player_id(Room::PokerStars, "SameNick").unwrap().unwrap();
+            let p2 = db.resolve_player_id(Room::GGPoker, "SameNick").unwrap().unwrap();
+            let p3 = db.resolve_player_id(Room::PokerStars, "SoloNick").unwrap().unwrap();
+            let c_uid = db.segments()[0].hands()[2].hand_uid;
+            (p1, p2, p3, c_uid)
+        };
+
+        let db_c = CString::new(db_path.display().to_string()).unwrap();
+        let db_ptr = pd_open_db(db_c.as_ptr(), 1);
+        assert!(!db_ptr.is_null());
+
+        {
+            let guard = read_db(db_ptr, "v5100_subj").unwrap();
+            // 1. Conflicting player_name + name in subject.kind='player' rejected
+            let err_conf = resolve_subject_from_val(
+                &guard,
+                &serde_json::json!({
+                    "subject": { "kind": "player", "player_name": "SameNick", "name": "OtherNick" }
+                }),
+            )
+            .unwrap_err();
+            assert!(err_conf.contains("conflicting"), "unexpected err: {err_conf}");
+
+            // 2. Ambiguous cross-room player_name without room rejected
+            let err_amb = resolve_subject_from_val(
+                &guard,
+                &serde_json::json!({ "player_name": "SameNick" }),
+            )
+            .unwrap_err();
+            assert!(err_amb.contains("ambiguous"), "unexpected err: {err_amb}");
+            assert!(err_amb.contains("specify room or player_id"), "got: {err_amb}");
+
+            // 3. Explicit room disambiguates cleanly
+            assert!(matches!(
+                resolve_subject_from_val(&guard, &serde_json::json!({ "player_name": "SameNick", "room": "GGPoker" })),
+                Ok(Subject::SinglePlayer(pid)) if pid == gg_same_pid
+            ));
+            assert!(matches!(
+                resolve_subject_from_val(&guard, &serde_json::json!({ "player_name": "SameNick", "room": "PokerStars" })),
+                Ok(Subject::SinglePlayer(pid)) if pid == ps_same_pid
+            ));
+
+            // 4. Unique player_name without room succeeds
+            assert!(matches!(
+                resolve_subject_from_val(&guard, &serde_json::json!({ "player_name": "SoloNick" })),
+                Ok(Subject::SinglePlayer(pid)) if pid == solo_pid
+            ));
+        }
+
+        // 5. pd_get_hand_json exposes allin_ev_available=false + conflicting_main_pot
+        let h_json = unsafe { take_json(pd_get_hand_json(db_ptr, conf_uid)) };
+        assert_eq!(h_json["ok"], true);
+        assert_eq!(h_json["hand"]["allin_ev_available"], false);
+        assert_eq!(
+            h_json["hand"]["allin_ev_unavailable_reason"],
+            "conflicting_main_pot"
+        );
+        pd_close_db(db_ptr);
+
+        // 6. Corrupt CSR entry (`end > n_ph`) in `player_csr.idx` causes pd_iter_player_hands to fail closed with -1
+        let mut idx_path_opt = None;
+        for entry in std::fs::read_dir(db_path.join("segments")).unwrap().flatten() {
+            let p = entry.path().join("player_csr.idx");
+            if p.is_file() {
+                idx_path_opt = Some(p);
+                break;
+            }
+        }
+        let idx_path = idx_path_opt.expect("player_csr.idx must exist in segment dir");
+        let mut idx_bytes = std::fs::read(&idx_path).unwrap();
+        let mut patched = false;
+        for chunk in idx_bytes.chunks_exact_mut(24) {
+            let pid = u64::from_le_bytes(chunk[0..8].try_into().unwrap());
+            if pid == ps_same_pid {
+                chunk[16..20].copy_from_slice(&999u32.to_le_bytes());
+                patched = true;
+                break;
+            }
+        }
+        assert!(patched, "ps_same_pid entry missing from player_csr.idx");
+        std::fs::write(&idx_path, idx_bytes).unwrap();
+
+        let bad_ptr = pd_open_db(db_c.as_ptr(), 1);
+        assert!(!bad_ptr.is_null());
+        extern "C" fn noop_ph_cb(
+            _items: *const PdPlayerHandBatchItem,
+            _count: usize,
+            _ud: *mut c_void,
+        ) -> i32 {
+            0
+        }
+        let rc = pd_iter_player_hands(bad_ptr, ps_same_pid, 16, Some(noop_ph_cb), ptr::null_mut());
+        assert_eq!(rc, -1, "corrupt CSR count must fail closed in pd_iter_player_hands");
+        let err_s = unsafe { CStr::from_ptr(pd_last_error()) }.to_string_lossy().into_owned();
+        assert!(!err_s.is_empty());
+
+        pd_close_db(bad_ptr);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v5100_wave4_raw_scan_zero_rows_and_cross_room_pid() {
+        let dir = std::env::temp_dir().join(format!("pd_ffi_wave4_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("wave4_b2.pddb");
+
+        let h1_raw = "\
+PokerStars Hand #561001: Hold'em No Limit ($0.50/$1.00 USD) - 2026/12/01 12:00:00 UTC
+Table 'W4A' 6-max Seat #1 is the button
+Seat 1: Alpha ($50.00 in chips)
+Seat 2: Bravo ($50.00 in chips)
+Alpha: posts small blind $0.50
+Bravo: posts big blind $1.00
+*** HOLE CARDS ***
+Dealt to Alpha [As Ah]
+Alpha: folds
+Uncalled bet ($0.50) returned to Bravo
+Bravo collected $1.00 from pot
+*** SUMMARY ***
+Total pot $1.00 | Rake $0
+";
+        let h2_raw = h1_raw.replace("561001", "561002");
+        let ch1 = pd_model::canonicalize_and_verify(pd_parsers::parse_hand_auto(h1_raw).unwrap(), 1, 1).unwrap();
+        let ch2 = pd_model::canonicalize_and_verify(pd_parsers::parse_hand_auto(&h2_raw).unwrap(), 2, 1).unwrap();
+
+        let alpha_pid = {
+            let mut db = pd_storage::Database::open_or_create(&db_path).unwrap();
+            db.ingest_hands("w4.txt", vec![ch1, ch2], vec![]).unwrap();
+            db.resolve_player_id(Room::PokerStars, "Alpha").unwrap().unwrap()
+        };
+
+        let mut seg_dir_opt = None;
+        for entry in std::fs::read_dir(db_path.join("segments")).unwrap().flatten() {
+            if entry.path().join("hands.bin").is_file() {
+                seg_dir_opt = Some(entry.path());
+                break;
+            }
+        }
+        let seg_dir = seg_dir_opt.expect("segment dir");
+        extern "C" fn count_ph_cb(
+            _items: *const PdPlayerHandBatchItem,
+            count: usize,
+            ud: *mut c_void,
+        ) -> i32 {
+            let total = unsafe { &mut *(ud as *mut usize) };
+            *total += count;
+            0
+        }
+        extern "C" fn count_h_cb(
+            _items: *const PdHandBatchItem,
+            count: usize,
+            ud: *mut c_void,
+        ) -> i32 {
+            let total = unsafe { &mut *(ud as *mut usize) };
+            *total += count;
+            0
+        }
+
+        // Case 1: shrink hand #1 table_max=1 -> seat_no=2 exceeds max_valid_seat_no -> batch_size=1 emits 0 rows
+        let orig_hands = std::fs::read(seg_dir.join("hands.bin")).unwrap();
+        let mut bad_seat_hands = orig_hands.clone();
+        assert!(bad_seat_hands.len() >= std::mem::size_of::<pd_model::HandRec>());
+        unsafe {
+            let mut rec0: pd_model::HandRec = std::ptr::read_unaligned(bad_seat_hands.as_ptr().cast());
+            rec0.table_max = 1;
+            rec0.n_players = 1;
+            std::ptr::write_unaligned(bad_seat_hands.as_mut_ptr().cast(), rec0);
+        }
+        std::fs::write(seg_dir.join("hands.bin"), &bad_seat_hands).unwrap();
+
+        let db_c = CString::new(db_path.display().to_string()).unwrap();
+        for no_hp in [false, true] {
+            if no_hp {
+                let _ = std::fs::remove_file(seg_dir.join("hand_players.idx"));
+            }
+            let ptr1 = pd_open_db(db_c.as_ptr(), 1);
+            assert!(!ptr1.is_null());
+            let mut got_a = 0usize;
+            assert_eq!(pd_iter_player_hands(ptr1, alpha_pid, 1, Some(count_ph_cb), (&mut got_a) as *mut usize as *mut c_void), -1);
+            assert_eq!(got_a, 0, "no_hp={no_hp}: single-PID scan leaked rows before failing");
+            let mut got_all = 0usize;
+            assert_eq!(pd_iter_player_hands(ptr1, 0, 1, Some(count_ph_cb), (&mut got_all) as *mut usize as *mut c_void), -1);
+            assert_eq!(got_all, 0, "no_hp={no_hp}: pid=0 scan leaked partial hand rows before failing");
+            let mut got_h = 0usize;
+            assert_eq!(pd_iter_hands(ptr1, -1, 0, 1, Some(count_h_cb), (&mut got_h) as *mut usize as *mut c_void), -1);
+            assert_eq!(got_h, 0, "no_hp={no_hp}: pd_iter_hands leaked rows before failing");
+            pd_close_db(ptr1);
+        }
+
+        // Case 2: cross-room PID (flip hand[0] room_id from PokerStars to GGPoker) rejected with 0 rows
+        let mut cross_hands = orig_hands;
+        unsafe {
+            let mut rec0: pd_model::HandRec = std::ptr::read_unaligned(cross_hands.as_ptr().cast());
+            rec0.room_id = Room::GGPoker as u8;
+            std::ptr::write_unaligned(cross_hands.as_mut_ptr().cast(), rec0);
+        }
+        std::fs::write(seg_dir.join("hands.bin"), &cross_hands).unwrap();
+        let ptr2 = pd_open_db(db_c.as_ptr(), 1);
+        assert!(!ptr2.is_null());
+        let mut got_cross_all = 0usize;
+        assert_eq!(pd_iter_player_hands(ptr2, 0, 1, Some(count_ph_cb), (&mut got_cross_all) as *mut usize as *mut c_void), -1);
+        assert_eq!(got_cross_all, 0);
+        let mut got_cross_one = 0usize;
+        assert_eq!(pd_iter_player_hands(ptr2, alpha_pid, 1, Some(count_ph_cb), (&mut got_cross_one) as *mut usize as *mut c_void), -1);
+        assert_eq!(got_cross_one, 0);
+        pd_close_db(ptr2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v5100_wave5_b2_dup_seat_row21_batch1_zero_rows_and_csr_gap() {
+        let dir = std::env::temp_dir().join(format!("pd_ffi_wave5_b2_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("wave5_b2.pddb");
+
+        let base_hand = "\
+PokerStars Hand #562000: Hold'em No Limit ($0.50/$1.00 USD) - 2026/12/01 12:00:00 UTC
+Table 'W5B2' 6-max Seat #1 is the button
+Seat 1: Alpha ($50.00 in chips)
+Seat 2: Bravo ($50.00 in chips)
+Alpha: posts small blind $0.50
+Bravo: posts big blind $1.00
+*** HOLE CARDS ***
+Dealt to Alpha [As Ah]
+Alpha: folds
+Uncalled bet ($0.50) returned to Bravo
+Bravo collected $1.00 from pot
+*** SUMMARY ***
+Total pot $1.00 | Rake $0
+";
+        let mut hands = Vec::with_capacity(12);
+        for i in 0..12u64 {
+            let txt = base_hand.replace("562000", &(562001 + i).to_string());
+            let ch = pd_model::canonicalize_and_verify(
+                pd_parsers::parse_hand_auto(&txt).unwrap(),
+                i + 1,
+                1,
+            )
+            .unwrap();
+            hands.push(ch);
+        }
+
+        let alpha_pid = {
+            let mut db = pd_storage::Database::open_or_create(&db_path).unwrap();
+            db.ingest_hands("w5b2.txt", hands, vec![]).unwrap();
+            db.resolve_player_id(Room::PokerStars, "Alpha").unwrap().unwrap()
+        };
+
+        let mut seg_dir_opt = None;
+        for entry in std::fs::read_dir(db_path.join("segments")).unwrap().flatten() {
+            if entry.path().join("hands.bin").is_file() {
+                seg_dir_opt = Some(entry.path());
+                break;
+            }
+        }
+        let seg_dir = seg_dir_opt.expect("segment dir");
+
+        // Mutate player_hands.zst row 21 / hand #0 (Astra R5 row 21: dup `seat_no` in first hand with `hand_players.idx` intact!)
+        // so that `batch_size = 1` must emit ZERO rows before returning `-1`.
+        let seg = pd_storage::SegmentReader::open(&seg_dir).unwrap();
+        let mut all_recs = seg.read_all_player_hands_ephemeral().unwrap();
+        assert_eq!(all_recs.len(), 24);
+        let h0_idx_b = all_recs
+            .iter()
+            .position(|r| r.hand_local_idx == 0 && r.seat_idx == 1)
+            .unwrap();
+        let h0_peer = all_recs
+            .iter()
+            .find(|r| r.hand_local_idx == 0 && r.seat_idx == 0)
+            .copied()
+            .unwrap();
+        all_recs[h0_idx_b].seat_no = h0_peer.seat_no;
+        drop(seg);
+
+        let ph_bytes: &[u8] = unsafe {
+            std::slice::from_raw_parts(
+                all_recs.as_ptr().cast::<u8>(),
+                all_recs.len() * std::mem::size_of::<PlayerHandRec>(),
+            )
+        };
+        let compressed = pd_storage::segment::compress_block(ph_bytes, 1).unwrap();
+        std::fs::write(seg_dir.join("player_hands.zst"), &compressed).unwrap();
+        let blk_entry = pd_storage::segment::PlayerBlockEntry {
+            first_rec_idx: 0,
+            rec_count: all_recs.len() as u32,
+            compressed_len: compressed.len() as u32,
+            block_offset: 0,
+        };
+        let blk_bytes: &[u8] = unsafe {
+            std::slice::from_raw_parts(
+                (&blk_entry as *const pd_storage::segment::PlayerBlockEntry).cast::<u8>(),
+                std::mem::size_of::<pd_storage::segment::PlayerBlockEntry>(),
+            )
+        };
+        std::fs::write(seg_dir.join("player_blocks.idx"), blk_bytes).unwrap();
+
+        extern "C" fn count_ph_cb(
+            _items: *const PdPlayerHandBatchItem,
+            count: usize,
+            ud: *mut c_void,
+        ) -> i32 {
+            let total = unsafe { &mut *(ud as *mut usize) };
+            *total += count;
+            0
+        }
+        extern "C" fn count_h_cb(
+            _items: *const PdHandBatchItem,
+            count: usize,
+            ud: *mut c_void,
+        ) -> i32 {
+            let total = unsafe { &mut *(ud as *mut usize) };
+            *total += count;
+            0
+        }
+        extern "C" fn count_v2_cb(
+            _items: *const PdHandBatchItemV2,
+            count: usize,
+            ud: *mut c_void,
+        ) -> i32 {
+            let total = unsafe { &mut *(ud as *mut usize) };
+            *total += count;
+            0
+        }
+
+        let db_c = CString::new(db_path.display().to_string()).unwrap();
+        let ptr1 = pd_open_db(db_c.as_ptr(), 1);
+        assert!(!ptr1.is_null());
+
+        let mut got = 0usize;
+        assert_eq!(pd_iter_player_hands(ptr1, alpha_pid, 1, Some(count_ph_cb), (&mut got) as *mut usize as *mut c_void), -1);
+        assert_eq!(got, 0, "pd_iter_player_hands(pid) leaked rows before failing at row 21");
+
+        got = 0;
+        assert_eq!(pd_iter_player_hands(ptr1, 0, 1, Some(count_ph_cb), (&mut got) as *mut usize as *mut c_void), -1);
+        assert_eq!(got, 0, "pd_iter_player_hands(0) leaked rows before failing at row 21");
+
+        got = 0;
+        assert_eq!(pd_iter_hands(ptr1, -1, 0, 1, Some(count_h_cb), (&mut got) as *mut usize as *mut c_void), -1);
+        assert_eq!(got, 0, "pd_iter_hands leaked rows before failing at row 21");
+
+        got = 0;
+        assert_eq!(pd_iter_hands_filtered(ptr1, alpha_pid, -1, 0, 1, Some(count_v2_cb), (&mut got) as *mut usize as *mut c_void), -1);
+        assert_eq!(got, 0, "pd_iter_hands_filtered(pid) leaked rows before failing at row 21");
+
+        got = 0;
+        assert_eq!(pd_iter_hands_filtered(ptr1, 0, -1, 0, 1, Some(count_v2_cb), (&mut got) as *mut usize as *mut c_void), -1);
+        assert_eq!(got, 0, "pd_iter_hands_filtered(0) leaked rows before failing at row 21");
+
+        pd_close_db(ptr1);
+
+        // 2-segment gap.py check: seg_1 clean + seg_2 `[1, 2, 4] -> [1, 3, 4]` -> pd_iter_player_hands emits 0 rows before -1
+        let db2_path = dir.join("wave5_gap2.pddb");
+        let h_gap_seed = "\
+PokerStars Hand #563001: Hold'em No Limit ($0.50/$1.00 USD) - 2026/12/01 12:00:00 UTC
+Table 'GAP1' 6-max Seat #1 is the button
+Seat 1: Alpha ($50.00 in chips)
+Seat 2: Bravo ($50.00 in chips)
+Seat 3: CharlieGap ($50.00 in chips)
+Alpha: posts small blind $0.50
+Bravo: posts big blind $1.00
+CharlieGap: folds
+*** HOLE CARDS ***
+Dealt to Alpha [As Ah]
+Alpha: folds
+Uncalled bet ($0.50) returned to Bravo
+Bravo collected $1.00 from pot
+*** SUMMARY ***
+Total pot $1.00 | Rake $0
+";
+        let h_seg2 = "\
+PokerStars Hand #563002: Hold'em No Limit ($0.50/$1.00 USD) - 2026/12/01 12:05:00 UTC
+Table 'GAP2' 6-max Seat #1 is the button
+Seat 1: Alpha ($50.00 in chips)
+Seat 2: Bravo ($50.00 in chips)
+Seat 3: Delta ($50.00 in chips)
+Alpha: posts small blind $0.50
+Bravo: posts big blind $1.00
+Delta: folds
+*** HOLE CARDS ***
+Dealt to Alpha [Ks Kh]
+Alpha: folds
+Uncalled bet ($0.50) returned to Bravo
+Bravo collected $1.00 from pot
+*** SUMMARY ***
+Total pot $1.00 | Rake $0
+";
+        let (bravo_pid, charlie_pid) = {
+            let mut db = pd_storage::Database::open_or_create(&db2_path).unwrap();
+            db.ingest_hands(
+                "s1.txt",
+                vec![pd_model::canonicalize_and_verify(
+                    pd_parsers::parse_hand_auto(h_gap_seed).unwrap(),
+                    1,
+                    1,
+                )
+                .unwrap()],
+                vec![],
+            )
+            .unwrap();
+            db.ingest_hands(
+                "s2.txt",
+                vec![pd_model::canonicalize_and_verify(
+                    pd_parsers::parse_hand_auto(h_seg2).unwrap(),
+                    2,
+                    1,
+                )
+                .unwrap()],
+                vec![],
+            )
+            .unwrap();
+            (
+                db.resolve_player_id(Room::PokerStars, "Bravo").unwrap().unwrap(),
+                db.resolve_player_id(Room::PokerStars, "CharlieGap").unwrap().unwrap(),
+            )
+        };
+        let mut seg_dirs: Vec<_> = std::fs::read_dir(db2_path.join("segments"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.join("hands.bin").is_file())
+            .collect();
+        seg_dirs.sort();
+        assert_eq!(seg_dirs.len(), 2);
+        let seg2_csr_path = seg_dirs[1].join("player_csr.idx");
+        let mut csr_b = std::fs::read(&seg2_csr_path).unwrap();
+        let mut swapped = false;
+        for chunk in csr_b.chunks_exact_mut(24) {
+            let pid = u64::from_le_bytes(chunk[0..8].try_into().unwrap());
+            if pid == bravo_pid {
+                chunk[0..8].copy_from_slice(&charlie_pid.to_le_bytes());
+                swapped = true;
+                break;
+            }
+        }
+        assert!(swapped);
+        std::fs::write(&seg2_csr_path, &csr_b).unwrap();
+
+        let db2_c = CString::new(db2_path.display().to_string()).unwrap();
+        for drop_integ in [false, true] {
+            if drop_integ {
+                let _ = std::fs::remove_file(seg_dirs[1].join("csr_integrity.bin"));
+            }
+            let ptr_gap = pd_open_db(db2_c.as_ptr(), 1);
+            assert!(!ptr_gap.is_null());
+            let mut got_gap = 0usize;
+            assert_eq!(
+                pd_iter_player_hands(ptr_gap, bravo_pid, 1, Some(count_ph_cb), (&mut got_gap) as *mut usize as *mut c_void),
+                -1
+            );
+            assert_eq!(got_gap, 0, "drop_integ={drop_integ}: seg_1 leaked rows before seg_2 gap.py failure");
+            pd_close_db(ptr_gap);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v5100_wave5b_b2_513_legacy_e0_and_peer_room_e0() {
+        let dir = std::env::temp_dir().join(format!(
+            "pd_ffi_wave5b_b2_{}_{}",
+            std::process::id(),
+            env!("CARGO_PKG_VERSION").replace('.', "_")
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        extern "C" fn count_ph_cb(
+            _items: *const PdPlayerHandBatchItem,
+            count: usize,
+            ud: *mut c_void,
+        ) -> i32 {
+            let total = unsafe { &mut *(ud as *mut usize) };
+            *total += count;
+            0
+        }
+        extern "C" fn count_h_cb(
+            _items: *const PdHandBatchItem,
+            count: usize,
+            ud: *mut c_void,
+        ) -> i32 {
+            let total = unsafe { &mut *(ud as *mut usize) };
+            *total += count;
+            0
+        }
+        extern "C" fn count_v2_cb(
+            _items: *const PdHandBatchItemV2,
+            count: usize,
+            ud: *mut c_void,
+        ) -> i32 {
+            let total = unsafe { &mut *(ud as *mut usize) };
+            *total += count;
+            0
+        }
+
+        let assert_all_e0 = |db_path: &std::path::Path, target_pid: u64, label: &str| {
+            let db_c = CString::new(db_path.display().to_string()).unwrap();
+            let ptr = pd_open_db(db_c.as_ptr(), 1);
+            assert!(!ptr.is_null(), "{label}: open_db failed");
+
+            let mut got = 0usize;
+            assert_eq!(pd_iter_player_hands(ptr, target_pid, 1, Some(count_ph_cb), (&mut got) as *mut usize as *mut c_void), -1, "{label}: fp_pid");
+            assert_eq!(got, 0, "{label}: fp_pid leaked {got} rows");
+
+            got = 0;
+            assert_eq!(pd_iter_player_hands(ptr, 0, 1, Some(count_ph_cb), (&mut got) as *mut usize as *mut c_void), -1, "{label}: fp0");
+            assert_eq!(got, 0, "{label}: fp0 leaked {got} rows");
+
+            got = 0;
+            assert_eq!(pd_iter_hands(ptr, -1, 0, 1, Some(count_h_cb), (&mut got) as *mut usize as *mut c_void), -1, "{label}: fh");
+            assert_eq!(got, 0, "{label}: fh leaked {got} rows");
+
+            got = 0;
+            assert_eq!(pd_iter_hands_filtered(ptr, target_pid, -1, 0, 1, Some(count_v2_cb), (&mut got) as *mut usize as *mut c_void), -1, "{label}: fv2_pid");
+            assert_eq!(got, 0, "{label}: fv2_pid leaked {got} rows");
+
+            got = 0;
+            assert_eq!(pd_iter_hands_filtered(ptr, 0, -1, 0, 1, Some(count_v2_cb), (&mut got) as *mut usize as *mut c_void), -1, "{label}: fv2_0");
+            assert_eq!(got, 0, "{label}: fv2_0 leaked {got} rows");
+
+            pd_close_db(ptr);
+        };
+
+        let mk_ps_hh = |id: u64, seat1: &str, seat2: &str, seat3: Option<&str>| {
+            let s3_hdr = seat3
+                .map(|n| format!("Seat 3: {n} ($50.00 in chips)\n"))
+                .unwrap_or_default();
+            let s3_fold = seat3
+                .map(|n| format!("{n}: folds\n"))
+                .unwrap_or_default();
+            format!(
+                "PokerStars Hand #{}: Hold'em No Limit ($0.50/$1.00 USD) - 2026/12/01 12:{:02}:{:02} UTC\n\
+                 Table 'B2FFI' 6-max Seat #1 is the button\n\
+                 Seat 1: {seat1} ($50.00 in chips)\n\
+                 Seat 2: {seat2} ($50.00 in chips)\n\
+                 {s3_hdr}\
+                 {seat1}: posts small blind $0.50\n\
+                 {seat2}: posts big blind $1.00\n\
+                 *** HOLE CARDS ***\n\
+                 Dealt to {seat1} [As Ah]\n\
+                 {s3_fold}{seat1}: folds\n\
+                 Uncalled bet ($0.50) returned to {seat2}\n\
+                 {seat2} collected $1.00 from pot\n\
+                 *** SUMMARY ***\n\
+                 Total pot $1.00 | Rake $0\n",
+                800_000 + id,
+                (id / 60) % 60,
+                id % 60
+            )
+        };
+
+        // 1. 2-segment 513-key legacy gap + balanced across H1 and H0 -> E0 across all 5 iterators
+        for (case, drop_hp) in [
+            ("gap", false),
+            ("gap", true),
+            ("balanced", false),
+            ("balanced", true),
+        ] {
+            let db_path = dir.join(format!("b513_{case}_{drop_hp}.pddb"));
+            let mut seg2_hands = Vec::with_capacity(513);
+            for i in 0..513usize {
+                let p3 = if i < 3 {
+                    "Delta".to_string()
+                } else {
+                    format!("Other{i}")
+                };
+                seg2_hands.push(
+                    pd_model::canonicalize_and_verify(
+                        pd_parsers::parse_hand_auto(&mk_ps_hh(10 + i as u64, "Bravo", "Alpha", Some(&p3)))
+                            .unwrap(),
+                        10 + i as u64,
+                        1,
+                    )
+                    .unwrap(),
+                );
+            }
+            let (alpha_pid, bravo_pid, gap_pid) = {
+                let mut db = pd_storage::Database::open_or_create(&db_path).unwrap();
+                db.ingest_hands(
+                    "s1.txt",
+                    vec![pd_model::canonicalize_and_verify(
+                        pd_parsers::parse_hand_auto(&mk_ps_hh(1, "Alpha", "Bravo", Some("CharlieGap")))
+                            .unwrap(),
+                        1,
+                        1,
+                    )
+                    .unwrap()],
+                    vec![],
+                )
+                .unwrap();
+                db.ingest_hands("s2.txt", seg2_hands, vec![]).unwrap();
+                (
+                    db.resolve_player_id(Room::PokerStars, "Alpha").unwrap().unwrap(),
+                    db.resolve_player_id(Room::PokerStars, "Bravo").unwrap().unwrap(),
+                    db.resolve_player_id(Room::PokerStars, "CharlieGap").unwrap().unwrap(),
+                )
+            };
+            let mut seg_dirs: Vec<_> = std::fs::read_dir(db_path.join("segments"))
+                .unwrap()
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.join("hands.bin").is_file())
+                .collect();
+            seg_dirs.sort();
+            assert_eq!(seg_dirs.len(), 2);
+            let s2 = &seg_dirs[1];
+            let mut csr_b = std::fs::read(s2.join("player_csr.idx")).unwrap();
+            assert_eq!(csr_b.len(), 513 * 24);
+            let find_idx = |target_pid: u64| -> usize {
+                csr_b
+                    .chunks_exact(24)
+                    .position(|c| u64::from_le_bytes(c[0..8].try_into().unwrap()) == target_pid)
+                    .unwrap()
+            };
+            if case == "gap" {
+                let idx = find_idx(bravo_pid);
+                csr_b[idx * 24..idx * 24 + 8].copy_from_slice(&gap_pid.to_le_bytes());
+            } else {
+                let i0 = find_idx(alpha_pid);
+                let i1 = find_idx(bravo_pid);
+                let c0 = u32::from_le_bytes(csr_b[i0 * 24 + 16..i0 * 24 + 20].try_into().unwrap());
+                let o1 = u64::from_le_bytes(csr_b[i1 * 24 + 8..i1 * 24 + 16].try_into().unwrap());
+                let c1 = u32::from_le_bytes(csr_b[i1 * 24 + 16..i1 * 24 + 20].try_into().unwrap());
+                csr_b[i0 * 24 + 16..i0 * 24 + 20].copy_from_slice(&(c0 + 1).to_le_bytes());
+                csr_b[i1 * 24 + 8..i1 * 24 + 16].copy_from_slice(&(o1 + 1).to_le_bytes());
+                csr_b[i1 * 24 + 16..i1 * 24 + 20].copy_from_slice(&(c1 - 1).to_le_bytes());
+            }
+            std::fs::write(s2.join("player_csr.idx"), &csr_b).unwrap();
+            std::fs::remove_file(s2.join("csr_integrity.bin")).unwrap();
+            if drop_hp {
+                std::fs::remove_file(s2.join("hand_players.idx")).unwrap();
+            }
+            assert_all_e0(&db_path, bravo_pid, &format!("513-{case}-H{}", !drop_hp));
+        }
+
+        // 2. Peer room mismatch (`Alpha` mutated to CoinPoker while querying `Bravo`) -> E0 across all 5 iterators
+        {
+            let db_path = dir.join("peer_e0.pddb");
+            let (alpha_pid, bravo_pid) = {
+                let mut db = pd_storage::Database::open_or_create(&db_path).unwrap();
+                db.ingest_hands(
+                    "s1.txt",
+                    vec![pd_model::canonicalize_and_verify(
+                        pd_parsers::parse_hand_auto(&mk_ps_hh(100, "Alpha", "Bravo", None)).unwrap(),
+                        1,
+                        1,
+                    )
+                    .unwrap()],
+                    vec![],
+                )
+                .unwrap();
+                db.ingest_hands(
+                    "s2.txt",
+                    vec![pd_model::canonicalize_and_verify(
+                        pd_parsers::parse_hand_auto(&mk_ps_hh(101, "Alpha", "Bravo", None)).unwrap(),
+                        2,
+                        1,
+                    )
+                    .unwrap()],
+                    vec![],
+                )
+                .unwrap();
+                (
+                    db.resolve_player_id(Room::PokerStars, "Alpha").unwrap().unwrap(),
+                    db.resolve_player_id(Room::PokerStars, "Bravo").unwrap().unwrap(),
+                )
+            };
+            {
+                let py_script = "import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); c.execute('UPDATE players SET room_id = ? WHERE player_id = ?', (int(sys.argv[2]), int(sys.argv[3]))); c.commit(); c.execute('PRAGMA wal_checkpoint(TRUNCATE)'); c.close()";
+                let sqlite_path = db_path.join("meta.sqlite");
+                let room_arg = (Room::CoinPoker as u8).to_string();
+                let pid_arg = alpha_pid.to_string();
+                let out = std::process::Command::new("python")
+                    .args(["-c", py_script])
+                    .arg(&sqlite_path)
+                    .arg(&room_arg)
+                    .arg(&pid_arg)
+                    .output()
+                    .or_else(|_| {
+                        std::process::Command::new("python3")
+                            .args(["-c", py_script])
+                            .arg(&sqlite_path)
+                            .arg(&room_arg)
+                            .arg(&pid_arg)
+                            .output()
+                    })
+                    .unwrap();
+                assert!(
+                    out.status.success(),
+                    "python sqlite update failed: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+            assert_all_e0(&db_path, bravo_pid, "peer-e0");
+        }
+
+        // 3. two2049dupeH1, two2049dupeL1, and single-segment PS+GG mix_peer (H1/L0) -> 0 leaked rows before -1
+        for drop_integ in [false, true] {
+            let db_path = dir.join(format!("two2049dupe_{drop_integ}.pddb"));
+            let mut seg2_hands = Vec::with_capacity(2049);
+            for i in 0..2049u64 {
+                seg2_hands.push(
+                    pd_model::canonicalize_and_verify(
+                        pd_parsers::parse_hand_auto(&mk_ps_hh(10 + i, "Alpha", "Bravo", None)).unwrap(),
+                        10 + i,
+                        2,
+                    )
+                    .unwrap(),
+                );
+            }
+            let alpha_pid = {
+                let mut db = pd_storage::Database::open_or_create(&db_path).unwrap();
+                db.ingest_hands(
+                    "s1.txt",
+                    vec![
+                        pd_model::canonicalize_and_verify(
+                            pd_parsers::parse_hand_auto(&mk_ps_hh(1, "Alpha", "Cee", None)).unwrap(),
+                            1,
+                            1,
+                        )
+                        .unwrap(),
+                        pd_model::canonicalize_and_verify(
+                            pd_parsers::parse_hand_auto(&mk_ps_hh(2, "Alpha", "Cee", None)).unwrap(),
+                            2,
+                            1,
+                        )
+                        .unwrap(),
+                    ],
+                    vec![],
+                )
+                .unwrap();
+                db.ingest_hands("s2.txt", seg2_hands, vec![]).unwrap();
+                db.resolve_player_id(Room::PokerStars, "Alpha").unwrap().unwrap()
+            };
+            let mut seg_dirs: Vec<_> = std::fs::read_dir(db_path.join("segments"))
+                .unwrap()
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.join("hands.bin").is_file())
+                .collect();
+            seg_dirs.sort();
+            assert_eq!(seg_dirs.len(), 2);
+            let s2 = &seg_dirs[1];
+            let seg = pd_storage::SegmentReader::open(s2).unwrap();
+            let mut recs = seg.read_all_player_hands_ephemeral().unwrap();
+            assert_eq!(recs.len(), 4098);
+            let alpha_sn = recs.iter().find(|r| r.hand_local_idx == 2048 && r.player_id == alpha_pid).unwrap().seat_no;
+            let bravo_idx = recs.iter().position(|r| r.hand_local_idx == 2048 && r.player_id != alpha_pid).unwrap();
+            recs[bravo_idx].seat_no = alpha_sn;
+            drop(seg);
+
+            let mut zst_out = Vec::new();
+            let mut blk_entries = Vec::new();
+            let mut offset = 0u64;
+            for (bi, chunk) in recs.chunks(pd_storage::PLAYER_BLOCK_RECS).enumerate() {
+                let raw: &[u8] = unsafe {
+                    std::slice::from_raw_parts(
+                        chunk.as_ptr().cast::<u8>(),
+                        chunk.len() * std::mem::size_of::<PlayerHandRec>(),
+                    )
+                };
+                let comp = pd_storage::segment::compress_block(raw, 9).unwrap();
+                blk_entries.push(pd_storage::segment::PlayerBlockEntry {
+                    first_rec_idx: (bi * pd_storage::PLAYER_BLOCK_RECS) as u64,
+                    rec_count: chunk.len() as u32,
+                    compressed_len: comp.len() as u32,
+                    block_offset: offset,
+                });
+                offset += comp.len() as u64;
+                zst_out.extend_from_slice(&comp);
+            }
+            std::fs::write(s2.join("player_hands.zst"), &zst_out).unwrap();
+            let blk_bytes: &[u8] = unsafe {
+                std::slice::from_raw_parts(
+                    blk_entries.as_ptr().cast::<u8>(),
+                    blk_entries.len() * std::mem::size_of::<pd_storage::segment::PlayerBlockEntry>(),
+                )
+            };
+            std::fs::write(s2.join("player_blocks.idx"), blk_bytes).unwrap();
+            if drop_integ {
+                std::fs::remove_file(s2.join("csr_integrity.bin")).unwrap();
+            }
+            assert_all_e0(&db_path, alpha_pid, &format!("two2049dupe-drop{drop_integ}"));
+        }
+
+        // Single-segment PS+GG mix peer (seg_1 clean + seg_2 PS+GG with Bravo room swapped to GG) -> E0 across all 5 iterators
+        for drop_l0 in [false, true] {
+            let db_path = dir.join(format!("mix2049peer_{drop_l0}.pddb"));
+            let gg_hand = "\
+Poker Hand #HD990001: Hold'em No Limit ($0.50/$1.00) - 2026/12/01 12:35:00
+Table 'MixGG' 6-max Seat #1 is the button
+Seat 1: Gamma ($50.00 in chips)
+Seat 2: Delta ($50.00 in chips)
+Gamma: posts small blind $0.50
+Delta: posts big blind $1.00
+*** HOLE CARDS ***
+Dealt to Gamma [As Ah]
+Gamma: folds
+Uncalled bet ($0.50) returned to Delta
+Delta collected $1.00 from pot
+*** SUMMARY ***
+Total pot $1.00 | Rake $0
+";
+            let mut seg2_hands = Vec::with_capacity(2049);
+            for i in 0..2048u64 {
+                seg2_hands.push(
+                    pd_model::canonicalize_and_verify(
+                        pd_parsers::parse_hand_auto(&mk_ps_hh(10 + i, "Alpha", "Bravo", None)).unwrap(),
+                        10 + i,
+                        2,
+                    )
+                    .unwrap(),
+                );
+            }
+            seg2_hands.push(
+                pd_model::canonicalize_and_verify(
+                    pd_parsers::parse_hand_auto(gg_hand).unwrap(),
+                    2999,
+                    2,
+                )
+                .unwrap(),
+            );
+            let (alpha_pid, bravo_pid) = {
+                let mut db = pd_storage::Database::open_or_create(&db_path).unwrap();
+                db.ingest_hands(
+                    "s1.txt",
+                    vec![pd_model::canonicalize_and_verify(
+                        pd_parsers::parse_hand_auto(&mk_ps_hh(1, "Alpha", "Cee", None)).unwrap(),
+                        1,
+                        1,
+                    )
+                    .unwrap()],
+                    vec![],
+                )
+                .unwrap();
+                db.ingest_hands("s2.txt", seg2_hands, vec![]).unwrap();
+                (
+                    db.resolve_player_id(Room::PokerStars, "Alpha").unwrap().unwrap(),
+                    db.resolve_player_id(Room::PokerStars, "Bravo").unwrap().unwrap(),
+                )
+            };
+            {
+                let py_script = "import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); c.execute('UPDATE players SET room_id = ? WHERE player_id = ?', (int(sys.argv[2]), int(sys.argv[3]))); c.commit(); c.execute('PRAGMA wal_checkpoint(TRUNCATE)'); c.close()";
+                let sqlite_path = db_path.join("meta.sqlite");
+                let room_arg = (Room::GGPoker as u8).to_string();
+                let pid_arg = bravo_pid.to_string();
+                let out = std::process::Command::new("python")
+                    .args(["-c", py_script])
+                    .arg(&sqlite_path)
+                    .arg(&room_arg)
+                    .arg(&pid_arg)
+                    .output()
+                    .unwrap();
+                assert!(out.status.success());
+            }
+            if drop_l0 {
+                let mut seg_dirs: Vec<_> = std::fs::read_dir(db_path.join("segments"))
+                    .unwrap()
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.join("hands.bin").is_file())
+                    .collect();
+                seg_dirs.sort();
+                let s2 = &seg_dirs[1];
+                std::fs::remove_file(s2.join("csr_integrity.bin")).unwrap();
+                std::fs::remove_file(s2.join("hand_players.idx")).unwrap();
+            }
+            assert_all_e0(&db_path, alpha_pid, &format!("mix2049peer-l0_{drop_l0}"));
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r11_p2_02_pd_list_players_json_propagates_csr_error_instead_of_zero_hands() {
+        let dir = std::env::temp_dir().join(format!(
+            "pd_ffi_r11_p2_02_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("csr_list_err.pddb");
+
+        let raw_hh = "PokerStars Hand #888101: Hold'em No Limit ($0.50/$1.00 USD) - 2026/12/01 12:00:00 UTC\n\
+                      Table 'FfiCsr' 6-max Seat #1 is the button\n\
+                      Seat 1: CsrFfiHero ($50.00 in chips)\n\
+                      Seat 2: CsrFfiVil ($50.00 in chips)\n\
+                      CsrFfiHero: posts small blind $0.50\n\
+                      CsrFfiVil: posts big blind $1.00\n\
+                      *** HOLE CARDS ***\n\
+                      Dealt to CsrFfiHero [As Kh]\n\
+                      CsrFfiHero: folds\n\
+                      Uncalled bet ($0.50) returned to CsrFfiVil\n\
+                      CsrFfiVil collected $1.00 from pot\n\
+                      *** SUMMARY ***\n\
+                      Total pot $1.00 | Rake $0\n";
+
+        let hero_pid = {
+            let mut db = pd_storage::Database::open_or_create(&db_path).unwrap();
+            let ch = pd_model::canonicalize_and_verify(
+                pd_parsers::parse_hand_auto(raw_hh).unwrap(),
+                888_101,
+                1,
+            )
+            .unwrap();
+            db.ingest_hands("ffi_csr.txt", vec![ch], vec![]).unwrap();
+            db.resolve_player_id(Room::PokerStars, "CsrFfiHero")
+                .unwrap()
+                .unwrap()
+        };
+
+        // Inject zero-count CSR corruption in the active segment (same signature as R10-P2-01).
+        let mut seg_dirs: Vec<_> = std::fs::read_dir(db_path.join("segments"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.join("hands.bin").is_file())
+            .collect();
+        seg_dirs.sort();
+        let idx_path = seg_dirs[0].join("player_csr.idx");
+        let mut bytes = std::fs::read(&idx_path).unwrap();
+        let sz = std::mem::size_of::<pd_model::PlayerCsrEntry>();
+        assert_eq!(sz, 24);
+        let pid_le = hero_pid.to_le_bytes();
+        let mut patched = false;
+        for chunk in bytes.chunks_exact_mut(sz) {
+            if chunk[..8] == pid_le {
+                chunk[16..20].fill(0);
+                patched = true;
+                break;
+            }
+        }
+        assert!(patched);
+        std::fs::write(&idx_path, bytes).unwrap();
+
+        let path_c = CString::new(db_path.to_string_lossy().as_ref()).unwrap();
+        let db_ptr = pd_open_db(path_c.as_ptr(), 1);
+        assert!(!db_ptr.is_null());
+
+        unsafe {
+            let res = take_json(pd_list_players_json(db_ptr, -1, ptr::null(), 50, 0));
+            assert_eq!(res["ok"], false, "corrupt CSR must fail pd_list_players_json: {res}");
+            let err_msg = res["error"].as_str().unwrap_or("");
+            assert!(
+                !err_msg.is_empty() && err_msg.contains("player_hand_count failed"),
+                "expected descriptive CSR failure error, got: {res}"
+            );
+            pd_close_db(db_ptr);
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

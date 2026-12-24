@@ -18,12 +18,14 @@ import {
   fmtBuyin,
   fmtInt,
   fmtSignedBb,
+  formatPositionLabel,
   isTournamentFormatKey,
 } from '../../utils/format';
 import { feltLegendHint, formatBadgeShort } from '../../utils/handText';
 import {
   BulochkaHandPanel,
   buildHeroDecisionStepMap,
+  findExactEvalSeat,
   zoneCssClass,
 } from '../bulochka/BulochkaHandPanel';
 import { BulochkaBadgeGroup, badgeFromHandState } from '../bulochka/BulochkaBadgeGroup';
@@ -44,6 +46,7 @@ interface HandViewerModalProps {
   targetPlayerId?: number | null;
   aliasId?: number | null;
   activeDbPath?: string | null;
+  expectedDbUuid?: string | null;
   handList?: number[];
   handPreviews?: HandPreviewItemDto[];
   baseOffset?: number;
@@ -59,12 +62,26 @@ interface HandViewerModalProps {
   starredMap?: Map<number, HandBookmarkDto>;
   starredFolders?: HandBookmarkFolderDto[];
   starredCount?: number;
-  onToggleStar?: (handUid: number, targetPlayerId?: number | null) => Promise<void> | void;
-  onUpdateStarNote?: (handUid: number, note: string) => Promise<void> | void;
-  onAssignStarFolder?: (handUid: number, folderId: number | null) => Promise<void> | void;
+  onToggleStar?: (
+    handUid: number,
+    targetPlayerId?: number | null,
+    expectedDbUuid?: string | null
+  ) => Promise<void> | void;
+  onUpdateStarNote?: (
+    handUid: number,
+    note: string,
+    expectedDbUuid?: string | null
+  ) => Promise<void> | void;
+  onAssignStarFolder?: (
+    handUid: number,
+    folderId: number | null,
+    targetPlayerId?: number | null,
+    expectedDbUuid?: string | null
+  ) => Promise<void> | void;
   onCreateStarFolder?: (
     name: string,
-    assignHandUid?: number | null
+    assignHandUid?: number | null,
+    expectedDbUuid?: string | null
   ) => Promise<HandBookmarkFolderDto | null>;
   onOpenStarredModal?: () => void;
   onNavigateHand?: (uid: number) => void;
@@ -77,6 +94,7 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
   targetPlayerId,
   aliasId,
   activeDbPath = null,
+  expectedDbUuid = null,
   handList = [],
   handPreviews,
   baseOffset = 0,
@@ -163,6 +181,7 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
   const [hand, setHand] = useState<HandDetailResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [dbMismatchError, setDbMismatchError] = useState(false);
   const [stepIdx, setStepIdx] = useState(0);
   const [rightTab, setRightTab] = useState<'hand' | 'bulochka'>('hand');
   const [bulHandState, setBulHandState] = useState<BulochkaHandStateResponse | null>(null);
@@ -188,14 +207,16 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
 
   const inlinePreviewMap = useMemo(() => {
     const m = new Map<number, HandPreviewItemDto>();
-    for (const p of handPreviews ?? []) m.set(p.hand_uid, p);
+    for (const p of handPreviews ?? []) {
+      if (!m.has(p.hand_uid)) m.set(p.hand_uid, p);
+    }
     return m;
   }, [handPreviews]);
 
   const fetchedUidsRef = useRef<Set<number>>(new Set());
   const fetchedBadgeUidsRef = useRef<Set<number>>(new Set());
 
-  // Reset fetched preview cache when modal closes or target player changes
+  // Reset fetched preview cache when modal closes or target player / alias changes
   useEffect(() => {
     fetchedUidsRef.current.clear();
     if (!isOpen) {
@@ -203,7 +224,7 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
       return;
     }
     setFetchedPreviews(new Map());
-  }, [isOpen, targetPlayerId]);
+  }, [isOpen, targetPlayerId, aliasId]);
 
   useEffect(() => {
     fetchedBadgeUidsRef.current.clear();
@@ -219,6 +240,26 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
     for (const [uid, p] of inlinePreviewMap) m.set(uid, p);
     return m;
   }, [fetchedPreviews, inlinePreviewMap]);
+
+  const detachedHandTargets = useMemo(
+    () =>
+      uniqueHandList.map((uid) => {
+        const p = previewMap.get(uid);
+        if (p && p.target_player_id !== undefined) return p.target_player_id ?? null;
+        return targetPlayerId ?? null;
+      }),
+    [previewMap, targetPlayerId, uniqueHandList]
+  );
+
+  const detachedHandAliases = useMemo(
+    () =>
+      uniqueHandList.map((uid) => {
+        const p = previewMap.get(uid);
+        if (p && p.alias_id !== undefined) return p.alias_id ?? null;
+        return aliasId ?? null;
+      }),
+    [aliasId, previewMap, uniqueHandList]
+  );
 
   const uniqueHandListKey = useMemo(() => uniqueHandList.join(','), [uniqueHandList]);
 
@@ -236,7 +277,12 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
         if (ac.signal.aborted) return;
         const chunk = uidsToFetch.slice(i, i + CHUNK);
         try {
-          const res = await api.getHandSummaries(chunk, targetPlayerId, ac.signal);
+          const res = await api.getHandSummaries(
+            chunk,
+            targetPlayerId,
+            ac.signal,
+            aliasId ?? null
+          );
           if (ac.signal.aborted) return;
           for (const uid of chunk) fetchedUidsRef.current.add(uid);
           setFetchedPreviews((prev) => {
@@ -267,7 +313,7 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
     })();
     return () => ac.abort();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isOpen, hasList, uniqueHandListKey, targetPlayerId]);
+  }, [isOpen, hasList, uniqueHandListKey, targetPlayerId, aliasId]);
 
   // Hydrate Bulochka Vychitka/eval badges for hands in the left browser rail (even offline / cross-DB!)
   useEffect(() => {
@@ -325,10 +371,26 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
   }, []);
 
   useEffect(() => {
+    if (!expectedDbUuid || !hand?.db_uuid) return;
+    if (hand.db_uuid !== expectedDbUuid) {
+      setHand(null);
+      setBulHandState(null);
+      setDbMismatchError(true);
+      setError(
+        tr(
+          'Активная база данных была переключена — закройте и откройте окно раздачи заново.',
+          'Active database changed — reopen this hand window from the current database.'
+        )
+      );
+    }
+  }, [expectedDbUuid, hand?.db_uuid, tr]);
+
+  useEffect(() => {
     if (handUid == null) {
       setHand(null);
       setBulHandState(null);
       setRightTab('hand');
+      setDbMismatchError(false);
       return;
     }
     setBulHandState(null);
@@ -336,11 +398,32 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
     setLoading(true);
     setError(null);
     api
-      .getHand(handUid, targetPlayerId, ac.signal)
+      .getHand(handUid, targetPlayerId, ac.signal, aliasId)
       .then((data) => {
         if (ac.signal.aborted) return;
+        if (expectedDbUuid && data.db_uuid && data.db_uuid !== expectedDbUuid) {
+          setHand(null);
+          setDbMismatchError(true);
+          setError(
+            tr(
+              'Активная база данных была переключена — раздача относится к другой базе.',
+              'Active database switched — loaded hand belongs to a different database.'
+            )
+          );
+          return;
+        }
+        setDbMismatchError(false);
         setHand(data);
         setStepIdx(getReplayStartStepIdx(data.steps));
+        // Lightweight local SQLite + cross-DB cabinet check for cached Bulochka eval/asks bound to this DB UUID
+        api
+          .bulochkaHandState(handUid, targetPlayerId, ac.signal, aliasId, data.db_uuid ?? null)
+          .then((st) => {
+            if (!ac.signal.aborted) syncHandStateAndBadge(st);
+          })
+          .catch(() => {
+            // ignore
+          });
       })
       .catch((err: unknown) => {
         if (ac.signal.aborted) return;
@@ -349,41 +432,60 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
       .finally(() => {
         if (!ac.signal.aborted) setLoading(false);
       });
-    // Lightweight local SQLite + cross-DB cabinet check for cached Bulochka eval/asks
-    api
-      .bulochkaHandState(handUid, targetPlayerId, ac.signal, aliasId)
-      .then((st) => {
-        if (!ac.signal.aborted) syncHandStateAndBadge(st);
-      })
-      .catch(() => {
-        // ignore
-      });
     return () => ac.abort();
-  }, [handUid, targetPlayerId, aliasId, syncHandStateAndBadge]);
+  }, [handUid, targetPlayerId, aliasId, expectedDbUuid, syncHandStateAndBadge]);
+
+  const viewerFocusSeat = useMemo(() => {
+    if (!hand) return null;
+    return (
+      hand.seats.find((s) => s.is_target) ??
+      hand.seats.find((s) => s.is_hero) ??
+      hand.seats.find((s) => s.hole_cards.length >= 2) ??
+      null
+    );
+  }, [hand]);
 
   const heroDecisionZones = useMemo(() => {
     const map = new Map<number, string>();
     if (!hand || !bulHandState?.eval?.decisions?.length) return map;
-    const stepMap = buildHeroDecisionStepMap(hand);
+    const exactSeat = findExactEvalSeat(hand, bulHandState.eval.hero);
+    if (
+      exactSeat &&
+      viewerFocusSeat &&
+      exactSeat.seat_idx !== viewerFocusSeat.seat_idx
+    ) {
+      return map;
+    }
+    const evalSeat = exactSeat ?? viewerFocusSeat;
+    const stepMap = buildHeroDecisionStepMap(hand, evalSeat);
     for (const d of bulHandState.eval.decisions) {
       if (d.hero_dec_index != null && d.hero_dec_index < stepMap.length) {
         map.set(stepMap[d.hero_dec_index], d.zone);
       }
     }
     return map;
-  }, [hand, bulHandState?.eval]);
+  }, [hand, bulHandState?.eval, viewerFocusSeat]);
 
-  const isMttNlhWithCards = Boolean(
+  const isBulochkaNlhWithCards = Boolean(
     hand &&
       hand.game_type === 'nlh' &&
       !hand.flags.is_rit &&
       !hand.flags.is_two_boards &&
+      !hand.flags.is_straddle &&
+      !hand.flags.is_bomb_pot &&
       (hand.format === 'mtt' ||
         hand.format === 'pko' ||
         hand.format === 'mystery_bounty' ||
         hand.format === 'sng' ||
-        hand.format === 'blast_spin') &&
-      hand.seats.some((s) => s.hole_cards.length >= 2)
+        hand.format === 'blast_spin' ||
+        ((hand.format === 'cash' || hand.format === 'cash_hu' || hand.format === 'snap_zoom') &&
+          hand.ante <= 0 &&
+          hand.straddle <= 0 &&
+          (hand.n_players || hand.seats.length) >= 2 &&
+          (hand.n_players || hand.seats.length) <= 6)) &&
+      (viewerFocusSeat
+        ? viewerFocusSeat.hole_cards.length >= 2
+        : hand.seats.some((s) => s.hole_cards.length >= 2))
   );
   const bulConnected = Boolean(bulochkaStatus?.connected);
   const hasBulCache = Boolean(bulHandState?.eval || (bulHandState?.asks?.length ?? 0) > 0);
@@ -391,7 +493,7 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
   const showPromoFooterBtn =
     !bulConnected &&
     !hasBulCache &&
-    isMttNlhWithCards &&
+    isBulochkaNlhWithCards &&
     (bulochkaStatus?.show_promo_without_key ?? true);
   const worstZoneDot = bulHandState?.eval_meta?.worst_zone
     ? zoneCssClass(bulHandState.eval_meta.worst_zone)
@@ -474,13 +576,25 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
     }
   }, [creatingFolder]);
 
+  const handDbMismatch = Boolean(expectedDbUuid && hand?.db_uuid && hand.db_uuid !== expectedDbUuid);
+  const currentHandLoaded = Boolean(handUid != null && hand && hand.hand_uid === handUid && !handDbMismatch && !dbMismatchError);
+  const bookmarkBlocked = handDbMismatch || dbMismatchError || !currentHandLoaded;
+  const bookmarkDbUuid = hand?.db_uuid ?? expectedDbUuid ?? null;
+
   const submitNewFolder = useCallback(async () => {
-    if (handUid == null || !onCreateStarFolder || creatingFolderBusy) return;
+    if (
+      handUid == null ||
+      !onCreateStarFolder ||
+      creatingFolderBusy ||
+      bookmarkBlocked
+    ) {
+      return;
+    }
     const trimmed = newFolderName.trim();
     if (!trimmed) return;
     setCreatingFolderBusy(true);
     try {
-      const created = await onCreateStarFolder(trimmed, handUid);
+      const created = await onCreateStarFolder(trimmed, handUid, bookmarkDbUuid);
       if (created) {
         setCreatingFolder(false);
         setNewFolderName('');
@@ -488,7 +602,14 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
     } finally {
       setCreatingFolderBusy(false);
     }
-  }, [creatingFolderBusy, handUid, newFolderName, onCreateStarFolder]);
+  }, [
+    bookmarkBlocked,
+    bookmarkDbUuid,
+    creatingFolderBusy,
+    handUid,
+    newFolderName,
+    onCreateStarFolder,
+  ]);
 
   useEffect(() => {
     const serverNote = (savedBookmark?.note ?? '').trim();
@@ -500,19 +621,55 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
 
   const toggleStar = useCallback(() => {
     if (handUid == null || !onToggleStar) return;
-    void onToggleStar(handUid, targetPlayerId ?? null);
-  }, [handUid, targetPlayerId, onToggleStar]);
+    if (bookmarkBlocked) {
+      if (handDbMismatch || dbMismatchError) {
+        onNotify?.(
+          'bad',
+          tr(
+            'Активная база данных была переключена — обновите окно перед изменением избранного.',
+            'Active database changed — reopen window before bookmarking.'
+          )
+        );
+      }
+      return;
+    }
+    void onToggleStar(handUid, targetPlayerId ?? null, bookmarkDbUuid);
+  }, [
+    bookmarkBlocked,
+    bookmarkDbUuid,
+    dbMismatchError,
+    handDbMismatch,
+    handUid,
+    onNotify,
+    onToggleStar,
+    targetPlayerId,
+    tr,
+  ]);
 
   const commitStarNote = useCallback(
     (rawVal?: string) => {
-      if (handUid == null || !isStarred || !onUpdateStarNote) return;
+      if (
+        handUid == null ||
+        !isStarred ||
+        !onUpdateStarNote ||
+        bookmarkBlocked
+      ) {
+        return;
+      }
       const nextTrimmed = (rawVal ?? starNoteDraft).trim();
       const prevTrimmed = lastSavedNoteRef.current;
       if (nextTrimmed === prevTrimmed) return;
       lastSavedNoteRef.current = nextTrimmed;
-      void onUpdateStarNote(handUid, nextTrimmed);
+      void onUpdateStarNote(handUid, nextTrimmed, bookmarkDbUuid);
     },
-    [handUid, isStarred, onUpdateStarNote, starNoteDraft]
+    [
+      bookmarkBlocked,
+      bookmarkDbUuid,
+      handUid,
+      isStarred,
+      onUpdateStarNote,
+      starNoteDraft,
+    ]
   );
 
   // Keyboard shortcuts: ←/→ steps, ↑/↓ hands, P switch mode, M star
@@ -580,11 +737,11 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
           {hand && isTournamentFormatKey(hand.format) ? (
             <span
               className="tbl-fmt-badge"
-              data-felt={feltVariantForFormat(hand.format)}
-              title={feltLegendHint(hand.format, lang)}
+              data-felt={feltVariantForFormat(hand.format, hand.table_max)}
+              title={feltLegendHint(hand.format, lang, hand.table_max)}
             >
               <i className="tbl-fmt-dot" aria-hidden="true" />
-              {formatBadgeShort(hand.format, lang)}
+              {formatBadgeShort(hand.format, lang, hand.table_max)}
             </span>
           ) : null}
           {hand?.buyin_known ? (
@@ -633,8 +790,16 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
               className={`pd-btn sm ${isStarred ? 'active' : ''}`}
               data-testid="hv-star-btn"
               aria-pressed={isStarred}
+              disabled={!currentHandLoaded || handDbMismatch}
               onClick={toggleStar}
-              title={tr('Отметить звёздочкой (M)', 'Star hand (M)')}
+              title={
+                handDbMismatch
+                  ? tr(
+                      'Активная база данных была переключена — отметка недоступна',
+                      'Active database switched — bookmarking disabled'
+                    )
+                  : tr('Отметить звёздочкой (M)', 'Star hand (M)')
+              }
             >
               <Star size={14} fill={isStarred ? 'currentColor' : 'none'} />
             </button>
@@ -647,7 +812,11 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
                   bb
                 </button>
                 <button type="button" aria-pressed={unitMode === 'cash'} onClick={() => setUnitMode('cash')}>
-                  {isTournamentFormatKey(hand?.format) ? tr('Фиш', 'Ch') : (hand?.currency_symbol || '$')}
+                  {isTournamentFormatKey(hand?.format)
+                    ? tr('Фиш', 'Ch')
+                    : hand?.currency === 'other'
+                      ? tr('Деньги', 'Cash')
+                      : hand?.currency_symbol || '$'}
                 </button>
               </div>
               <button
@@ -695,7 +864,10 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
                 void detachHandToWindow({
                   handUid,
                   targetPlayerId,
+                  aliasId,
                   handList: uniqueHandList,
+                  handTargets: detachedHandTargets,
+                  handAliases: detachedHandAliases,
                   mode,
                   unitMode,
                   maskNames,
@@ -838,10 +1010,24 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
                       setNewFolderName('');
                       setCreatingFolder(true);
                     } else if (val === '__unfiled__') {
-                      void onAssignStarFolder?.(handUid, null);
+                      if (!handDbMismatch && currentHandLoaded) {
+                        void onAssignStarFolder?.(
+                          handUid,
+                          null,
+                          targetPlayerId ?? null,
+                          bookmarkDbUuid
+                        );
+                      }
                     } else {
                       const fid = Number(val);
-                      if (Number.isFinite(fid)) void onAssignStarFolder?.(handUid, fid);
+                      if (Number.isFinite(fid) && !handDbMismatch && currentHandLoaded) {
+                        void onAssignStarFolder?.(
+                          handUid,
+                          fid,
+                          targetPlayerId ?? null,
+                          bookmarkDbUuid
+                        );
+                      }
                     }
                   }}
                   options={[
@@ -875,7 +1061,8 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
           ) : null}
         </div>
       ) : null}
-      <div className={`hv-shell ${showRail ? 'with-rail' : ''}`}>
+      <div className="hv-shell-wrap">
+        <div className={`hv-shell ${showRail ? 'with-rail' : ''}`}>
         {/* Visible Clickable Hand Browser Rail (see exact cards, board & EV before clicking!) */}
         {showRail ? (
           <aside className="hv-rail" aria-label={tr('Список раздач', 'Hand list')}>
@@ -894,6 +1081,10 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
                 const p = previewMap.get(uid);
                 const active = uid === handUid;
                 const star = Boolean(starredMap?.has(uid));
+                const rowTarget =
+                  p && p.target_player_id !== undefined
+                    ? (p.target_player_id ?? null)
+                    : targetPlayerId;
                 return (
                   <div key={uid} className={`hv-rail-row ${active ? 'active' : ''}`}>
                     <button
@@ -908,7 +1099,12 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
                             …
                           </span>
                         ) : p.hole_cards.length > 0 ? (
-                          <CardRow cards={p.hole_cards} width={20} flat tight />
+                          <CardRow
+                            cards={p.hole_cards}
+                            width={p.hole_cards.length >= 5 ? 16 : p.hole_cards.length === 4 ? 18 : 20}
+                            flat
+                            tight
+                          />
                         ) : (
                           <span className="hv-rail-hidden" title={tr('Карты скрыты (не дошли до шоудауна)', 'Cards hidden (no showdown)')}>
                             <i />
@@ -923,6 +1119,7 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
                           />
                           <span
                             className="hv-rail-net num"
+                            title={p != null ? fmtSignedBb(p.net_bb, 1) : `#${uid}`}
                             style={{
                               color:
                                 p == null || p.net_bb == null
@@ -938,8 +1135,8 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
                       </div>
                       <div className="hv-rail-bottom">
                         <span className="hv-rail-meta">
-                          {star ? '★ ' : ''}
-                          {p?.position ? <b>{p.position}</b> : `#${uid}`}
+                          {star && !onToggleStar ? '★ ' : ''}
+                          {p?.position ? <b>{formatPositionLabel(p.position)}</b> : `#${uid}`}
                           {p?.action ? (
                             <>
                               {' '}
@@ -947,7 +1144,7 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
                                 {actionLabelRu(p.action, lang)}
                               </span>
                             </>
-                          ) : p?.player_name ? (
+                          ) : p?.player_name && !maskNames ? (
                             ` · ${p.player_name}`
                           ) : null}
                         </span>
@@ -960,21 +1157,58 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
                       type="button"
                       className="hv-rail-popout"
                       title={tr('Открыть раздачу в отдельном окне', 'Pop out hand in separate window')}
-                      onClick={() =>
+                      onClick={() => {
+                        const rowAlias =
+                          p && p.alias_id !== undefined
+                            ? (p.alias_id ?? null)
+                            : aliasId;
                         void detachHandToWindow({
                           handUid: uid,
-                          targetPlayerId,
+                          targetPlayerId: rowTarget,
+                          aliasId: rowAlias,
                           handList: uniqueHandList,
+                          handTargets: detachedHandTargets,
+                          handAliases: detachedHandAliases,
                           mode: 'plain',
                           unitMode,
                           maskNames,
                           dbPath: activeDbPath,
                           onNotify,
-                        })
-                      }
+                        });
+                      }}
                     >
                       <ExternalLink size={12} />
                     </button>
+                    {onToggleStar ? (
+                      <button
+                        type="button"
+                        className={`hv-rail-star ${star ? 'is-starred' : ''}`}
+                        data-testid={`hv-rail-star-${uid}`}
+                        aria-pressed={star}
+                        disabled={bookmarkBlocked}
+                        title={
+                          bookmarkBlocked
+                            ? tr(
+                                'Активная база данных переключена — отметка недоступна',
+                                'Active database switched — bookmarking disabled'
+                              )
+                            : star
+                              ? tr('Убрать раздачу из избранного', 'Remove hand bookmark')
+                              : tr('Отметить раздачу ★', 'Bookmark hand ★')
+                        }
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          if (bookmarkBlocked) return;
+                          void onToggleStar(
+                            uid,
+                            rowTarget ?? null,
+                            bookmarkDbUuid
+                          );
+                        }}
+                      >
+                        <Star size={12} fill={star ? 'currentColor' : 'none'} />
+                      </button>
+                    ) : null}
                   </div>
                 );
               })}
@@ -1107,6 +1341,7 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
                   {rightTab === 'bulochka' ? (
                     <BulochkaHandPanel
                       hand={hand}
+                      dbPath={activeDbPath}
                       targetPlayerId={targetPlayerId}
                       aliasId={aliasId}
                       currentStepIdx={stepIdx}
@@ -1141,6 +1376,7 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
               )}
             </div>
           ) : null}
+        </div>
         </div>
       </div>
     </Modal>

@@ -742,6 +742,7 @@ mod tests {
                 ev_net_bb_total: 25.0,
                 ev_from_node_bb_total: 20.0,
                 ev_from_street_bb_total: [0.0; 4],
+                ev_from_street_computed_mask: 0x0F,
                 net_bb_total: 25.0,
                 net_from_node_bb_total: 20.0,
                 net_currency_total: 25.0,
@@ -750,6 +751,8 @@ mod tests {
                 went_to_sd_cases: 15,
                 won_at_sd_cases: 10,
                 lost_at_sd_cases: 5,
+                missing_dep: false,
+                ev_pending: false,
             },
         );
         // 40.0 - (100 - 40.0)*0.5 + 20.0 / 100.0 = 40.0 - 30.0 + 0.2 = 10.2
@@ -1247,11 +1250,14 @@ mod tests {
         use pd_model::Position;
         use pd_stats::{pos_bit, Pred};
 
-        // 1. MP (64) and EP (896 = UTG2|UTG1|UTG) must be strictly disjoint!
+        // 1. MP (64) and EP (896 = UTG2|UTG1|UTG -> EP2|EP1|EP) must be strictly disjoint!
         let mp_mask = h2n_pos_mask_to_pd_mask(64);
         let ep_mask = h2n_pos_mask_to_pd_mask(896);
         assert_eq!(mp_mask, pos_bit(Position::Utg2));
-        assert_eq!(ep_mask, pos_bit(Position::Utg1) | pos_bit(Position::Utg));
+        assert_eq!(
+            ep_mask,
+            pos_bit(Position::Ep) | pos_bit(Position::Utg1) | pos_bit(Position::Utg)
+        );
         assert_eq!(mp_mask & ep_mask, 0, "MP and EP masks must NEVER overlap");
 
         fn has_hero_pos(p: &Pred, expected: u16) -> bool {
@@ -2880,5 +2886,158 @@ mod tests {
         let nh_act = format!("{:?}", c_nh.def.act);
         assert!(nh_opp.contains("SawFlop") && nh_opp.contains("NFlop") && nh_opp.contains("FlopInitialPotBb") && nh_opp.contains("LineMatch"), "no-hero opp missing prior/details: {nh_opp}");
         assert!(nh_act.contains("cross_street: true"), "no-hero act must bind Opp(1) cross-street: {nh_act}");
+    }
+
+    #[test]
+    fn v5083_compile_h2n_all_fold_to_bb_variants_and_guards() {
+        let mk_walk_filter = |id: i32, name: &str, left: Option<f64>, right: Option<f64>, hero_pos_mask: f64, opp_pos_mask: u32, extra_param: Option<ActionParam>| FilterEntity {
+            header: MultiEntityHeader { id, name: name.into(), ..Default::default() },
+            streets: vec![StreetFilter {
+                street: H2nStreet::Pre,
+                details: left.map(|l| StreetDetails {
+                    initial_players_count: Some(RangeF64 { left: Some(l), right }),
+                    initial_pot: Some(RangeF64 { left: Some(0.0), right: None }),
+                }),
+                branches: vec![ActionRow {
+                    actions: vec![ActionInFilter {
+                        action_type: H2nActionType::Fold,
+                        is_players_action: false,
+                        positions_mask: Some(opp_pos_mask),
+                        params: {
+                            let mut ps = vec![
+                                ActionParam { id: 0, name: Some("IsFirstNonFoldActionOnStreet".into()), value: 1.0 },
+                                ActionParam { id: 3, name: Some("IsFirstPlayersActionOnStreet".into()), value: 1.0 },
+                                ActionParam { id: 4, name: Some("IsLastPlayersActionOnStreet".into()), value: 1.0 },
+                            ];
+                            if let Some(ep) = extra_param {
+                                ps.push(ep);
+                            }
+                            ps
+                        },
+                        ..Default::default()
+                    }],
+                }],
+            }],
+            hand_options: {
+                let mut ho = Vec::new();
+                if let Some(l) = left {
+                    ho.push(HandOptionParam { id: 7, name: Some("PlayersInHandLeft".into()), value: l, decoded_positions: Vec::new() });
+                }
+                if let Some(r) = right {
+                    ho.push(HandOptionParam { id: 8, name: Some("PlayersInHandRight".into()), value: r, decoded_positions: Vec::new() });
+                }
+                ho.push(HandOptionParam { id: 17, name: Some("PlayersPosition".into()), value: hero_pos_mask, decoded_positions: Vec::new() });
+                ho
+            },
+            ..Default::default()
+        };
+
+        // 1) All_Fold_ToBB (3-9max), 5-6max, and 7-9max compile act == Pred::Walk and preserve NPlayers/HeroPos opp!
+        let c_all = compile_h2n_filter(&mk_walk_filter(-2126733503, "All_Fold_ToBB", None, Some(9.0), 1.0, 2, None));
+        assert_eq!(c_all.def.scope, pd_stats::StatScope::Hand);
+        assert_eq!(c_all.def.act, pd_stats::Pred::Walk);
+        let opp_all = format!("{:?}", c_all.def.opp);
+        assert!(opp_all.contains("NPlayers") && opp_all.contains("9.0") && opp_all.contains("HeroPosIn(4)"), "unexpected 3-9max opp: {opp_all}");
+
+        let c_56 = compile_h2n_filter(&mk_walk_filter(884568070, "All_Fold_ToBB_5-6max", Some(5.0), Some(6.0), 1.0, 2, None));
+        assert_eq!(c_56.def.scope, pd_stats::StatScope::Hand);
+        assert_eq!(c_56.def.act, pd_stats::Pred::Walk);
+        let opp_56 = format!("{:?}", c_56.def.opp);
+        assert!(opp_56.contains("5.0") && opp_56.contains("6.0") && opp_56.contains("HeroPosIn(4)"), "unexpected 5-6max opp: {opp_56}");
+
+        let c_79 = compile_h2n_filter(&mk_walk_filter(705663364, "All_Fold_ToBB_7-9max", Some(7.0), Some(9.0), 1.0, 2, None));
+        assert_eq!(c_79.def.scope, pd_stats::StatScope::Hand);
+        assert_eq!(c_79.def.act, pd_stats::Pred::Walk);
+        let opp_79 = format!("{:?}", c_79.def.opp);
+        assert!(opp_79.contains("7.0") && opp_79.contains("9.0") && opp_79.contains("HeroPosIn(4)"), "unexpected 7-9max opp: {opp_79}");
+
+        // 2) Negative guards: Hero != strictly BB, Opp != strictly SB, or extra param must NOT rewrite to Pred::Walk!
+        let c_bad_hero = compile_h2n_filter(&mk_walk_filter(9101, "BadHeroSb", None, Some(9.0), 2.0, 2, None));
+        assert_ne!(c_bad_hero.def.act, pd_stats::Pred::Walk);
+        assert!(format!("{:?}", c_bad_hero.def.act).contains("first_on_street: true"));
+
+        let c_bad_hero_multi = compile_h2n_filter(&mk_walk_filter(9102, "BadHeroMulti", None, Some(9.0), 3.0, 2, None));
+        assert_ne!(c_bad_hero_multi.def.act, pd_stats::Pred::Walk);
+
+        let c_bad_opp = compile_h2n_filter(&mk_walk_filter(9103, "BadOppBtn", None, Some(9.0), 1.0, 4, None));
+        assert_ne!(c_bad_opp.def.act, pd_stats::Pred::Walk);
+        assert!(format!("{:?}", c_bad_opp.def.act).contains("first_on_street: true"));
+
+        let c_extra_p = compile_h2n_filter(&mk_walk_filter(
+            9104,
+            "ExtraStackParam",
+            None,
+            Some(9.0),
+            1.0,
+            2,
+            Some(ActionParam { id: 20, name: Some("StacksizeInBBLeft".into()), value: 15.0 }),
+        ));
+        assert_ne!(c_extra_p.def.act, pd_stats::Pred::Walk);
+        assert!(format!("{:?}", c_extra_p.def.act).contains("first_on_street: true"));
+    }
+
+    #[test]
+    fn p1_11_h2n_missing_filter_id_compiles_as_missing_stub() {
+        use std::collections::HashMap;
+        let mut popup = ImportedPopup {
+            id: "missing_dep_test".into(),
+            name: "MissingDep".into(),
+            ..Default::default()
+        };
+        popup.missing_filter_ids.push(999_888);
+        popup.expressions.insert(
+            77_777,
+            ExpressionStatEntity {
+                header: MultiEntityHeader {
+                    id: 77_777,
+                    name: "CasesMissingPlusOne".into(),
+                    ..Default::default()
+                },
+                expression: StatisticalExpression {
+                    formula: "Cases(999888) + 1".into(),
+                    filter_ids: vec![999_888],
+                },
+                was_encrypted: false,
+            },
+        );
+        let bundle = compile_h2n_popup(&popup);
+        let stub_id = h2n_filter_stat_id(999_888);
+        let stub = bundle
+            .registry
+            .get_plain(&stub_id)
+            .expect("missing filter stub registered");
+        assert!(stub.is_missing_stub);
+
+        let expr_def = bundle
+            .registry
+            .get_expression(&h2n_expr_stat_id(77_777))
+            .expect("expression registered");
+        let results = HashMap::from([(
+            stub_id.to_ascii_lowercase(),
+            pd_stats::StatResult {
+                id: stub_id,
+                actions: 0,
+                opps: 0,
+                pct: None,
+                value: None,
+                ev_net_bb_total: 0.0,
+                ev_from_node_bb_total: 0.0,
+                ev_from_street_bb_total: [0.0; 4],
+                ev_from_street_computed_mask: 0x0F,
+                net_bb_total: 0.0,
+                net_from_node_bb_total: 0.0,
+                net_currency_total: 0.0,
+                ev_currency_total: 0.0,
+                won_any_pot_cases: 0,
+                went_to_sd_cases: 0,
+                won_at_sd_cases: 0,
+                lost_at_sd_cases: 0,
+                missing_dep: true,
+                ev_pending: false,
+            },
+        )]);
+        let val = pd_stats::evaluate_expression_formula(&expr_def.formula, &bundle.registry, &results)
+            .expect("eval expression");
+        assert_eq!(val, None);
     }
 }

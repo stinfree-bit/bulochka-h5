@@ -21,7 +21,7 @@ use pd_model::{
     canonicalize_and_verify, ActionKind, Card, Currency, GameFormat, GameType, Position,
     QuarantineReason, Room, Street, UNIT_SCALE,
 };
-use pd_parsers::archive::{parse_hands_parallel, stream_hands_from_path};
+use pd_parsers::archive::{parse_hands_parallel, stream_hands_from_path_with_errors};
 use pd_server::handlers_antifraud::discover_real_antifraud_profiles;
 use pd_server::importer::{
     clamp_import_threads, dir_size_bytes, enrich_chunk_from_summaries, finalize_import_summaries,
@@ -30,8 +30,8 @@ use pd_server::importer::{
 };
 use pd_server::{start_server, start_server_with_config_path, ServerConfig};
 use pd_stats::{
-    compile_custom_stats_two_pass_with_groups, default_registry, query_stat_hands, DrilldownFilter,
-    HandSet, QueryFilter, StatEngine, StatRegistry, Subject,
+    canonical_table_position, compile_custom_stats_two_pass_with_groups, default_registry,
+    query_stat_hands, DrilldownFilter, HandSet, QueryFilter, StatEngine, StatRegistry, Subject,
 };
 use pd_storage::{
     default_global_config_path, Database, GlobalConfigStore, IngestOptions, PlayerSummaryQuery,
@@ -161,6 +161,13 @@ enum Commands {
         threads: usize,
         #[arg(long, default_value_t = 10)]
         show_errors: usize,
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Verify segment/dictionary bindings, CSR/room parity, and raw-text player integrity of a `.pddb` database.
+    Verify {
+        db: PathBuf,
         #[arg(long)]
         json: bool,
     },
@@ -322,6 +329,10 @@ fn parse_room_opt(raw: Option<&str>) -> Result<Option<Room>> {
         "suprema" => Room::Suprema,
         "clawpoker" | "claw" => Room::ClawPoker,
         "party" | "partypoker" | "bwin" => Room::PartyPoker,
+        "pppoker" | "ppp" => Room::PPPoker,
+        "pokerdom" | "pdom" => Room::Pokerdom,
+        "xpoker" | "x-poker" | "xpk" => Room::XPoker,
+        "vbet" => Room::VBet,
         other => bail!("unknown room '{other}'"),
     };
     Ok(Some(r))
@@ -370,16 +381,19 @@ fn build_cli_query_filter(
 }
 
 fn resolve_config_sqlite_path(explicit: Option<&Path>) -> PathBuf {
-    if let Some(p) = explicit {
+    let resolved = if let Some(p) = explicit {
         if p.extension()
             .and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("sqlite") || e.eq_ignore_ascii_case("db"))
         {
-            return p.to_path_buf();
+            p.to_path_buf()
+        } else {
+            p.join("config.sqlite")
         }
-        return p.join("config.sqlite");
-    }
-    default_global_config_path()
+    } else {
+        default_global_config_path()
+    };
+    pd_server::state::absolutize_config_path(resolved)
 }
 
 fn load_cli_stat_registry(config_path: Option<&Path>, popup_id: Option<i64>) -> Result<StatRegistry> {
@@ -417,27 +431,68 @@ fn load_cli_stat_registry(config_path: Option<&Path>, popup_id: Option<i64>) -> 
 }
 
 fn resolve_player_subject(db: &Database, player: &str, room: Option<Room>) -> Result<(u64, String)> {
-    if let Ok(pid) = player.trim().parse::<u64>() {
-        if let Some(info) = db.get_player(pid)? {
-            return Ok((info.player_id, info.name));
+    let trimmed = player.trim();
+    if trimmed.is_empty() {
+        bail!("player selector cannot be empty");
+    }
+    if let Ok(pid) = trimmed.parse::<u64>() {
+        if pid > 0 {
+            if let Some(info) = db.get_player(pid)? {
+                if let Some(r) = room {
+                    if info.room_id != r as u8 {
+                        bail!(
+                            "player_id {pid} belongs to room '{}', not requested room '{}'",
+                            Room::from_u8(info.room_id).as_str(),
+                            r.as_str()
+                        );
+                    }
+                }
+                return Ok((info.player_id, info.name));
+            }
         }
     }
+    let matches = db.resolve_players_by_exact_name(trimmed)?;
     if let Some(r) = room {
-        if let Some(pid) = db.resolve_player_id(r, player)? {
-            return Ok((pid, player.to_string()));
+        let in_room: Vec<_> = matches
+            .into_iter()
+            .filter(|(_, rid, _)| *rid == r as u8)
+            .collect();
+        return match in_room.len() {
+            0 => bail!("player '{trimmed}' not found in room '{}'", r.as_str()),
+            1 => Ok((in_room[0].0, in_room[0].2.clone())),
+            n => {
+                let ids: Vec<String> = in_room
+                    .iter()
+                    .take(5)
+                    .map(|(pid, _, stored)| format!("{stored} (id={pid})"))
+                    .collect();
+                let suffix = if n > 5 { ", ..." } else { "" };
+                bail!(
+                    "ambiguous player '{trimmed}' matched {n} players in room '{}' ({}{suffix}); specify numeric player_id",
+                    r.as_str(),
+                    ids.join(", ")
+                )
+            }
+        };
+    }
+    match matches.len() {
+        0 => bail!("player '{trimmed}' not found in database"),
+        1 => Ok((matches[0].0, matches[0].2.clone())),
+        n => {
+            let desc: Vec<String> = matches
+                .iter()
+                .take(5)
+                .map(|(pid, rid, stored)| {
+                    format!("{stored} ({}, id={pid})", Room::from_u8(*rid).as_str())
+                })
+                .collect();
+            let suffix = if n > 5 { ", ..." } else { "" };
+            bail!(
+                "ambiguous player '{trimmed}' matched {n} players ({}{suffix}); specify --room or numeric player_id",
+                desc.join(", ")
+            )
         }
     }
-    let matches = db.list_players(room, Some(player), 100, 0)?;
-    if let Some(exact) = matches
-        .iter()
-        .find(|p| p.name.eq_ignore_ascii_case(player))
-    {
-        return Ok((exact.player_id, exact.name.clone()));
-    }
-    if matches.len() == 1 {
-        return Ok((matches[0].player_id, matches[0].name.clone()));
-    }
-    bail!("player '{player}' not found in database")
 }
 
 fn format_plain_hand(db: &Database, stored: &StoredHand) -> String {
@@ -477,12 +532,13 @@ fn format_plain_hand(db: &Database, stored: &StoredHand) -> String {
     // Seats
     let mut seat_labels: BTreeMap<u8, String> = BTreeMap::new();
     out.push_str("\nSeats:\n");
+    let ev_backfill_pending = db.has_ev_overlay_backfill_pending();
     for p in &stored.players {
         let name = db
             .player_name(p.player_id)
             .map(|(_, n)| n.to_string())
             .unwrap_or_else(|| format!("player_{}", p.player_id));
-        let pos = Position::from_u8(p.position).as_str();
+        let pos = Position::from_u8(canonical_table_position(h, p)).as_str();
         seat_labels.insert(p.seat_idx, format!("{pos} {name}"));
         let cards_str = if p.hole_len > 0 {
             let cs: Vec<String> = (0..(p.hole_len as usize).min(6))
@@ -492,14 +548,19 @@ fn format_plain_hand(db: &Database, stored: &StoredHand) -> String {
         } else {
             String::new()
         };
+        let ev_str = if ev_backfill_pending {
+            "--".to_string()
+        } else {
+            format!("{:+.2}bb", p.ev_net_units as f64 / bb)
+        };
         out.push_str(&format!(
-            "  Seat {} ({:<5}) {:<18} stack={:.1}bb  net={:+.2}bb  ev={:+.2}bb{}\n",
+            "  Seat {} ({:<5}) {:<18} stack={:.1}bb  net={:+.2}bb  ev={}{}\n",
             p.seat_no,
             pos,
             name,
             p.starting_stack as f64 / bb,
             p.net_units as f64 / bb,
-            p.ev_net_units as f64 / bb,
+            ev_str,
             cards_str
         ));
     }
@@ -941,14 +1002,33 @@ fn cmd_verify_money(
     let t0 = Instant::now();
     let mut raw_blocks = Vec::new();
     let mut source_hints = Vec::new();
+    let mut archive_entry_errors = 0u64;
+    let mut sample_issues: Vec<serde_json::Value> = Vec::new();
     for p in paths {
         if !p.exists() {
             bail!("verify-money path not found: {}", p.display());
         }
-        stream_hands_from_path(p, |src, raw| {
-            source_hints.push(pd_parsers::detect_source_ref_format_hint(&src));
-            raw_blocks.push(raw);
-        })
+        stream_hands_from_path_with_errors(
+            p,
+            None,
+            |src, raw| {
+                source_hints.push(pd_parsers::detect_source_ref_format_hint(&src));
+                raw_blocks.push(raw);
+            },
+            |entry_name, err| {
+                archive_entry_errors += 1;
+                if sample_issues.len() < show_errors {
+                    sample_issues.push(serde_json::json!({
+                        "index": serde_json::Value::Null,
+                        "stage": "archive",
+                        "room": "archive",
+                        "entry": entry_name,
+                        "reason": err.to_string(),
+                        "snippet": entry_name,
+                    }));
+                }
+            },
+        )
         .with_context(|| format!("streaming {}", p.display()))?;
     }
     let total = raw_blocks.len() as u64;
@@ -959,7 +1039,6 @@ fn cmd_verify_money(
     let mut chip_imbalances = 0u64;
     let mut other_quarantine = 0u64;
     let mut by_room: BTreeMap<String, u64> = BTreeMap::new();
-    let mut sample_issues: Vec<serde_json::Value> = Vec::new();
 
     for (idx, ((raw_text, res), src_hint)) in raw_blocks
         .into_iter()
@@ -985,6 +1064,7 @@ fn cmd_verify_money(
                         if sample_issues.len() < show_errors {
                             sample_issues.push(serde_json::json!({
                                 "index": idx,
+                                "stage": "canonicalize",
                                 "room": room,
                                 "hand_id": hid,
                                 "reason": reason.to_string(),
@@ -995,10 +1075,14 @@ fn cmd_verify_money(
                 }
             }
             Err(reason) => {
-                parse_errors += 1;
+                match &reason {
+                    QuarantineReason::ChipImbalance { .. } => chip_imbalances += 1,
+                    _ => parse_errors += 1,
+                }
                 if sample_issues.len() < show_errors {
                     sample_issues.push(serde_json::json!({
                         "index": idx,
+                        "stage": "parse",
                         "room": pd_parsers::detect_room_hint(&raw_text),
                         "reason": reason.to_string(),
                         "snippet": raw_text.lines().take(3).collect::<Vec<_>>().join(" | "),
@@ -1024,6 +1108,7 @@ fn cmd_verify_money(
                 "parse_errors": parse_errors,
                 "chip_imbalances": chip_imbalances,
                 "other_quarantine": other_quarantine,
+                "archive_entry_errors": archive_entry_errors,
                 "by_room": by_room,
                 "duration_ms": elapsed * 1000.0,
                 "hands_per_sec": hps,
@@ -1032,7 +1117,7 @@ fn cmd_verify_money(
         );
     } else {
         println!(
-            "Verified {verified_ok}/{total} hands ({:.1} ms, {:.0} h/s) | chip_imbalances={chip_imbalances} parse_errors={parse_errors} other={other_quarantine}",
+            "Verified {verified_ok}/{total} hands ({:.1} ms, {:.0} h/s) | chip_imbalances={chip_imbalances} parse_errors={parse_errors} other={other_quarantine} archive_entry_errors={archive_entry_errors}",
             elapsed * 1000.0,
             hps
         );
@@ -1045,6 +1130,9 @@ fn cmd_verify_money(
                 issue["index"], issue["room"], issue["reason"]
             );
         }
+    }
+    if archive_entry_errors > 0 {
+        bail!("verify-money encountered {archive_entry_errors} archive entry error(s)");
     }
     Ok(())
 }
@@ -1142,72 +1230,21 @@ async fn main() -> Result<()> {
         } => {
             let db_h = Database::open_read_only(&db)?;
             let room_opt = parse_room_opt(room.as_deref())?;
-            let page = db_h.query_player_summaries(&PlayerSummaryQuery {
-                room_id: room_opt.map(|r| r as u8),
-                name_contains: query.as_deref(),
-                min_hands: None,
-                sort_by: "hands",
-                limit,
-                offset,
-            })?;
-
-            let rows: Vec<serde_json::Value> = if page.total > 0 || db_h.stats_summary()?.total_hands == 0 {
-                page.rows
-                    .into_iter()
-                    .map(|r| {
-                        let s = &r.summary;
-                        let vpip_pct = if s.vpip_opps > 0 {
-                            Some((s.vpip_count as f64) * 100.0 / (s.vpip_opps as f64))
-                        } else {
-                            None
-                        };
-                        let pfr_pct = if s.vpip_opps > 0 {
-                            Some((s.pfr_count as f64) * 100.0 / (s.vpip_opps as f64))
-                        } else {
-                            None
-                        };
-                        let bb_per_100 = if s.hands > 0 {
-                            Some(s.net_bb_sum * 100.0 / (s.hands as f64))
-                        } else {
-                            None
-                        };
-                        serde_json::json!({
-                            "player_id": s.player_id,
-                            "room": Room::from_u8(r.room_id).as_str(),
-                            "name": r.name,
-                            "hands": s.hands,
-                            "vpip_pct": vpip_pct,
-                            "pfr_pct": pfr_pct,
-                            "net_bb": s.net_bb_sum,
-                            "ev_net_bb": s.ev_bb_sum,
-                            "bb_per_100": bb_per_100,
-                        })
-                    })
-                    .collect()
-            } else {
-                // Fallback for legacy read-only v1 databases without player_summary rows
-                let list = db_h.list_players(room_opt, query.as_deref(), limit, offset)?;
-                list.into_iter()
-                    .map(|p| {
-                        let hc = db_h.player_hand_count(p.player_id);
-                        serde_json::json!({
-                            "player_id": p.player_id,
-                            "room": Room::from_u8(p.room_id).as_str(),
-                            "name": p.name,
-                            "hands": hc,
-                            "vpip_pct": serde_json::Value::Null,
-                            "pfr_pct": serde_json::Value::Null,
-                            "net_bb": serde_json::Value::Null,
-                            "ev_net_bb": serde_json::Value::Null,
-                            "bb_per_100": serde_json::Value::Null,
-                        })
-                    })
-                    .collect()
-            };
+            let (rows, summary_dirty, ev_backfill_pending) =
+                collect_players_rows(&db_h, room_opt, query.as_deref(), limit, offset)?;
 
             if json {
                 println!("{}", serde_json::to_string_pretty(&rows)?);
             } else {
+                if summary_dirty {
+                    eprintln!(
+                        "note: player_summary is dirty/outdated; showing live hand counts without cached stats"
+                    );
+                } else if ev_backfill_pending {
+                    eprintln!(
+                        "note: EV overlay backfill pending; withholding stale ev_net_bb until backfill completes"
+                    );
+                }
                 println!(
                     "{:<8} {:<12} {:<24} {:>10} {:>8} {:>8} {:>10}",
                     "ID", "Room", "Player", "Hands", "VPIP%", "PFR%", "bb/100"
@@ -1261,44 +1298,7 @@ async fn main() -> Result<()> {
                     );
                 }
             } else if json {
-                let h = &stored.hand;
-                let bb = h.bb_units.max(1) as f64;
-                let seats: Vec<_> = stored
-                    .players
-                    .iter()
-                    .map(|p| {
-                        let name = db_h
-                            .player_name(p.player_id)
-                            .map(|(_, n)| n.to_string())
-                            .unwrap_or_else(|| format!("player_{}", p.player_id));
-                        serde_json::json!({
-                            "player_id": p.player_id,
-                            "name": name,
-                            "seat_no": p.seat_no,
-                            "position": Position::from_u8(p.position).as_str(),
-                            "net_bb": p.net_units as f64 / bb,
-                            "ev_net_bb": p.ev_net_units as f64 / bb,
-                        })
-                    })
-                    .collect();
-                let raw_val = if has_raw_text {
-                    serde_json::Value::String(stored.raw_text.clone())
-                } else {
-                    serde_json::Value::Null
-                };
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
-                        "hand_uid": h.hand_uid,
-                        "room": Room::from_u8(h.room_id).as_str(),
-                        "bb_units": h.bb_units,
-                        "n_players": h.n_players,
-                        "event_count": stored.events.len(),
-                        "seats": seats,
-                        "has_raw_text": has_raw_text,
-                        "raw_text": raw_val,
-                    }))?
-                );
+                println!("{}", serde_json::to_string_pretty(&build_hand_json_value(&db_h, &stored))?);
             } else {
                 print!("{}", format_plain_hand(&db_h, &stored));
             }
@@ -1356,6 +1356,10 @@ async fn main() -> Result<()> {
                 pd_parsers::tournament_meta::reclassify_raw_header_with_source,
             )?;
             let t_rep = db_h.backfill_tournament_hashes()?;
+            let stored_sums = db_h.list_tournament_summaries()?;
+            if !stored_sums.is_empty() {
+                let _ = db_h.apply_tournament_summaries_to_segments(&stored_sums)?;
+            }
             if json {
                 println!(
                     "{}",
@@ -1364,6 +1368,7 @@ async fn main() -> Result<()> {
                         "segments_scanned": h_rep.segments_scanned,
                         "segments_written": h_rep.segments_written,
                         "hands_updated": h_rep.hands_updated,
+                        "hands_not_reclassifiable": h_rep.hands_not_reclassifiable,
                         "tourney_segments_written": t_rep.segments_written,
                         "tourney_hands_tagged": t_rep.hands_tagged,
                     }))?
@@ -1377,6 +1382,12 @@ async fn main() -> Result<()> {
                     t_rep.segments_written,
                     t_rep.hands_tagged
                 );
+                if h_rep.hands_not_reclassifiable > 0 {
+                    println!(
+                        "Not reclassifiable: {} iPoker hand(s) (the stored raw text lacks the session header with the tournament code and buy-in); re-import them to refresh formats/buy-ins.",
+                        h_rep.hands_not_reclassifiable
+                    );
+                }
             }
             Ok(())
         }
@@ -1387,6 +1398,41 @@ async fn main() -> Result<()> {
             show_errors,
             json,
         } => cmd_verify_money(&paths, threads, show_errors, json),
+
+        Commands::Verify { db, json } => {
+            ensure_existing_pddb(&db)?;
+            let db_h = Database::open_read_only(&db)?;
+            let rep = db_h.verify_restore_integrity()?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+            } else {
+                println!(
+                    "Verify {}: ok={} segments={} bound={} legacy_unbound={} raw_samples={} mismatches={} errors={}",
+                    db.display(),
+                    rep.ok,
+                    rep.segments_checked,
+                    rep.bound_segments,
+                    rep.legacy_unbound_segments,
+                    rep.raw_samples_checked,
+                    rep.raw_name_mismatches.len(),
+                    rep.errors.len()
+                );
+                for msg in &rep.warnings {
+                    println!("  WARN: {msg}");
+                }
+                for msg in rep.errors.iter().chain(rep.raw_name_mismatches.iter()) {
+                    println!("  ERROR: {msg}");
+                }
+            }
+            if !rep.ok {
+                bail!(
+                    "database integrity verification failed: {} error(s), {} raw name mismatch(es)",
+                    rep.errors.len(),
+                    rep.raw_name_mismatches.len()
+                );
+            }
+            Ok(())
+        }
 
         Commands::Stats {
             db,
@@ -1436,6 +1482,7 @@ async fn main() -> Result<()> {
             };
 
             let id_refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+            let ev_backfill_pending = db_h.has_ev_overlay_backfill_pending();
             let t0 = Instant::now();
             let res = StatEngine::compute(
                 &db_h,
@@ -1447,17 +1494,25 @@ async fn main() -> Result<()> {
             let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
             if json {
+                let stats_json: std::collections::BTreeMap<String, serde_json::Value> = res
+                    .iter()
+                    .map(|(k, r)| (k.clone(), pd_stats::stat_result_to_api_json(r)))
+                    .collect();
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({
                         "player_id": pid,
                         "player_name": pname,
                         "elapsed_ms": elapsed_ms,
-                        "stats": res,
+                        "ev_backfill_pending": ev_backfill_pending,
+                        "stats": stats_json,
                     }))?
                 );
             } else {
                 println!("Stats for {pname} (id={pid}) — computed in {elapsed_ms:.2} ms:");
+                if ev_backfill_pending {
+                    println!("Notice: EV backfill pending (run `compact` to finalize All-in EV); EV metrics are withheld.");
+                }
                 println!(
                     "{:<28} {:>10} {:>10} {:>10} {:>12}",
                     "Stat", "Value", "Actions", "Opps", "EV/Node(bb)"
@@ -1465,7 +1520,9 @@ async fn main() -> Result<()> {
                 for id in &ids {
                     if let Some(r) = res.get(id) {
                         let val_s = r.display_value(2);
-                        let ev_s = if r.actions > 0 {
+                        let ev_s = if ev_backfill_pending || r.ev_pending {
+                            "--".to_string()
+                        } else if r.actions > 0 {
                             format!("{:+.2}", r.ev_from_node_bb_total / r.actions as f64)
                         } else {
                             "--".to_string()
@@ -1525,7 +1582,10 @@ async fn main() -> Result<()> {
             )?;
 
             if json {
-                println!("{}", serde_json::to_string_pretty(&dd)?);
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&pd_stats::hand_drilldown_result_to_api_json(&dd))?
+                );
             } else {
                 println!(
                     "Hands for {pname} | stat={} set={:?} minus={:?} | total={} (showing {}..{})",
@@ -1536,18 +1596,26 @@ async fn main() -> Result<()> {
                     dd.offset,
                     dd.offset + dd.hands.len()
                 );
+                if dd.ev_pending {
+                    println!("Notice: EV backfill pending; EV/Node(bb) values are withheld.");
+                }
                 println!(
                     "{:<12} {:<6} {:<10} {:>10} {:>12}",
                     "hand_uid", "Pos", "Action", "Net(bb)", "EV/Node(bb)"
                 );
                 for e in &dd.hands {
+                    let ev_str = if dd.ev_pending {
+                        "--".to_string()
+                    } else {
+                        format!("{:+.2}", e.ev_from_node_bb)
+                    };
                     println!(
-                        "{:<12} {:<6} {:<10} {:>+10.2} {:>+12.2}",
+                        "{:<12} {:<6} {:<10} {:>+10.2} {:>12}",
                         e.hand_uid,
                         e.position.as_str(),
                         e.action.map_or("--".to_string(), |a| format!("{a:?}")),
                         e.net_bb,
-                        e.ev_from_node_bb
+                        ev_str
                     );
                 }
             }
@@ -1855,6 +1923,56 @@ async fn main() -> Result<()> {
     }
 }
 
+fn build_hand_json_value(db_h: &Database, stored: &StoredHand) -> serde_json::Value {
+    let h = &stored.hand;
+    let bb = h.bb_units.max(1) as f64;
+    let has_raw_text = !stored.raw_text.is_empty();
+    let ev_pending = db_h.has_ev_overlay_backfill_pending();
+    let seats: Vec<_> = stored
+        .players
+        .iter()
+        .map(|p| {
+            let name = db_h
+                .player_name(p.player_id)
+                .map(|(_, n)| n.to_string())
+                .unwrap_or_else(|| format!("player_{}", p.player_id));
+            serde_json::json!({
+                "player_id": p.player_id,
+                "name": name,
+                "seat_no": p.seat_no,
+                "position": Position::from_u8(canonical_table_position(h, p)).as_str(),
+                "net_bb": p.net_units as f64 / bb,
+                "ev_net_bb": (!ev_pending).then_some(p.ev_net_units as f64 / bb),
+                "ev_pending": ev_pending,
+            })
+        })
+        .collect();
+    let raw_val = if has_raw_text {
+        serde_json::Value::String(stored.raw_text.clone())
+    } else {
+        serde_json::Value::Null
+    };
+    serde_json::json!({
+        "hand_uid": h.hand_uid,
+        "room": Room::from_u8(h.room_id).as_str(),
+        "bb_units": h.bb_units,
+        "n_players": h.n_players,
+        "event_count": stored.events.len(),
+        "ev_pending": ev_pending,
+        "allin_ev_available": (h.flags & pd_model::hand_flags::HAS_ALLIN_EQUITY) != 0,
+        "allin_ev_unavailable_reason": if (h.flags & pd_model::hand_flags::ALLIN_EV_CONFLICTING_POT) != 0 {
+            serde_json::Value::String("conflicting_main_pot".to_string())
+        } else if (h.flags & pd_model::hand_flags::ALLIN_EV_TOO_MANY_PLAYERS) != 0 {
+            serde_json::Value::String("too_many_players".to_string())
+        } else {
+            serde_json::Value::Null
+        },
+        "seats": seats,
+        "has_raw_text": has_raw_text,
+        "raw_text": raw_val,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1873,6 +1991,7 @@ mod tests {
             &["pokerdesk", "compact", "db.pddb"],
             &["pokerdesk", "backfill-formats", "db.pddb", "--json"],
             &["pokerdesk", "verify-money", "hands.txt"],
+            &["pokerdesk", "verify", "db.pddb", "--json"],
             &["pokerdesk", "stats", "db.pddb", "--player", "Hero"],
             &[
                 "pokerdesk",
@@ -1919,4 +2038,386 @@ mod tests {
             "--pack flag MUST NOT exist"
         );
     }
+
+    #[test]
+    fn cli_hand_json_exposes_allin_ev_available_and_reason() {
+        let dir = std::env::temp_dir().join(format!("pd_cli_hand_json_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db_dir = dir.join("cli.pddb");
+
+        let raw_ok = "\
+PokerStars Hand #661001: Hold'em No Limit ($0.50/$1.00 USD) - 2026/12/01 12:00:00 UTC
+Table 'CliHand' 6-max Seat #1 is the button
+Seat 1: Alpha ($20.00 in chips)
+Seat 2: Bravo ($20.00 in chips)
+Alpha: posts small blind $0.50
+Bravo: posts big blind $1.00
+*** HOLE CARDS ***
+Dealt to Alpha [As Ah]
+Dealt to Bravo [Kd Kc]
+Alpha: raises $19.50 to $20.00 and is all-in
+Bravo: calls $19.00 and is all-in
+*** FLOP *** [2c 7d 9h]
+*** TURN *** [Jc]
+*** RIVER *** [4s]
+Alpha collected $40.00 from pot
+*** SUMMARY ***
+Total pot $40.00 | Rake $0
+";
+        let mut ch_ok = canonicalize_and_verify(pd_parsers::parse_hand_auto(raw_ok).unwrap(), 1, 1).unwrap();
+        let ev_ok = pd_equity::compute_allin_ev(&mut ch_ok);
+        assert!(ev_ok.applied);
+
+        let mut ch_conf = canonicalize_and_verify(
+            pd_parsers::parse_hand_auto(&raw_ok.replace("661001", "661002")).unwrap(),
+            2,
+            1,
+        )
+        .unwrap();
+        ch_conf.raw_text = "*** SUMMARY ***\nTotal pot $40.00 | Main pot $5.00. Side pot $35.00.\n".to_string();
+        let ev_conf = pd_equity::compute_allin_ev(&mut ch_conf);
+        assert_eq!(ev_conf.method, pd_equity::EvMethod::ConflictingMainPot);
+
+        let (uid_ok, uid_conf) = {
+            let mut db = Database::open_or_create(&db_dir).unwrap();
+            db.ingest_hands("cli.txt", vec![ch_ok, ch_conf], vec![]).unwrap();
+            let hs = db.segments()[0].hands();
+            (hs[0].hand_uid, hs[1].hand_uid)
+        };
+        let ro = Database::open_read_only(&db_dir).unwrap();
+        let j_ok = build_hand_json_value(&ro, &ro.get_hand_by_uid(uid_ok).unwrap().unwrap());
+        assert_eq!(j_ok["allin_ev_available"], true);
+        assert_eq!(j_ok["allin_ev_unavailable_reason"], serde_json::Value::Null);
+
+        let j_conf = build_hand_json_value(&ro, &ro.get_hand_by_uid(uid_conf).unwrap().unwrap());
+        assert_eq!(j_conf["allin_ev_available"], false);
+        assert_eq!(j_conf["allin_ev_unavailable_reason"], "conflicting_main_pot");
+        drop(ro);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_resolve_player_subject_rejects_ambiguous_and_room_conflicts() {
+        let dir = std::env::temp_dir().join(format!("pd_cli_b4_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db_dir = dir.join("b4.pddb");
+
+        let mk_ps = |id: u64, seat1: &str, seat2: &str| {
+            format!(
+                "PokerStars Hand #{}: Hold'em No Limit ($0.50/$1.00 USD) - 2026/12/01 12:{:02}:{:02} UTC\n\
+                 Table 'B4' 6-max Seat #1 is the button\n\
+                 Seat 1: {seat1} ($50.00 in chips)\n\
+                 Seat 2: {seat2} ($50.00 in chips)\n\
+                 {seat1}: posts small blind $0.50\n\
+                 {seat2}: posts big blind $1.00\n\
+                 *** HOLE CARDS ***\n\
+                 Dealt to {seat1} [As Ah]\n\
+                 {seat1}: folds\n\
+                 Uncalled bet ($0.50) returned to {seat2}\n\
+                 {seat2} collected $1.00 from pot\n\
+                 *** SUMMARY ***\n\
+                 Total pot $1.00 | Rake $0\n",
+                700_000 + id,
+                (id / 60) % 60,
+                id % 60
+            )
+        };
+        let mk_gg = |id: u64, seat1: &str, seat2: &str| {
+            format!(
+                "Poker Hand #RC{}: Hold'em No Limit ($0.50/$1.00) - 2026/12/01 12:10:00\n\
+                 Table 'RushAndCash' 6-max Seat #1 is the button\n\
+                 Seat 1: {seat1} ($50 in chips)\n\
+                 Seat 2: {seat2} ($50 in chips)\n\
+                 {seat1}: posts small blind $0.50\n\
+                 {seat2}: posts big blind $1.00\n\
+                 *** HOLE CARDS ***\n\
+                 Dealt to {seat1} [Kd Kc]\n\
+                 {seat1}: folds\n\
+                 Uncalled bet ($0.50) returned to {seat2}\n\
+                 {seat2} collected $1.00 from pot\n\
+                 *** SUMMARY ***\n\
+                 Total pot $1.00 | Rake $0\n",
+                700_000 + id
+            )
+        };
+
+        let (ps_same_id, tail_id) = {
+            let mut db = Database::open_or_create(&db_dir).unwrap();
+            let mut batch = Vec::new();
+            batch.push(canonicalize_and_verify(pd_parsers::parse_hand_auto(&mk_ps(1, "SameNick", "FirstOpp")).unwrap(), 1, 1).unwrap());
+            for i in 2..=125u64 {
+                batch.push(canonicalize_and_verify(pd_parsers::parse_hand_auto(&mk_ps(i, &format!("Nick_{i:03}"), "FirstOpp")).unwrap(), i, 1).unwrap());
+            }
+            batch.push(canonicalize_and_verify(pd_parsers::parse_hand_auto(&mk_ps(126, "TailUniqueNick", "FirstOpp")).unwrap(), 126, 1).unwrap());
+            db.ingest_hands("ps.txt", batch, vec![]).unwrap();
+            db.ingest_hands(
+                "gg.txt",
+                vec![canonicalize_and_verify(pd_parsers::parse_hand_auto(&mk_gg(127, "SameNick", "GgOpp")).unwrap(), 127, 2).unwrap()],
+                vec![],
+            )
+            .unwrap();
+            (
+                db.resolve_player_id(Room::PokerStars, "SameNick").unwrap().unwrap(),
+                db.resolve_player_id(Room::PokerStars, "TailUniqueNick").unwrap().unwrap(),
+            )
+        };
+
+        let ro = Database::open_read_only(&db_dir).unwrap();
+        let err_ambig = resolve_player_subject(&ro, "SameNick", None).unwrap_err().to_string();
+        assert!(err_ambig.contains("ambiguous"), "expected ambiguity error, got: {err_ambig}");
+
+        let err_pid_room = resolve_player_subject(&ro, &ps_same_id.to_string(), Some(Room::GGPoker))
+            .unwrap_err()
+            .to_string();
+        assert!(err_pid_room.contains("pokerstars") && err_pid_room.contains("ggpoker"), "unexpected err: {err_pid_room}");
+
+        let ok_pid_room = resolve_player_subject(&ro, &ps_same_id.to_string(), Some(Room::PokerStars)).unwrap();
+        assert_eq!(ok_pid_room, (ps_same_id, "SameNick".to_string()));
+
+        let ok_name_room = resolve_player_subject(&ro, "SameNick", Some(Room::PokerStars)).unwrap();
+        assert_eq!(ok_name_room, (ps_same_id, "SameNick".to_string()));
+
+        // Regression: player at >100 lexicographical / insertion index is still found without LIMIT 100 cutoff
+        let ok_tail = resolve_player_subject(&ro, "TailUniqueNick", None).unwrap();
+        assert_eq!(ok_tail, (tail_id, "TailUniqueNick".to_string()));
+
+        drop(ro);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r11_p2_02_03_players_respects_summary_dirty_and_propagates_csr_error() {
+        let dir = std::env::temp_dir().join(format!(
+            "pd_cli_r11_p2_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mk_ps = |id: u64, seat1: &str, seat2: &str| {
+            format!(
+                "PokerStars Hand #{id}: Hold'em No Limit ($0.50/$1.00 USD) - 2026/12/01 12:00:00 UTC\n\
+                 Table 'CliPlayersT' 6-max Seat #1 is the button\n\
+                 Seat 1: {seat1} ($50.00 in chips)\n\
+                 Seat 2: {seat2} ($50.00 in chips)\n\
+                 {seat1}: posts small blind $0.50\n\
+                 {seat2}: posts big blind $1.00\n\
+                 *** HOLE CARDS ***\n\
+                 Dealt to {seat1} [As Kh]\n\
+                 {seat1}: raises $2.00 to $2.50\n\
+                 {seat2}: folds\n\
+                 Uncalled bet ($1.50) returned to {seat1}\n\
+                 {seat1} collected $2.00 from pot\n\
+                 *** SUMMARY ***\n\
+                 Total pot $2.00 | Rake $0\n"
+            )
+        };
+
+        // 1) Clean DB -> summary_dirty == false, cached stats populated
+        let db_clean = dir.join("clean.pddb");
+        let hero_pid = {
+            let mut db = Database::open_or_create(&db_clean).unwrap();
+            let ch1 = canonicalize_and_verify(
+                pd_parsers::parse_hand_auto(&mk_ps(1, "CliHero", "CliVil")).unwrap(),
+                1,
+                1,
+            )
+            .unwrap();
+            db.ingest_hands("clean.txt", vec![ch1], vec![]).unwrap();
+            db.resolve_player_id(Room::PokerStars, "CliHero")
+                .unwrap()
+                .unwrap()
+        };
+        {
+            let ro = Database::open_read_only(&db_clean).unwrap();
+            let (rows, dirty, ev_pending) =
+                collect_players_rows(&ro, None, Some("CliHero"), 50, 0).unwrap();
+            assert!(!dirty);
+            assert!(!ev_pending);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0]["summary_dirty"], false);
+            assert_eq!(rows[0]["ev_backfill_pending"], false);
+            assert_eq!(rows[0]["hands"], 1);
+            assert!(rows[0]["vpip_pct"].is_f64());
+            assert!(rows[0]["bb_per_100"].is_f64());
+            assert!(rows[0]["ev_net_bb"].is_f64());
+        }
+
+        // 1b) Clean summary with ev_overlay_backfill_pending=true -> keep O(1) hands/vpip/pfr/net_bb/bb_per_100,
+        //     withhold ev_net_bb (null) and report ev_backfill_pending=true!
+        {
+            let mf_path = db_clean.join("manifest.json");
+            let mut mf: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&mf_path).unwrap()).unwrap();
+            mf["ev_overlay_backfill_pending"] = serde_json::Value::Bool(true);
+            std::fs::write(&mf_path, serde_json::to_vec_pretty(&mf).unwrap()).unwrap();
+            let ro = Database::open_read_only(&db_clean).unwrap();
+            let (rows, dirty, ev_pending) =
+                collect_players_rows(&ro, None, Some("CliHero"), 50, 0).unwrap();
+            assert!(!dirty);
+            assert!(ev_pending);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0]["summary_dirty"], false);
+            assert_eq!(rows[0]["ev_backfill_pending"], true);
+            assert_eq!(rows[0]["hands"], 1);
+            assert!(rows[0]["vpip_pct"].is_f64());
+            assert!(rows[0]["pfr_pct"].is_f64());
+            assert!(rows[0]["net_bb"].is_f64());
+            assert!(rows[0]["bb_per_100"].is_f64());
+            assert!(rows[0]["ev_net_bb"].is_null());
+
+            mf["ev_overlay_backfill_pending"] = serde_json::Value::Bool(false);
+            std::fs::write(&mf_path, serde_json::to_vec_pretty(&mf).unwrap()).unwrap();
+        }
+
+        // 2) Dirty summary (stale player_summary=11 hands vs live CSR=1 hand, summary_dirty=true in manifest.json)
+        //    -> withhold stale stats, emit null stats, summary_dirty=true, and live hand count=1
+        {
+            let mut db = Database::open_or_create(&db_clean).unwrap();
+            db.debug_force_summary_dirty_delta(hero_pid, 10).unwrap();
+        }
+        {
+            let mf_path = db_clean.join("manifest.json");
+            let mut mf: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&mf_path).unwrap()).unwrap();
+            mf["summary_dirty"] = serde_json::Value::Bool(true);
+            std::fs::write(&mf_path, serde_json::to_vec_pretty(&mf).unwrap()).unwrap();
+        }
+        {
+            let ro = Database::open_read_only(&db_clean).unwrap();
+            let (rows, dirty, _) = collect_players_rows(&ro, None, Some("CliHero"), 50, 0).unwrap();
+            assert!(dirty);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0]["summary_dirty"], true);
+            assert_eq!(rows[0]["hands"], 1);
+            assert!(rows[0]["vpip_pct"].is_null());
+            assert!(rows[0]["pfr_pct"].is_null());
+            assert!(rows[0]["net_bb"].is_null());
+            assert!(rows[0]["ev_net_bb"].is_null());
+            assert!(rows[0]["bb_per_100"].is_null());
+        }
+
+        // 3) Dirty DB + corrupt CSR count=0 on segment 0 -> must return Err instead of silent hands=0
+        {
+            let mut seg_dirs: Vec<_> = std::fs::read_dir(db_clean.join("segments"))
+                .unwrap()
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.join("hands.bin").is_file())
+                .collect();
+            seg_dirs.sort();
+            let idx_path = seg_dirs[0].join("player_csr.idx");
+            let mut bytes = std::fs::read(&idx_path).unwrap();
+            let sz = std::mem::size_of::<pd_model::PlayerCsrEntry>();
+            assert_eq!(sz, 24);
+            let pid_le = hero_pid.to_le_bytes();
+            let mut patched = false;
+            for chunk in bytes.chunks_exact_mut(sz) {
+                if chunk[..8] == pid_le {
+                    chunk[16..20].fill(0);
+                    patched = true;
+                    break;
+                }
+            }
+            assert!(patched);
+            std::fs::write(&idx_path, bytes).unwrap();
+        }
+        {
+            let ro = Database::open_read_only(&db_clean).unwrap();
+            let err = collect_players_rows(&ro, None, Some("CliHero"), 50, 0).unwrap_err();
+            assert!(
+                !err.to_string().is_empty(),
+                "corrupt CSR on dirty CLI players path must propagate error"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+fn collect_players_rows(
+    db_h: &Database,
+    room_opt: Option<Room>,
+    query: Option<&str>,
+    limit: usize,
+    offset: usize,
+) -> Result<(Vec<serde_json::Value>, bool, bool)> {
+    let summary_dirty = db_h.is_summary_dirty();
+    let ev_backfill_pending = db_h.has_ev_overlay_backfill_pending();
+    let page = if summary_dirty {
+        None
+    } else {
+        Some(db_h.query_player_summaries(&PlayerSummaryQuery {
+            room_id: room_opt.map(|r| r as u8),
+            name_contains: query,
+            min_hands: None,
+            sort_by: "hands",
+            limit,
+            offset,
+        })?)
+    };
+
+    if let Some(page) = page {
+        if page.total > 0 || db_h.stats_summary()?.total_hands == 0 {
+            let rows = page
+                .rows
+                .into_iter()
+                .map(|r| {
+                    let s = &r.summary;
+                    let vpip_pct = if s.vpip_opps > 0 {
+                        Some((s.vpip_count as f64) * 100.0 / (s.vpip_opps as f64))
+                    } else {
+                        None
+                    };
+                    let pfr_pct = if s.vpip_opps > 0 {
+                        Some((s.pfr_count as f64) * 100.0 / (s.vpip_opps as f64))
+                    } else {
+                        None
+                    };
+                    let bb_per_100 = if s.hands > 0 {
+                        Some(s.net_bb_sum * 100.0 / (s.hands as f64))
+                    } else {
+                        None
+                    };
+                    let ev_net_bb = (!ev_backfill_pending).then_some(s.ev_bb_sum);
+                    serde_json::json!({
+                        "player_id": s.player_id,
+                        "room": Room::from_u8(r.room_id).as_str(),
+                        "name": r.name,
+                        "hands": s.hands,
+                        "vpip_pct": vpip_pct,
+                        "pfr_pct": pfr_pct,
+                        "net_bb": s.net_bb_sum,
+                        "ev_net_bb": ev_net_bb,
+                        "bb_per_100": bb_per_100,
+                        "summary_dirty": false,
+                        "ev_backfill_pending": ev_backfill_pending,
+                    })
+                })
+                .collect();
+            return Ok((rows, false, ev_backfill_pending));
+        }
+    }
+
+    // Fallback for dirty summaries or legacy read-only v1 databases without player_summary rows
+    let list = db_h.list_players(room_opt, query, limit, offset)?;
+    let mut rows = Vec::with_capacity(list.len());
+    for p in list {
+        let hc = db_h.try_player_hand_count(p.player_id)?;
+        rows.push(serde_json::json!({
+            "player_id": p.player_id,
+            "room": Room::from_u8(p.room_id).as_str(),
+            "name": p.name,
+            "hands": hc,
+            "vpip_pct": serde_json::Value::Null,
+            "pfr_pct": serde_json::Value::Null,
+            "net_bb": serde_json::Value::Null,
+            "ev_net_bb": serde_json::Value::Null,
+            "bb_per_100": serde_json::Value::Null,
+            "summary_dirty": summary_dirty,
+            "ev_backfill_pending": ev_backfill_pending,
+        }));
+    }
+    Ok((rows, summary_dirty, ev_backfill_pending))
 }

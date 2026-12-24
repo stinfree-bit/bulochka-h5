@@ -6,6 +6,7 @@ import {
   ChevronRight,
   ChevronUp,
   Columns3,
+  Download,
   FolderPlus,
   Layers,
   PanelLeftClose,
@@ -22,15 +23,18 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { api } from '../../api/client';
+import { api, formatSaveResearchError } from '../../api/client';
 import { BulochkaBadgeGroup } from '../bulochka/BulochkaBadgeGroup';
 import type {
   BulochkaBadgeRecord,
   BulochkaStatusDto,
   CustomStatDto,
+  ExportModalPreset,
   FilterSpec,
   FlopPlayersFilter,
   GameFormat,
+  HandBookmarkDto,
+  HandBookmarkFolderDto,
   HandListPager,
   HandPreviewItemDto,
   HandStrengthStreet,
@@ -49,6 +53,7 @@ import type {
   PotTopHand,
   PotTypeFilter,
   ResearchPresetDto,
+  ResearchRunDetail,
   StasFilterTag,
   StudySetMode,
   SubjectSpec,
@@ -58,6 +63,8 @@ import { SpotAnalysisModal } from '../bulochka/SpotAnalysisModal';
 import { AnchoredPopover } from '../AnchoredPopover';
 import { CardRow } from '../CardTile';
 import { DateRangeControl } from '../DateRangeControl';
+import { detachHandToWindow } from '../hand/DetachedHandWindow';
+import { HandRowContextMenu, type HandRowContextMenuState } from '../hand/HandRowContextMenu';
 import { Modal } from '../Modal';
 import { PdSelect } from '../PdSelect';
 import { ResearchFolderTree, type FolderTreeItem } from './ResearchFolderTree';
@@ -199,7 +206,7 @@ function fmtHandNetChips(h: PotTopHand): string {
   return `${sign}${fmtMoney(Math.abs(val), isCash ? h.currency || 'USD' : 'chips')}`;
 }
 
-const ALL_POSITIONS: Position[] = ['UTG', 'UTG+1', 'UTG+2', 'LJ', 'HJ', 'CO', 'BTN', 'SB', 'BB'];
+const ALL_POSITIONS: Position[] = ['EP', 'EP1', 'EP2', 'MP', 'LJ', 'HJ', 'CO', 'BTN', 'SB', 'BB'];
 const DEFAULT_STACK_EDGES = '15, 30, 50, 80, 120';
 const DEFAULT_POT_EDGES = '10, 25, 50, 100';
 const HANDS_PAGE_SIZE = 100;
@@ -212,6 +219,7 @@ const ALL_SECTIONS: PotReportSections = {
   by_pot_type: true,
   by_stas_filters: true,
   by_hand_strength: true,
+  by_br_stage: true,
   top_hands: false, // live view uses uncapped /pots-report/hands pagination
 };
 
@@ -261,7 +269,27 @@ function describeSpotSpec(spec: Record<string, unknown> | null, fallbackName?: s
   return parts.join(' · ') || 'Условие линии';
 }
 
-type BreakdownTab = 'position' | 'stack' | 'pot' | 'stas' | 'spot' | 'hand_strength' | 'mtt_entries';
+type BreakdownTab =
+  | 'position'
+  | 'stack'
+  | 'pot'
+  | 'stas'
+  | 'spot'
+  | 'hand_strength'
+  | 'br_stage'
+  | 'mtt_entries';
+
+function formatBrStageLabel(key: string, fallback: string, lang: 'ru' | 'en'): string {
+  if (lang !== 'en') return fallback;
+  if (key === 'rush') return 'Rush (5-max · no bounty)';
+  if (key === 'mystery_ft') return 'Mystery FT (9-max · bounty)';
+  if (key === 'flipout') return 'Flipout (2–4-max · auto all-in)';
+  if (key.startsWith('mystery_ft_')) {
+    const n = key.slice('mystery_ft_'.length);
+    return n === '2' ? 'Mystery FT · 2-handed (HU)' : `Mystery FT · ${n}-handed`;
+  }
+  return fallback;
+}
 type BreakdownSortKey =
   | 'hands'
   | 'net_money'
@@ -310,10 +338,21 @@ interface PotsReportPanelProps {
   presetFolders: string[];
   loadedPreset?: { id: number; name: string; params: Record<string, unknown> } | null;
   onConsumedLoadedPreset?: () => void;
+  loadedRun?: ResearchRunDetail | null;
+  onConsumedLoadedRun?: () => void;
   bulochkaStatus?: BulochkaStatusDto | null;
   onSendHandsToVychitka?: (handUids: number[], spotLabel: string) => void;
+  onOpenExport?: (preset: ExportModalPreset) => void;
   onOpenStudySet?: (setId: string, mode: StudySetMode) => void;
   onOpenHand: OpenHandFn;
+  starredMap?: Map<number, HandBookmarkDto>;
+  starredFolders?: HandBookmarkFolderDto[];
+  onToggleStar?: (handUid: number, targetPlayerId?: number | null) => Promise<void> | void;
+  onAssignStarFolder?: (
+    handUid: number,
+    folderId: number | null,
+    targetPlayerId?: number | null
+  ) => Promise<void> | void;
   onSavedRun?: (runId: number) => void;
   onSavedPreset?: () => void;
   onNotify: (tone: 'info' | 'good' | 'bad', msg: string) => void;
@@ -326,6 +365,11 @@ function stripGlobalFilterKeys(f?: FilterSpec | null): FilterSpec | null {
     game_formats: _gf,
     rooms: _rm,
     allin_mode: _am,
+    min_table_max: _minTm,
+    max_table_max: _maxTm,
+    min_players: _minPl,
+    max_players: _maxPl,
+    battle_royale_stages: _brSt,
     ...localOnly
   } = f;
   return Object.keys(localOnly).length > 0 ? localOnly : null;
@@ -369,7 +413,10 @@ function parseOptNum(raw: string): number | null {
 
 function utcSecToDateStr(ts?: number | null): string {
   if (ts == null || !Number.isFinite(ts) || ts <= 0) return '';
-  return new Date(ts * 1000).toISOString().slice(0, 10);
+  // dateStrToUtcStart/End interpret local calendar days, so format back in local time too.
+  const d = new Date(ts * 1000);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 }
 
 function fmtSigned(v: number | null | undefined, digits = 1, suffix = ''): string {
@@ -401,7 +448,13 @@ function nsdBb100(row: PotBucketRow): number | null {
   return row.hands > 0 ? (row.nsd_bb * 100) / row.hands : null;
 }
 
-function topHandToPreview(h: PotTopHand, subjectLabel: string): HandPreviewItemDto {
+function topHandToPreview(
+  h: PotTopHand,
+  subjectLabel: string,
+  fallbackTargetPlayerId?: number | null,
+  aliasId?: number | null
+): HandPreviewItemDto {
+  const pid = h.player_id && h.player_id > 0 ? h.player_id : fallbackTargetPlayerId ?? null;
   return {
     hand_uid: h.hand_uid,
     position: h.position,
@@ -411,6 +464,8 @@ function topHandToPreview(h: PotTopHand, subjectLabel: string): HandPreviewItemD
     pot_bb: h.pot_bb,
     net_bb: h.net_bb,
     timestamp_utc: h.timestamp_utc,
+    target_player_id: pid,
+    alias_id: aliasId ?? null,
   };
 }
 
@@ -434,10 +489,17 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
   presetFolders,
   loadedPreset = null,
   onConsumedLoadedPreset,
+  loadedRun = null,
+  onConsumedLoadedRun,
   bulochkaStatus = null,
   onSendHandsToVychitka,
+  onOpenExport,
   onOpenStudySet,
   onOpenHand,
+  starredMap,
+  starredFolders = [],
+  onToggleStar,
+  onAssignStarFolder,
   onSavedRun,
   onSavedPreset,
   onNotify,
@@ -482,6 +544,7 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
   const [maxStageX, setMaxStageX] = useState('');
   const [localMinBb, setLocalMinBb] = useState('');
   const [localMaxBb, setLocalMaxBb] = useState('');
+  const [bbKind, setBbKind] = useState<'cash' | 'mtt' | null>(null);
   const [localMinLevel, setLocalMinLevel] = useState('');
   const [localMaxLevel, setLocalMaxLevel] = useState('');
   const [bucketsOpen, setBucketsOpen] = useState(false);
@@ -533,17 +596,6 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
     | { mode: 'rename'; oldPath: string; value: string }
     | null
   >(null);
-  const [pinnedSpotIds, setPinnedSpotIdsState] = useState<number[]>(() => {
-    const saved = getUiPref<unknown>('pots_pinned_spots', []);
-    return Array.isArray(saved) ? saved.filter((x): x is number => typeof x === 'number') : [];
-  });
-  const setPinnedSpotIds = useCallback((updater: number[] | ((prev: number[]) => number[])) => {
-    setPinnedSpotIdsState((prev) => {
-      const next = typeof updater === 'function' ? updater(prev) : updater;
-      setUiPref('pots_pinned_spots', next);
-      return next;
-    });
-  }, []);
 
   // Save/Edit Spot modal state
   const [spotModalOpen, setSpotModalOpen] = useState(false);
@@ -551,7 +603,6 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
   const [spotNameInput, setSpotNameInput] = useState('');
   const [spotFolderInput, setSpotFolderInput] = useState('');
   const [spotDescInput, setSpotDescInput] = useState('');
-  const [spotPinInput, setSpotPinInput] = useState(true);
   const [spotHasLineInput, setSpotHasLineInput] = useState(false);
   const [spotMatchInput, setSpotMatchInput] = useState<'act' | 'opp'>('act');
   const [spotJsonInput, setSpotJsonInput] = useState('');
@@ -570,6 +621,19 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<PotReportResult | null>(null);
   const [resultScopeKey, setResultScopeKey] = useState<string>('');
+  const [hydratedSubject, setHydratedSubject] = useState<{ spec: SubjectSpec; label: string; filter: FilterSpec | null } | null>(null);
+  const [savedMeta, setSavedMeta] = useState<{
+    runId?: number | null;
+    title?: string;
+    createdAt?: number;
+    dbSig?: string | null;
+    isStale?: boolean;
+  } | null>(null);
+  const resultDbSigRef = useRef<string | null>(null);
+  const resultDbUuidRef = useRef<string | null>(null);
+  const resultSubjectHashRef = useRef<string | null>(null);
+  const skipNextAutoRunRef = useRef<boolean>(false);
+  const hugeAutoRestoreCheckedRef = useRef<string>('');
   const lastAppliedReqRef = useRef<PotsReportRequest | null>(null);
   const handsCardRef = useRef<HTMLDivElement | null>(null);
   const reportAbortRef = useRef<AbortController | null>(null);
@@ -609,6 +673,7 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
     return {};
   });
   const [colsMenuOpen, setColsMenuOpen] = useState(false);
+  const [ctxMenu, setCtxMenu] = useState<HandRowContextMenuState | null>(null);
   const colsMenuRef = useRef<HTMLDivElement | null>(null);
   const colWidthsRef = useRef(colWidths);
   colWidthsRef.current = colWidths;
@@ -708,8 +773,11 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
   const [saveDesc, setSaveDesc] = useState('');
   const [saving, setSaving] = useState(false);
 
-  const targetPlayerId = subject.kind === 'player' ? subject.player_id : null;
-  const targetAliasId = subject.kind === 'alias' ? subject.alias_id : null;
+  const effectiveSubject = hydratedSubject?.spec ?? subject;
+  const effectiveSubjectLabel = hydratedSubject?.label || subjectLabel;
+  const effectiveFilter = hydratedSubject ? hydratedSubject.filter : filter;
+  const targetPlayerId = effectiveSubject.kind === 'player' ? effectiveSubject.player_id : null;
+  const targetAliasId = effectiveSubject.kind === 'alias' ? effectiveSubject.alias_id : null;
   const handsBulUids = useMemo(() => {
     const out: number[] = [];
     const seen = new Set<number>();
@@ -750,20 +818,29 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [dbKey, handsBulUidsKey, targetPlayerId, targetAliasId, bulochkaStatus?.connected]);
   const isHugeAllPlayers = subject.kind === 'all' && totalHands > 5_000_000;
-  const currentScopeKey = `${dbKey}|${JSON.stringify(subject)}`;
+  const currentScopeKey = `${dbKey}|${JSON.stringify(effectiveSubject)}`;
   const hasExplicitNonCashFilter =
-    filter?.game_formats != null &&
-    filter.game_formats.length > 0 &&
-    filter.game_formats.some((gf) => !isCashFormatKey(gf));
+    effectiveFilter?.game_formats != null &&
+    effectiveFilter.game_formats.length > 0 &&
+    effectiveFilter.game_formats.some((gf) => !isCashFormatKey(gf));
   const scopeMatchesResult = result != null && resultScopeKey === currentScopeKey;
   const isCashOnlyScope = useMemo(
     () =>
       (scopeMatchesResult && Boolean(result?.summary.is_cash) && !hasExplicitNonCashFilter) ||
-      (filter?.game_formats != null &&
-        filter.game_formats.length > 0 &&
-        filter.game_formats.every((gf) => isCashFormatKey(gf))),
-    [scopeMatchesResult, result?.summary.is_cash, hasExplicitNonCashFilter, filter?.game_formats]
+      (effectiveFilter?.game_formats != null &&
+        effectiveFilter.game_formats.length > 0 &&
+        effectiveFilter.game_formats.every((gf) => isCashFormatKey(gf))),
+    [scopeMatchesResult, result?.summary.is_cash, hasExplicitNonCashFilter, effectiveFilter?.game_formats]
   );
+  const explicitFormatKind: 'cash' | 'mtt' | null = hasExplicitNonCashFilter
+    ? 'mtt'
+    : effectiveFilter?.game_formats != null &&
+      effectiveFilter.game_formats.length > 0 &&
+      effectiveFilter.game_formats.every((gf) => isCashFormatKey(gf))
+    ? 'cash'
+    : null;
+  const bbMatchesScope =
+    bbKind == null || explicitFormatKind == null || bbKind === explicitFormatKind;
 
   const buildRequestPayload = useCallback(
     (
@@ -805,7 +882,7 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
       if (filterPatch?.clearBb) {
         delete mergedFilter.min_bb;
         delete mergedFilter.max_bb;
-      } else if (localMinBb.trim() !== '' || localMaxBb.trim() !== '') {
+      } else if (bbMatchesScope && (localMinBb.trim() !== '' || localMaxBb.trim() !== '')) {
         const lo = parseOptNum(localMinBb);
         const hi = parseOptNum(localMaxBb);
         const loOk = lo != null && lo > 0 ? lo : null;
@@ -882,6 +959,7 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
       positions,
       onlyHoleCards,
       isCashOnlyScope,
+      bbMatchesScope,
       localBuyinMin,
       localBuyinMax,
       localUnknownBuyin,
@@ -1046,8 +1124,8 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
     return out;
   }, [handsItems]);
 
-  const fetchKnownPotHandUids = useCallback(
-    async (limit: number, signal?: AbortSignal): Promise<number[]> => {
+  const fetchPotHandUids = useCallback(
+    async (limit: number, onlyKnownCards: boolean, signal?: AbortSignal): Promise<number[]> => {
       const reqBase = lastAppliedReqRef.current ?? buildRequestPayload();
       const targetReq = Math.min(50_000, Math.max(limit, 1));
       const res = await api.queryPotsReportHandUids(
@@ -1056,13 +1134,18 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
           drill: activeDrill?.drill ?? null,
           sort: handsSort,
           limit: targetReq,
-          only_with_hole_cards: true,
+          only_with_hole_cards: onlyKnownCards,
         },
         signal
       );
       return res.hand_uids;
     },
     [buildRequestPayload, activeDrill, handsSort]
+  );
+
+  const fetchKnownPotHandUids = useCallback(
+    (limit: number, signal?: AbortSignal) => fetchPotHandUids(limit, true, signal),
+    [fetchPotHandUids]
   );
 
   const runReport = useCallback(
@@ -1096,8 +1179,24 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
           ac.signal
         );
         if (ac.signal.aborted || seq !== reportSeqRef.current) return;
+        resultDbSigRef.current = res.db_snapshot_sig ?? null;
+        resultDbUuidRef.current = res.db_uuid ?? null;
+        resultSubjectHashRef.current = res.resolved_subject_hash ?? null;
+        setHydratedSubject(null);
         setResult(res.report);
         setResultScopeKey(`${dbKey}|${JSON.stringify(req.subject)}`);
+        if (res.saved_run_id != null) {
+          setSavedMeta({
+            runId: res.saved_run_id,
+            title: req.title ?? undefined,
+            createdAt: Math.floor(Date.now() / 1000),
+            dbSig: res.db_snapshot_sig ?? null,
+            isStale: false,
+          });
+          onSavedRun?.(res.saved_run_id);
+        } else {
+          setSavedMeta(null);
+        }
         if (res.initial_hands) {
           setHandsItems(res.initial_hands.items);
           setHandsTotal(res.initial_hands.total_count);
@@ -1121,7 +1220,7 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
         }
       }
     },
-    [dbKey, abortAllRequests, buildRequestPayload, fetchHandsPage, handsSort, tr]
+    [dbKey, abortAllRequests, buildRequestPayload, fetchHandsPage, handsSort, onSavedRun, tr]
   );
 
   // Keep latest runReport in ref so filter-state changes NEVER trigger spurious effect cleanup aborts!
@@ -1134,16 +1233,25 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
   const autoKey = `${dbKey}|${scopeFilterKey}`;
   const lastHardKeyRef = useRef<string>('');
   const lastAutoKeyRef = useRef<string>('');
+  const hydrateSavedRunRef = useRef<(detail: ResearchRunDetail, suppressNextAutoRun?: boolean) => boolean>(() => false);
+
   useEffect(() => {
     if (!dbKey) {
       lastAutoKeyRef.current = '';
       lastHardKeyRef.current = '';
+      hugeAutoRestoreCheckedRef.current = '';
+      resultDbSigRef.current = null;
+      resultDbUuidRef.current = null;
+      resultSubjectHashRef.current = null;
+      setHydratedSubject(null);
+      setSavedMeta(null);
       return;
     }
     if (!visible || !subjectReady) return;
-    if (loadedPreset) {
+    if (loadedPreset || loadedRun?.kind === 'pots_report' || skipNextAutoRunRef.current) {
       lastAutoKeyRef.current = autoKey;
       lastHardKeyRef.current = hardKey;
+      skipNextAutoRunRef.current = false;
       return;
     }
     if (lastAutoKeyRef.current === autoKey) return;
@@ -1157,18 +1265,36 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
       setHandsLoadingMore(false);
       setResult(null);
       setResultScopeKey('');
+      setHydratedSubject(null);
       setActiveDrill(null);
       setHandsItems([]);
       setHandsRawOffset(0);
       setHandsTotal(0);
       setHandsHasMore(false);
+      setSavedMeta(null);
+      if (hugeAutoRestoreCheckedRef.current !== stableDb) {
+        hugeAutoRestoreCheckedRef.current = stableDb;
+        const seqAtCheck = reportSeqRef.current;
+        api
+          .listResearch({ kind: 'pots_report', limit: 1 })
+          .then((listRes) => {
+            if (seqAtCheck !== reportSeqRef.current || listRes.runs.length === 0) return;
+            return api.getResearchRun(listRes.runs[0].run_id, listRes.current_db_uuid).then((detail) => {
+              if (seqAtCheck !== reportSeqRef.current) return;
+              hydrateSavedRunRef.current(detail, false);
+            });
+          })
+          .catch(() => {
+            // ignore transient restore errors on huge DB
+          });
+      }
       return;
     }
     if (hardChanged) {
       setActiveDrill(null);
     }
     void runReportRef.current(undefined, undefined, !hardChanged);
-  }, [visible, autoKey, hardKey, dbKey, subjectReady, isHugeAllPlayers, loadedPreset, abortAllRequests]);
+  }, [visible, autoKey, hardKey, dbKey, stableDb, subjectReady, isHugeAllPlayers, loadedPreset, loadedRun, abortAllRequests]);
 
   // Abort in-flight requests strictly on unmount
   useEffect(() => {
@@ -1177,12 +1303,14 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
     };
   }, [abortAllRequests]);
 
-  // Reset breakdownTab if mtt_entries is absent
+  // Reset breakdownTab if mtt_entries or by_br_stage is absent
   useEffect(() => {
     if (breakdownTab === 'mtt_entries' && !result?.mtt_entries) {
       setBreakdownTab('position');
+    } else if (breakdownTab === 'br_stage' && !(result?.by_br_stage?.length)) {
+      setBreakdownTab('position');
     }
-  }, [breakdownTab, result?.mtt_entries]);
+  }, [breakdownTab, result?.mtt_entries, result?.by_br_stage]);
 
   const applySavedFilterParams = useCallback(
     (
@@ -1218,6 +1346,7 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
       const savedMaxStage = p.max_stage_x != null ? String(p.max_stage_x) : '';
       setLocalMinBb(savedMinBb);
       setLocalMaxBb(savedMaxBb);
+      setBbKind(null);
       setLocalMinLevel(savedMinLvl);
       setLocalMaxLevel(savedMaxLvl);
       setMinStageX(savedMinStage);
@@ -1337,6 +1466,101 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
     onNotify('info', tr(`Применён шаблон «${loadedPreset.name}»`, `Loaded template "${loadedPreset.name}"`));
   }, [visible, loadedPreset, applySavedFilterParams, onConsumedLoadedPreset, onNotify, tr]);
 
+  const hydrateSavedPotRun = useCallback(
+    (detail: ResearchRunDetail, suppressNextAutoRun = false): boolean => {
+      const rawPayload = (detail.payload ?? {}) as Record<string, unknown>;
+      const potReport = rawPayload.pot_report as PotReportResult | undefined;
+      if (
+        !potReport ||
+        typeof potReport !== 'object' ||
+        !potReport.summary ||
+        !Array.isArray(potReport.by_position)
+      ) {
+        return false;
+      }
+      reportSeqRef.current += 1;
+      abortAllRequests();
+      if (suppressNextAutoRun) {
+        skipNextAutoRunRef.current = true;
+      }
+      const params = (detail.params ?? {}) as Record<string, unknown>;
+      const reqPayload = applySavedFilterParams(params);
+      const savedFilter: FilterSpec | null =
+        params.filter && typeof params.filter === 'object' && !Array.isArray(params.filter)
+          ? (params.filter as FilterSpec)
+          : 'filter' in params
+            ? null
+            : (reqPayload.filter ?? null);
+      const restoredReq: PotsReportRequest = {
+        ...reqPayload,
+        subject:
+          params.subject && typeof params.subject === 'object'
+            ? (params.subject as SubjectSpec)
+            : reqPayload.subject,
+        filter: savedFilter,
+      };
+      lastAppliedReqRef.current = restoredReq;
+      const restoredLabel =
+        (typeof potReport.subject_label === 'string' && potReport.subject_label.trim()) ||
+        (typeof params.subject_label === 'string' && params.subject_label.trim()) ||
+        subjectLabel;
+      setHydratedSubject({ spec: restoredReq.subject, label: restoredLabel, filter: savedFilter });
+      const sig =
+        detail.db_snapshot_sig ??
+        (typeof params.db_snapshot_sig === 'string' ? params.db_snapshot_sig : null);
+      const dbUuid =
+        detail.db_uuid ??
+        (typeof params.db_uuid === 'string' ? params.db_uuid : null);
+      resultDbSigRef.current = sig;
+      resultDbUuidRef.current = dbUuid;
+      resultSubjectHashRef.current =
+        typeof params.resolved_subject_hash === 'string' ? params.resolved_subject_hash : null;
+      setError(null);
+      setLoading(false);
+      setActiveDrill(null);
+      setResult(potReport);
+      setResultScopeKey(`${dbKey}|${JSON.stringify(restoredReq.subject)}`);
+      const initHands = Array.isArray(potReport.top_won) ? potReport.top_won : [];
+      setHandsItems(initHands);
+      setHandsTotal(
+        initHands.length > 0 ? Math.max(initHands.length, potReport.matched_hands ?? initHands.length) : 0
+      );
+      setHandsHasMore(initHands.length > 0 && (potReport.matched_hands ?? 0) > initHands.length);
+      setHandsRawOffset(initHands.length);
+      setHandsLoading(false);
+      setHandsLoadingMore(false);
+      setSavedMeta({
+        runId: detail.run_id,
+        title: detail.title,
+        createdAt: detail.created_at,
+        dbSig: sig,
+        isStale: detail.is_stale,
+      });
+      return true;
+    },
+    [abortAllRequests, applySavedFilterParams, dbKey, subjectLabel]
+  );
+
+  hydrateSavedRunRef.current = hydrateSavedPotRun;
+
+  useEffect(() => {
+    if (!loadedRun || loadedRun.kind !== 'pots_report') return;
+    lastAutoKeyRef.current = autoKey;
+    lastHardKeyRef.current = hardKey;
+    hugeAutoRestoreCheckedRef.current = stableDb;
+    const ok = hydrateSavedPotRun(loadedRun, true);
+    onConsumedLoadedRun?.();
+    if (!ok) {
+      onNotify(
+        'info',
+        tr(
+          'В старом снимке не сохранён интерактивный срез — пересчитайте через «Обновить».',
+          'Older snapshot lacks interactive Pots data — click Run to recompute.'
+        )
+      );
+    }
+  }, [loadedRun, autoKey, hardKey, stableDb, hydrateSavedPotRun, onConsumedLoadedRun, onNotify, tr]);
+
   const handleApplySavedSpot = useCallback(
     (spot: ResearchPresetDto) => {
       const reqPayload = applySavedFilterParams(spot.params ?? {}, {
@@ -1373,6 +1597,7 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
     setLocalUnknownBuyin(false);
     setLocalMinBb('');
     setLocalMaxBb('');
+    setBbKind(null);
     setLocalMinLevel('');
     setLocalMaxLevel('');
     setMinStageX('');
@@ -1553,24 +1778,27 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
     setLoadingTourneyKey(reqKey);
     try {
       const res = await api.queryPotsReportTournamentHands({
-        subject,
+        subject: effectiveSubject,
         player_id: pid,
         room_id: row.room_id,
         tournament_hash: row.tournament_hash,
         limit: 2000,
+        tail: mode === 'late',
       });
       if (!res.hands.length) {
         onNotify('info', tr('В турнире не найдено раздач', 'No hands found in tournament'));
         return;
       }
-      const subjLbl = row.player_name?.trim() || result?.subject_label || subjectLabel;
+      const subjLbl = row.player_name?.trim() || result?.subject_label || effectiveSubjectLabel;
       const allUids = res.hands.map((h) => h.hand_uid);
-      const previews = res.hands.map((h) => topHandToPreview(h, subjLbl));
+      const previews = res.hands.map((h) =>
+        topHandToPreview(h, subjLbl, pid ?? targetPlayerId, targetAliasId)
+      );
       const startUid =
         mode === 'late'
           ? allUids.includes(row.late_hand_uid)
             ? row.late_hand_uid
-            : allUids[Math.floor(allUids.length * 0.75)]
+            : allUids[Math.max(Math.floor(allUids.length * 0.75), Math.max(0, allUids.length - 100))]
           : allUids[0];
       onOpenHand(startUid, allUids, previews, pid ?? targetPlayerId, null, targetAliasId);
     } catch (err: unknown) {
@@ -1624,8 +1852,16 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
           street: handStrengthStreet,
         };
         break;
+      case 'br_stage':
+        drill = {
+          kind: 'battle_royale_stage',
+          key: row.key,
+        };
+        break;
     }
-    const nextDrill: ActiveDrill = { key, label: row.label, drill };
+    const nextLabel =
+      tab === 'br_stage' ? formatBrStageLabel(row.key, row.label, lang) : row.label;
+    const nextDrill: ActiveDrill = { key, label: nextLabel, drill };
     setActiveDrill(nextDrill);
     const req = lastAppliedReqRef.current ?? buildRequestPayload();
     void fetchHandsPage(req, nextDrill, handsSort, 0, false);
@@ -1652,11 +1888,16 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
     void fetchHandsPage(req, activeDrill, nextSort, 0, false);
   };
 
+  const resolveRowTargetPid = (h: PotTopHand): number | null =>
+    h.player_id && h.player_id > 0 ? h.player_id : targetPlayerId ?? null;
+
   const handleOpenHandWithPager = (clickedHand: PotTopHand) => {
     const reqBase = lastAppliedReqRef.current ?? buildRequestPayload();
-    const subjLbl = result?.subject_label ?? subjectLabel;
+    const subjLbl = result?.subject_label ?? effectiveSubjectLabel;
     const allUids = handsItems.map((h) => h.hand_uid);
-    const previews = handsItems.map((h) => topHandToPreview(h, subjLbl));
+    const previews = handsItems.map((h) =>
+      topHandToPreview(h, subjLbl, targetPlayerId, targetAliasId)
+    );
     const pager: HandListPager = {
       baseOffset: 0,
       nextOffset: handsRawOffset,
@@ -1674,7 +1915,9 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
         });
         return {
           uids: page.items.map((x) => x.hand_uid),
-          previews: page.items.map((x) => topHandToPreview(x, subjLbl)),
+          previews: page.items.map((x) =>
+            topHandToPreview(x, subjLbl, targetPlayerId, targetAliasId)
+          ),
           fetchedRawCount: page.items.length,
           totalCount: page.total_count,
           totalIsLowerBound: false,
@@ -1682,14 +1925,21 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
         };
       },
     };
-    onOpenHand(clickedHand.hand_uid, allUids, previews, targetPlayerId, pager, targetAliasId);
+    onOpenHand(
+      clickedHand.hand_uid,
+      allUids,
+      previews,
+      resolveRowTargetPid(clickedHand),
+      pager,
+      targetAliasId
+    );
   };
 
   const openSaveModal = (mode: 'run' | 'preset') => {
     setSaveModalMode(mode);
     setSaveName(
       mode === 'run'
-        ? tr(`Банки и позиции · ${subjectLabel}`, `Pots & Positions · ${subjectLabel}`)
+        ? tr(`Банки и позиции · ${effectiveSubjectLabel}`, `Pots & Positions · ${effectiveSubjectLabel}`)
         : tr('Мой отчёт по банкам', 'My Pots Report')
     );
     setSaveFolder('');
@@ -1706,20 +1956,48 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
     setSaving(true);
     try {
       if (saveModalMode === 'run') {
-        const req = buildRequestPayload({
-          sections: { ...ALL_SECTIONS, top_hands: true },
-          top_hands_limit: 200,
-          max_bucket_sample_hands: 60,
-          save: true,
-          title: nm,
-          folder: saveFolder.trim(),
-        });
-        const res = await api.computePotsReport(req, ac.signal);
-        if (ac.signal.aborted) return;
-        if (res.saved_run_id != null) {
-          onSavedRun?.(res.saved_run_id);
+        if (!result) {
+          setSaving(false);
+          return;
         }
-        onNotify('good', tr(`Отчёт «${nm}» сохранён`, `Report "${nm}" saved`));
+        const reqPayload =
+          lastAppliedReqRef.current ??
+          buildRequestPayload({
+            sections: { ...ALL_SECTIONS, top_hands: true },
+            top_hands_limit: 200,
+            max_bucket_sample_hands: 60,
+          });
+        const saved = await api.saveResearchRun({
+          title: nm,
+          kind: 'pots_report',
+          folder: saveFolder.trim(),
+          expected_db_uuid: resultDbUuidRef.current ?? undefined,
+          params: {
+            ...(reqPayload as unknown as Record<string, unknown>),
+            subject_label: effectiveSubjectLabel,
+            db_uuid: resultDbUuidRef.current ?? undefined,
+            db_snapshot_sig: resultDbSigRef.current,
+            resolved_subject_hash: resultSubjectHashRef.current || undefined,
+          },
+          pot_report: result,
+          pots_request: reqPayload,
+        });
+        if (ac.signal.aborted) return;
+        setSavedMeta((prev) => ({
+          runId: saved.run_id,
+          title: saved.title,
+          createdAt: saved.created_at,
+          dbSig: saved.db_snapshot_sig ?? resultDbSigRef.current,
+          isStale: saved.is_stale ?? prev?.isStale ?? false,
+        }));
+        onSavedRun?.(saved.run_id);
+        onNotify(
+          'good',
+          tr(
+            `Отчёт «${saved.title}» сохранён мгновенно без пересчёта`,
+            `Report "${saved.title}" saved instantly without recomputation`
+          )
+        );
       } else if (saveModalMode === 'preset') {
         const req = buildRequestPayload();
         const { subject: _subj, filter: fullFilter, ...restParams } = req;
@@ -1748,10 +2026,7 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
       setSaveModalMode(null);
     } catch (err: unknown) {
       if (ac.signal.aborted) return;
-      onNotify(
-        'bad',
-        err instanceof Error ? err.message : tr('Ошибка сохранения', 'Save failed')
-      );
+      onNotify('bad', formatSaveResearchError(err, tr));
     } finally {
       if (saveAbortRef.current === ac) {
         saveAbortRef.current = null;
@@ -1767,7 +2042,7 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
     if (minStack || maxStack) n++;
     if (!isCashOnlyScope && (localBuyinMin || localBuyinMax || localUnknownBuyin)) n++;
     if (!isCashOnlyScope && (minStageX || maxStageX)) n++;
-    if (localMinBb || localMaxBb) n++;
+    if (bbMatchesScope && (localMinBb || localMaxBb)) n++;
     if (!isCashOnlyScope && (localMinLevel || localMaxLevel)) n++;
     if (minPot || maxPot) n++;
     if (minWon || minLost || minAbsNet) n++;
@@ -1789,6 +2064,7 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
     minStack,
     maxStack,
     isCashOnlyScope,
+    bbMatchesScope,
     localBuyinMin,
     localBuyinMax,
     localUnknownBuyin,
@@ -1832,6 +2108,8 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
         return result.by_pot_type;
       case 'hand_strength':
         return result.by_hand_strength ?? [];
+      case 'br_stage':
+        return result.by_br_stage ?? [];
       case 'mtt_entries':
         return [];
     }
@@ -1994,7 +2272,6 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
         setSpotNameInput(editSpot.name);
         setSpotFolderInput(editSpot.folder);
         setSpotDescInput(editSpot.description);
-        setSpotPinInput(pinnedSpotIds.length === 0 || pinnedSpotIds.includes(editSpot.preset_id));
         setSpotHasLineInput(Boolean(pSpec));
         setSpotMatchInput(p.spot_stat_match === 'opp' ? 'opp' : 'act');
         setSpotJsonInput(
@@ -2006,7 +2283,6 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
         );
         setSpotFolderInput('');
         setSpotDescInput('');
-        setSpotPinInput(true);
         setSpotHasLineInput(Boolean(spotStatSpec));
         setSpotMatchInput(spotStatMatch);
         setSpotJsonInput(
@@ -2024,7 +2300,7 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
           .catch(() => {});
       }
     },
-    [pinnedSpotIds, spotStatLabel, spotStatSpec, spotStatMatch, customPlainStats.length, tr]
+    [spotStatLabel, spotStatSpec, spotStatMatch, customPlainStats.length, tr]
   );
 
   const handleSaveSpotSubmit = async (e: React.FormEvent) => {
@@ -2076,13 +2352,6 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
       if (editingSpot && editingSpot.name !== nm) {
         await api.deleteResearchPreset(editingSpot.preset_id);
       }
-      if (spotPinInput) {
-        setPinnedSpotIds((prev) =>
-          prev.includes(saved.preset_id) ? prev : [...prev, saved.preset_id]
-        );
-      } else {
-        setPinnedSpotIds((prev) => prev.filter((id) => id !== saved.preset_id));
-      }
       await reloadMySpots();
       if (!editingSpot || activeSpotId === editingSpot.preset_id) {
         handleApplySavedSpot(saved);
@@ -2102,7 +2371,6 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
   const handleDeleteSpot = async (spot: ResearchPresetDto) => {
     try {
       await api.deleteResearchPreset(spot.preset_id);
-      setPinnedSpotIds((prev) => prev.filter((id) => id !== spot.preset_id));
       if (activeSpotId === spot.preset_id) {
         setActiveSpotId(null);
       }
@@ -2302,7 +2570,6 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
                     onDropItemToFolder={(id, folder) => void handleDropSpotToFolder(id, folder)}
                     renderItem={({ spot }) => {
                       const isActive = activeSpotId === spot.preset_id;
-                      const isPinned = pinnedSpotIds.includes(spot.preset_id);
                       const hasLine = Boolean(spot.params?.spot_stat_spec);
                       return (
                         <div className={`pots-spot-tree-row ${isActive ? 'active' : ''}`}>
@@ -2316,22 +2583,6 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
                             {spot.name}
                           </button>
                           <div style={{ display: 'inline-flex', alignItems: 'center', gap: 2, flex: 'none' }}>
-                            <button
-                              type="button"
-                              className={`pd-btn xs ghost icon-only ${isPinned ? 'active' : ''}`}
-                              title={isPinned ? tr('Снять звёздочку', 'Unstar') : tr('Отметить звёздочкой', 'Star spot')}
-                              aria-label={tr('Отметить', 'Star')}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                setPinnedSpotIds((prev) =>
-                                  prev.includes(spot.preset_id)
-                                    ? prev.filter((x) => x !== spot.preset_id)
-                                    : [...prev, spot.preset_id]
-                                );
-                              }}
-                            >
-                              <Star size={11} fill={isPinned ? 'currentColor' : 'none'} />
-                            </button>
                             <button
                               type="button"
                               className="pd-btn xs ghost icon-only"
@@ -2457,10 +2708,43 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
                 </button>
                 <Layers size={15} style={{ color: 'var(--accent)', flex: 'none' }} />
                 <span className="pots-title">{tr('Банки, позиции и стеки', 'Pots, Positions & Stacks')}</span>
-                <span className="pd-badge" style={{ fontSize: 11 }}>{subjectLabel}</span>
+                <span
+                  className="pd-badge"
+                  title={effectiveSubjectLabel}
+                  style={{
+                    fontSize: 11,
+                    maxWidth: 300,
+                    overflow: 'hidden',
+                    textOverflow: 'ellipsis',
+                    whiteSpace: 'nowrap',
+                    display: 'inline-block',
+                  }}
+                >
+                  {effectiveSubjectLabel}
+                </span>
                 {result ? (
                   <span className="faint" style={{ fontSize: 11.5, whiteSpace: 'nowrap' }}>
                     {fmtInt(result.matched_hands)} {tr('рук', 'hands')} · {result.eval_ms.toFixed(0)} {tr('мс', 'ms')}
+                  </span>
+                ) : null}
+                {savedMeta ? (
+                  <span className="pd-badge" data-testid="pots-saved-badge" style={{ fontSize: 10.5 }}>
+                    {tr('Сохранено', 'Saved')}
+                    {savedMeta.createdAt ? ` · ${fmtDateCompact(savedMeta.createdAt)}` : ''}
+                  </span>
+                ) : null}
+                {savedMeta?.isStale ? (
+                  <span
+                    className="pd-badge"
+                    data-testid="pots-stale-badge"
+                    style={{
+                      fontSize: 10.5,
+                      borderColor: 'rgba(245, 179, 66, 0.55)',
+                      color: '#f5b342',
+                      background: 'rgba(245, 179, 66, 0.12)',
+                    }}
+                  >
+                    {tr('База обновилась', 'DB updated')}
                   </span>
                 ) : null}
               </div>
@@ -2537,6 +2821,7 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
                 <button
                   type="button"
                   className="pd-btn xs"
+                  data-testid="pots-save-report-btn"
                   disabled={loading || !result}
                   onClick={() => openSaveModal('run')}
                   title={tr('Сохранить отчёт в папку текущей базы', 'Save report to a folder in this DB')}
@@ -2675,7 +2960,7 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
                   },
                 });
               }
-              if (localMinBb.trim() !== '' || localMaxBb.trim() !== '') {
+              if (bbMatchesScope && (localMinBb.trim() !== '' || localMaxBb.trim() !== '')) {
                 const pfx = isCashOnlyScope ? '$' : '';
                 const lbl =
                   localMinBb.trim() && localMaxBb.trim()
@@ -2689,6 +2974,7 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
                   onRemove: () => {
                     setLocalMinBb('');
                     setLocalMaxBb('');
+                    setBbKind(null);
                     setActiveQuick('custom');
                     void runReport(buildRequestPayload(undefined, undefined, { clearBb: true }));
                   },
@@ -2739,7 +3025,7 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
               if (minWon || minLost || minAbsNet) {
                 const parts = [
                   minWon ? `≥+${minWon}` : '',
-                  minLost ? `≥−${minLost}` : '',
+                  minLost ? `≤−${minLost}` : '',
                   minAbsNet ? `|±|≥${minAbsNet}` : '',
                 ]
                   .filter(Boolean)
@@ -2903,7 +3189,8 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
           {configOpen ? (() => {
             const effectiveStageMode: 'stage_x' | 'bb' | 'level' = isCashOnlyScope ? 'bb' : stageMode;
             const hasStageX = Boolean(minStageX.trim() || maxStageX.trim());
-            const hasBbFilter = Boolean(localMinBb.trim() || localMaxBb.trim());
+            const hasBbFilter =
+              bbMatchesScope && Boolean(localMinBb.trim() || localMaxBb.trim());
             const hasLevelFilter = Boolean(localMinLevel.trim() || localMaxLevel.trim());
             const hasCustomEdges =
               stackEdgesText.trim() !== DEFAULT_STACK_EDGES ||
@@ -2942,13 +3229,17 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
               effectiveStageMode === 'stage_x'
                 ? minStageX
                 : effectiveStageMode === 'bb'
-                ? localMinBb
+                ? bbMatchesScope
+                  ? localMinBb
+                  : ''
                 : localMinLevel;
             const curStageMax =
               effectiveStageMode === 'stage_x'
                 ? maxStageX
                 : effectiveStageMode === 'bb'
-                ? localMaxBb
+                ? bbMatchesScope
+                  ? localMaxBb
+                  : ''
                 : localMaxLevel;
 
             const setStageRange = (nextMin: string, nextMax: string) => {
@@ -2958,6 +3249,7 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
               } else if (effectiveStageMode === 'bb') {
                 setLocalMinBb(nextMin);
                 setLocalMaxBb(nextMax);
+                setBbKind(explicitFormatKind);
               } else {
                 setLocalMinLevel(nextMin);
                 setLocalMaxLevel(nextMax);
@@ -3618,7 +3910,18 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
                 'Select a player/alias or set filters and click Run to build the report.'
               )}
             </div>
-            <button type="button" className="pd-btn gold" onClick={() => void runReport()}>
+            <button
+              type="button"
+              className="pd-btn gold"
+              onClick={() =>
+                void runReport(
+                  buildRequestPayload({
+                    save: true,
+                    title: tr(`Банки и позиции · ${subjectLabel}`, `Pots & Positions · ${subjectLabel}`),
+                  })
+                )
+              }
+            >
               <Play size={13} />
               {tr('Построить отчёт по всей базе', 'Run Full-Field Report')}
             </button>
@@ -3644,6 +3947,9 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
                     ['stas', tr('Фильтры банков', 'Pot Filters')],
                     ['spot', tr('Типы банков', 'Pot Types')],
                     ['hand_strength', tr('Сила руки', 'Hand Strength')],
+                    ...(result.by_br_stage?.length
+                      ? ([['br_stage', tr('Стадии BR', 'BR Stages')]] as const)
+                      : []),
                     ...(result.mtt_entries
                       ? ([['mtt_entries', tr('Турниры и входы', 'Tournaments & Entries')]] as const)
                       : []),
@@ -3653,6 +3959,7 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
                     key={id}
                     type="button"
                     role="tab"
+                    data-testid={`pots-tab-${id}`}
                     aria-selected={breakdownTab === id}
                     aria-pressed={breakdownTab === id}
                     onClick={() => {
@@ -3700,7 +4007,7 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
                     {tr('Клик по строке отфильтрует раздачи', 'Click a row to filter hands')}
                   </span>
                 </div>
-              ) : result.mtt_entries && !result.mtt_entries.needs_backfill && breakdownTab !== 'mtt_entries' ? (
+              ) : result.mtt_entries && !result.mtt_entries.needs_backfill && !result.mtt_entries.limit_exceeded && breakdownTab !== 'mtt_entries' ? (
                 <div style={{ display: 'inline-flex', alignItems: 'center', gap: 10, fontSize: 11.5 }}>
                   <span className="dim">
                     {tr('Реентри:', 'Re-entry:')}{' '}
@@ -3762,6 +4069,29 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
                           ? tr('Индексирую…', 'Indexing…')
                           : tr('Индексировать турниры', 'Index Tournaments')}
                       </button>
+                    </div>
+                  );
+                }
+                if (mtt.limit_exceeded) {
+                  const handLim = mtt.hand_limit && mtt.hand_limit > 0 ? mtt.hand_limit : 2000000;
+                  return (
+                    <div
+                      data-testid="mtt-limit-exceeded"
+                      style={{
+                        padding: '14px 16px',
+                        display: 'grid',
+                        gap: 4,
+                      }}
+                    >
+                      <b style={{ fontSize: 13 }}>
+                        {tr('Слишком большая выборка для списка турниров', 'Sample too large for tournament list')}
+                      </b>
+                      <span className="dim" style={{ fontSize: 12 }}>
+                        {tr(
+                          `В выборке больше ${fmtInt(handLim)} MTT-раздач — сузьте период (например, 7d / 30d), фильтры или выберите конкретного игрока.`,
+                          `Selection exceeds ${fmtInt(handLim)} MTT hands — narrow the date range (e.g. 7d / 30d), add filters, or select a specific player.`
+                        )}
+                      </span>
                     </div>
                   );
                 }
@@ -3894,8 +4224,8 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
                           rawTourneys.map((t) => (t.player_name ?? '').trim()).filter(Boolean)
                         );
                         const showTourneyPlayerCol =
-                          subject.kind === 'alias' || subject.kind === 'all' || distinctPlayers.size > 1;
-                        const qTourney = mttSearch.trim().toLowerCase();
+                          effectiveSubject.kind === 'alias' || effectiveSubject.kind === 'all' || distinctPlayers.size > 1;
+                        const qTourney = rawTourneys.length > 10 ? mttSearch.trim().toLowerCase() : '';
                         const filteredTourneys = qTourney
                           ? rawTourneys.filter((t) => {
                               const title = (t.title ?? '').toLowerCase();
@@ -4146,9 +4476,9 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
                                               textOverflow: 'ellipsis',
                                               fontWeight: 560,
                                             }}
-                                            title={t.player_name || subjectLabel}
+                                            title={t.player_name || effectiveSubjectLabel}
                                           >
-                                            {t.player_name || subjectLabel}
+                                            {t.player_name || effectiveSubjectLabel}
                                           </td>
                                         ) : null}
                                         <td style={{ whiteSpace: 'nowrap' }}>
@@ -4290,7 +4620,11 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
                           >
                             <td style={{ fontWeight: 600, whiteSpace: 'nowrap' }}>
                               <div style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
-                                <span>{r.label}</span>
+                                <span>
+                                  {breakdownTab === 'br_stage'
+                                    ? formatBrStageLabel(r.key, r.label, lang)
+                                    : r.label}
+                                </span>
                                 {r.hands > 0 ? (
                                   <span
                                     className="pots-mini-bar"
@@ -4361,7 +4695,9 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
                       ? tr('Итого · все позиции', 'Total · all positions')
                       : breakdownTab === 'hand_strength'
                         ? tr('Итого · сила руки', 'Total · hand strength')
-                        : tr('Итого', 'Total')}
+                        : breakdownTab === 'br_stage'
+                          ? tr('Итого · все стадии BR', 'Total · all BR stages')
+                          : tr('Итого', 'Total')}
                   </span>
                 ) : null}
               </div>
@@ -4509,6 +4845,32 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
                   </AnchoredPopover>
                 </div>
 
+                {onOpenExport && handsItems.length > 0 ? (
+                  <button
+                    type="button"
+                    className="pd-btn xs"
+                    data-testid="pots-export-btn"
+                    onClick={() =>
+                      onOpenExport({
+                        mode: 'spot',
+                        label: activeDrill
+                          ? `${activeDrill.label} · ${effectiveSubjectLabel}`
+                          : tr(`Банки · ${effectiveSubjectLabel}`, `Pots · ${effectiveSubjectLabel}`),
+                        fetchHandUids: () => fetchPotHandUids(50_000, false),
+                        subject: effectiveSubject,
+                        subjectLabel: effectiveSubjectLabel,
+                      })
+                    }
+                    title={tr(
+                      'Экспортировать все раздачи отчёта / спота (.txt / .zip)',
+                      'Export all hands matching this report / drill (.txt / .zip)'
+                    )}
+                  >
+                    <Download size={12} />
+                    {tr('Экспорт', 'Export')}
+                  </button>
+                ) : null}
+
                 {bulochkaStatus?.connected && (onOpenStudySet || onSendHandsToVychitka) && handsItems.length > 0 ? (
                   <button
                     type="button"
@@ -4520,8 +4882,8 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
                         onSendHandsToVychitka?.(
                           handsItems.map((h) => h.hand_uid),
                           activeDrill
-                            ? `${activeDrill.label} · ${subjectLabel}`
-                            : tr(`Банки · ${subjectLabel}`, `Pots · ${subjectLabel}`)
+                            ? `${activeDrill.label} · ${effectiveSubjectLabel}`
+                            : tr(`Банки · ${effectiveSubjectLabel}`, `Pots · ${effectiveSubjectLabel}`)
                         );
                       }
                     }}
@@ -4553,6 +4915,7 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
                     <div className="pots-table-wrap">
                       <table className="pots-table pots-hands-table">
                         <colgroup>
+                          {onToggleStar ? <col style={{ width: '26px' }} /> : null}
                           {activeCols.map((col) => {
                             const baseW =
                               col.id === 'cards' && isPloList && colWidths[col.id] == null
@@ -4565,6 +4928,15 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
                         </colgroup>
                         <thead>
                           <tr>
+                            {onToggleStar ? (
+                              <th
+                                className="pots-star-th"
+                                data-testid="pots-star-th"
+                                title={tr('Избранные раздачи (★)', 'Starred hands (★)')}
+                              >
+                                <Star size={11} />
+                              </th>
+                            ) : null}
                             {activeCols.map((col) => {
                               const pair = col.sortPair;
                               const isDesc = pair != null && handsSort === pair[0];
@@ -4605,12 +4977,44 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
                           </tr>
                         </thead>
                         <tbody>
-                          {handsItems.map((h) => (
+                          {handsItems.map((h) => {
+                            const isStarred = Boolean(starredMap?.has(h.hand_uid));
+                            return (
                             <tr
                               key={potHandKey(h)}
                               className="pots-row-click"
                               onClick={() => handleOpenHandWithPager(h)}
+                              onContextMenu={(e) => {
+                                e.preventDefault();
+                                setCtxMenu({
+                                  x: e.clientX,
+                                  y: e.clientY,
+                                  handUid: h.hand_uid,
+                                  targetPlayerId: resolveRowTargetPid(h),
+                                });
+                              }}
                             >
+                              {onToggleStar ? (
+                                <td className="pots-star-td">
+                                  <button
+                                    type="button"
+                                    className={`pots-star-btn ${isStarred ? 'is-starred' : ''}`}
+                                    data-testid={`pots-star-btn-${h.hand_uid}`}
+                                    aria-pressed={isStarred}
+                                    title={
+                                      isStarred
+                                        ? tr('Убрать из избранного ★', 'Remove bookmark ★')
+                                        : tr('Отметить раздачу ★', 'Bookmark hand ★')
+                                    }
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      void onToggleStar(h.hand_uid, resolveRowTargetPid(h));
+                                    }}
+                                  >
+                                    <Star size={13} fill={isStarred ? 'currentColor' : 'none'} />
+                                  </button>
+                                </td>
+                              ) : null}
                               {activeCols.map((col) => {
                                 switch (col.id) {
                                   case 'date':
@@ -4750,7 +5154,8 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
                                 }
                               })}
                             </tr>
-                          ))}
+                            );
+                          })}
                         </tbody>
                       </table>
                     </div>
@@ -4788,6 +5193,31 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
         </div>
       </div>
 
+      <HandRowContextMenu
+        menu={ctxMenu}
+        onClose={() => setCtxMenu(null)}
+        starredMap={starredMap}
+        starredFolders={starredFolders}
+        onToggleStar={onToggleStar}
+        onAssignStarFolder={onAssignStarFolder}
+        onPopout={
+          ctxMenu
+            ? () =>
+                void detachHandToWindow({
+                  handUid: ctxMenu.handUid,
+                  targetPlayerId: ctxMenu.targetPlayerId ?? null,
+                  aliasId: targetAliasId,
+                  handList: handsItems.map((h) => h.hand_uid),
+                  handTargets: handsItems.map((h) => resolveRowTargetPid(h)),
+                  handAliases: targetAliasId != null ? handsItems.map(() => targetAliasId) : [],
+                  mode: 'plain',
+                  dbPath: dbIdentity ?? null,
+                  onNotify,
+                })
+            : undefined
+        }
+      />
+
       {/* Save Report / Save Template Modal */}
       <Modal
         open={saveModalMode != null}
@@ -4803,6 +5233,7 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
             <span>{tr('Название', 'Name')}</span>
             <input
               className="pd-input"
+              data-testid="pots-save-title-input"
               required
               autoFocus
               value={saveName}
@@ -4844,7 +5275,7 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
             <button type="button" className="pd-btn" disabled={saving} onClick={() => setSaveModalMode(null)}>
               {tr('Отмена', 'Cancel')}
             </button>
-            <button type="submit" className="pd-btn gold" disabled={saving || !saveName.trim()}>
+            <button type="submit" className="pd-btn gold" data-testid="pots-save-confirm" disabled={saving || !saveName.trim()}>
               {saving ? tr('Сохраняю…', 'Saving…') : tr('Сохранить', 'Save')}
             </button>
           </div>
@@ -4900,18 +5331,10 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
             <label className="pots-chk">
               <input
                 type="checkbox"
-                checked={spotPinInput}
-                onChange={(e) => setSpotPinInput(e.target.checked)}
-              />
-              {tr('Закрепить на панели «Мои споты»', 'Pin to My Spots bar')}
-            </label>
-            <label className="pots-chk">
-              <input
-                type="checkbox"
                 checked={spotHasLineInput}
                 onChange={(e) => setSpotHasLineInput(e.target.checked)}
               />
-              {tr('Условие линии (PlainBuilderSpec)', 'Line condition (PlainBuilderSpec)')}
+              {tr('Условие линии', 'Line condition')}
             </label>
           </div>
           {spotHasLineInput ? (
@@ -4978,13 +5401,13 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
       <SpotAnalysisModal
         open={aiModalOpen}
         onClose={() => setAiModalOpen(false)}
-        subject={subject}
-        subjectLabel={subjectLabel}
-        filter={filter}
+        subject={effectiveSubject}
+        subjectLabel={effectiveSubjectLabel}
+        filter={effectiveFilter}
         spotTitle={
           activeDrill
-            ? `${activeDrill.label} · ${subjectLabel}`
-            : tr(`Банки · ${subjectLabel}`, `Pots · ${subjectLabel}`)
+            ? `${activeDrill.label} · ${effectiveSubjectLabel}`
+            : tr(`Банки · ${effectiveSubjectLabel}`, `Pots · ${effectiveSubjectLabel}`)
         }
         initialHandUids={potsInitialHandUids}
         totalAvailableHands={handsTotal}

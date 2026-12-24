@@ -40,6 +40,10 @@ import type {
   DeleteStarredFolderResponse,
   DetectedRoomFolderDto,
   ExportConfigResponse,
+  ExportHandsFilterRequest,
+  ExportHandsPreviewResponse,
+  ExportHandsStartRequest,
+  ExportJobStatusDto,
   FilterSpec,
   GlobalSettingsDto,
   H2nImportResponse,
@@ -70,6 +74,7 @@ import type {
   PopupDetailDto,
   PopupEvaluateResponse,
   PopupStatsSearchResponse,
+  GlobalPopupStatsSearchResponse,
   PopupSummaryDto,
   RawPopupLayout,
   RawPopupResponse,
@@ -92,6 +97,7 @@ import type {
   ResearchPresetDto,
   ResearchRunDetail,
   ResearchRunSummary,
+  SaveResearchRunRequest,
   ScanH2nAliasesResponse,
   ScriptRunResponse,
   SizingBucketsConfig,
@@ -137,12 +143,39 @@ export class ApiError extends Error {
   }
 }
 
+export function formatSaveResearchError(
+  err: unknown,
+  tr: (ru: string, en: string) => string
+): string {
+  if (err instanceof ApiError && err.status === 409) {
+    return tr(
+      'Активная база изменилась после расчёта — отчёт не сохранён в чужую базу. Верните исходную базу или пересчитайте.',
+      'Active database changed since calculation — refused to save into the wrong database. Switch back or recompute.'
+    );
+  }
+  return err instanceof Error ? err.message : tr('Ошибка сохранения отчёта', 'Failed to save report');
+}
+
+const CLIENT_WINDOW_ID: string = (() => {
+  try {
+    if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+      return crypto.randomUUID();
+    }
+  } catch {
+    // fallback below
+  }
+  return `win-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+})();
+
 function getApiAuthHeaders(): Record<string, string> {
   const tok =
     typeof window !== 'undefined'
       ? (window as unknown as { __H2N5_API_TOKEN__?: unknown }).__H2N5_API_TOKEN__
       : undefined;
-  return typeof tok === 'string' && tok.length > 0 ? { 'X-H2N5-Token': tok } : {};
+  return {
+    'X-H2N5-Client-Id': CLIENT_WINDOW_ID,
+    ...(typeof tok === 'string' && tok.length > 0 ? { 'X-H2N5-Token': tok } : {}),
+  };
 }
 
 async function requestJson<T>(
@@ -189,6 +222,43 @@ function buildQuery(params: Record<string, string | number | boolean | null | un
   }
   const str = sp.toString();
   return str ? `?${str}` : '';
+}
+
+let popupsListInflight: Promise<{ popups: PopupSummaryDto[] }> | null = null;
+let popupsListCache: { value: { popups: PopupSummaryDto[] }; ts: number } | null = null;
+const POPUPS_LIST_CACHE_TTL_MS = 5000;
+
+export function invalidatePopupsListCache(): void {
+  popupsListCache = null;
+}
+
+async function withInvalidatePopups<T>(p: Promise<T>): Promise<T> {
+  try {
+    return await p;
+  } finally {
+    popupsListCache = null;
+  }
+}
+
+function awaitWithAbort<T>(p: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return p;
+  if (signal.aborted) {
+    return Promise.reject(new DOMException('Aborted', 'AbortError'));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(new DOMException('Aborted', 'AbortError'));
+    signal.addEventListener('abort', onAbort, { once: true });
+    p.then(
+      (v) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(v);
+      },
+      (e) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(e);
+      }
+    );
+  });
 }
 
 export const api = {
@@ -279,6 +349,12 @@ export const api = {
       body: JSON.stringify(opts ?? {}),
     }),
 
+  revealPath: (path: string) =>
+    requestJson<{ ok: boolean }>('/api/dialogs/reveal-path', {
+      method: 'POST',
+      body: JSON.stringify({ path }),
+    }),
+
   /* Portable Config Export / Import (`.pdpack.json`) */
   exportConfigPack: (payload: {
     popup_ids?: number[] | null;
@@ -312,17 +388,25 @@ export const api = {
     requestJson<ImportConfigResponse>('/api/config/import', {
       method: 'POST',
       body: JSON.stringify(payload),
-    }),
+    })
+      .then((res) => {
+        invalidatePopupsListCache();
+        return res;
+      }),
 
   createStarterPopup: () =>
-    requestJson<PopupSummaryDto>('/api/popups/starter', {
-      method: 'POST',
-    }),
+    withInvalidatePopups(
+      requestJson<PopupSummaryDto>('/api/popups/starter', {
+        method: 'POST',
+      })
+    ),
 
   createStarterSpinPopup: () =>
-    requestJson<PopupSummaryDto>('/api/popups/starter-spin', {
-      method: 'POST',
-    }),
+    withInvalidatePopups(
+      requestJson<PopupSummaryDto>('/api/popups/starter-spin', {
+        method: 'POST',
+      })
+    ),
 
   /* 2. Import, Uploads, Rollback, Compaction & Quarantine */
   importHands: (path: string, storeRawText = true, paths?: string[], renameHeroTo?: string | null) =>
@@ -401,11 +485,18 @@ export const api = {
   discoverRoomFolders: () =>
     requestJson<{ detected: DetectedRoomFolderDto[] }>('/api/auto-import/discover'),
 
-  listUploads: () => requestJson<{ uploads: UploadRecord[] }>('/api/uploads'),
+  listUploads: () =>
+    requestJson<{ db_uuid: string; manifest_generation: number; uploads: UploadRecord[] }>(
+      '/api/uploads'
+    ),
 
-  rollbackUpload: (uploadId: number) =>
+  rollbackUpload: (
+    uploadId: number,
+    payload: { expected_db_uuid: string; expected_generation?: number | null }
+  ) =>
     requestJson<{ upload_id: number; rolled_back: boolean }>(`/api/uploads/${uploadId}/rollback`, {
       method: 'POST',
+      body: JSON.stringify(payload),
     }),
 
   compactDatabase: () =>
@@ -462,9 +553,9 @@ export const api = {
       signal,
     }),
 
-  listAliases: () => requestJson<{ aliases: AliasDto[] }>('/api/aliases'),
+  listAliases: () => requestJson<{ aliases: AliasDto[]; folders?: string[] }>('/api/aliases'),
 
-  saveAlias: (payload: { alias_id?: number; name: string; members: AliasMemberDto[] }) =>
+  saveAlias: (payload: { alias_id?: number; name: string; folder?: string; members: AliasMemberDto[] }) =>
     requestJson<AliasDto>('/api/aliases', {
       method: 'POST',
       body: JSON.stringify(payload),
@@ -481,6 +572,12 @@ export const api = {
       body: JSON.stringify({ alias_ids: aliasIds }),
     }),
 
+  batchMoveAliasesFolder: (aliasIds: number[], folder: string) =>
+    requestJson<{ updated_count: number; folder: string; folders: string[] }>('/api/aliases/batch-folder', {
+      method: 'POST',
+      body: JSON.stringify({ alias_ids: aliasIds, folder }),
+    }),
+
   scanH2nAliases: (configPath?: string) =>
     requestJson<ScanH2nAliasesResponse>('/api/aliases/scan-h2n', {
       method: 'POST',
@@ -493,11 +590,15 @@ export const api = {
       body: JSON.stringify({ config_path: configPath, alias_names: aliasNames }),
     }),
 
-  listCohorts: () => requestJson<{ cohorts: CohortDto[] }>('/api/cohorts'),
+  listCohorts: (includeMembers = false) =>
+    requestJson<{ cohorts: CohortDto[]; folders?: string[] }>(
+      `/api/cohorts${includeMembers ? '?include_members=true' : ''}`
+    ),
 
   createCohort: (payload: {
     name: string;
     mode: 'explicit' | 'dynamic';
+    folder?: string;
     player_ids?: number[];
     rule?: CohortRule | null;
   }) =>
@@ -509,6 +610,18 @@ export const api = {
   deleteCohort: (cohortId: number) =>
     requestJson<{ deleted: boolean; cohort_id: number }>(`/api/cohorts/${cohortId}`, {
       method: 'DELETE',
+    }),
+
+  batchDeleteCohorts: (cohortIds: number[]) =>
+    requestJson<{ deleted_count: number; requested_count: number }>('/api/cohorts/batch-delete', {
+      method: 'POST',
+      body: JSON.stringify({ cohort_ids: cohortIds }),
+    }),
+
+  batchMoveCohortsFolder: (cohortIds: number[], folder: string) =>
+    requestJson<{ updated_count: number; folder: string; folders: string[] }>('/api/cohorts/batch-folder', {
+      method: 'POST',
+      body: JSON.stringify({ cohort_ids: cohortIds, folder }),
     }),
 
   /* 4. H2N3 Config Scanner & Importer */
@@ -525,14 +638,30 @@ export const api = {
     popupstudio_project_path?: string | null;
     popup_conflict_policy?: PopupConflictPolicy;
   }) =>
-    requestJson<H2nImportResponse>('/api/h2n/import', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
+    withInvalidatePopups(
+      requestJson<H2nImportResponse>('/api/h2n/import', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      })
+    ),
 
   /* 5. Popups & Evaluation & XLSX Export */
-  listPopups: (signal?: AbortSignal) =>
-    requestJson<{ popups: PopupSummaryDto[] }>('/api/popups', { signal }),
+  listPopups: (signal?: AbortSignal) => {
+    if (popupsListCache && Date.now() - popupsListCache.ts < POPUPS_LIST_CACHE_TTL_MS) {
+      return awaitWithAbort(Promise.resolve(popupsListCache.value), signal);
+    }
+    if (!popupsListInflight) {
+      popupsListInflight = requestJson<{ popups: PopupSummaryDto[] }>('/api/popups')
+        .then((res) => {
+          popupsListCache = { value: res, ts: Date.now() };
+          return res;
+        })
+        .finally(() => {
+          popupsListInflight = null;
+        });
+    }
+    return awaitWithAbort(popupsListInflight, signal);
+  },
 
   getPopup: (popupId: number, signal?: AbortSignal) =>
     requestJson<PopupDetailDto>(`/api/popups/${popupId}`, { signal }),
@@ -543,22 +672,28 @@ export const api = {
     }),
 
   createPopup: (payload: UpsertPopupRequest | RawPopupLayout) =>
-    requestJson<UpsertPopupResponse>('/api/popups', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
+    withInvalidatePopups(
+      requestJson<UpsertPopupResponse>('/api/popups', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      })
+    ),
 
   updatePopup: (popupId: number, payload: UpsertPopupRequest | RawPopupLayout) =>
-    requestJson<UpsertPopupResponse>(`/api/popups/${popupId}`, {
-      method: 'PUT',
-      body: JSON.stringify(payload),
-    }),
+    withInvalidatePopups(
+      requestJson<UpsertPopupResponse>(`/api/popups/${popupId}`, {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+      })
+    ),
 
   duplicatePopup: (popupId: number, name?: string) =>
-    requestJson<PopupSummaryDto>(`/api/popups/${popupId}/duplicate`, {
-      method: 'POST',
-      body: JSON.stringify(name ? { name } : {}),
-    }),
+    withInvalidatePopups(
+      requestJson<PopupSummaryDto>(`/api/popups/${popupId}/duplicate`, {
+        method: 'POST',
+        body: JSON.stringify(name ? { name } : {}),
+      })
+    ),
 
   listPopupStats: (
     popupId: number,
@@ -570,10 +705,21 @@ export const api = {
       { signal }
     ),
 
+  searchAllPopupStats: (
+    opts?: { q?: string; exclude_popup_id?: number; limit?: number; offset?: number },
+    signal?: AbortSignal
+  ) =>
+    requestJson<GlobalPopupStatsSearchResponse>(
+      `/api/popups/stats/search${buildQuery(opts ?? {})}`,
+      { signal }
+    ),
+
   deletePopup: (popupId: number) =>
-    requestJson<{ deleted: boolean; popup_id: number }>(`/api/popups/${popupId}`, {
-      method: 'DELETE',
-    }),
+    withInvalidatePopups(
+      requestJson<{ deleted: boolean; popup_id: number }>(`/api/popups/${popupId}`, {
+        method: 'DELETE',
+      })
+    ),
 
   evaluatePopup: (
     popupId: number,
@@ -638,10 +784,12 @@ export const api = {
     ),
 
   addStatToPopup: (payload: AddStatToPopupRequest) =>
-    requestJson<AddStatToPopupResponse>('/api/popups/add-stat', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
+    withInvalidatePopups(
+      requestJson<AddStatToPopupResponse>('/api/popups/add-stat', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      })
+    ),
 
   inspectStat: (payload: StatsInspectRequest, signal?: AbortSignal) =>
     requestJson<StatsInspectResponse>('/api/stats/inspect', {
@@ -658,9 +806,9 @@ export const api = {
     }),
 
   /* 7. Hand Viewer & Detached Floating Hand Windows */
-  getHand: (handUid: number, targetPlayerId?: number | null, signal?: AbortSignal) =>
+  getHand: (handUid: number, targetPlayerId?: number | null, signal?: AbortSignal, aliasId?: number | null) =>
     requestJson<HandDetailResponse>(
-      `/api/hands/${handUid}${buildQuery({ target_player_id: targetPlayerId })}`,
+      `/api/hands/${handUid}${buildQuery({ target_player_id: targetPlayerId, alias_id: aliasId })}`,
       { signal }
     ),
 
@@ -675,10 +823,19 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
-  getHandSummaries: (handUids: number[], targetPlayerId?: number | null, signal?: AbortSignal) =>
+  getHandSummaries: (
+    handUids: number[],
+    targetPlayerId?: number | null,
+    signal?: AbortSignal,
+    aliasId?: number | null
+  ) =>
     requestJson<{ items: HandPreviewItemDto[] }>('/api/hands/summaries', {
       method: 'POST',
-      body: JSON.stringify({ hand_uids: handUids, target_player_id: targetPlayerId ?? null }),
+      body: JSON.stringify({
+        hand_uids: handUids,
+        target_player_id: targetPlayerId ?? null,
+        alias_id: aliasId ?? null,
+      },),
       signal,
     }),
 
@@ -703,7 +860,12 @@ export const api = {
 
   upsertStarredHand: (
     handUid: number,
-    payload: { target_player_id?: number | null; note?: string | null; folder_id?: number | null }
+    payload: {
+      target_player_id?: number | null;
+      note?: string | null;
+      folder_id?: number | null;
+      expected_db_uuid?: string | null;
+    }
   ) =>
     requestJson<StarredHandUpsertResponse>(`/api/hands/${handUid}/star`, {
       method: 'PUT',
@@ -713,10 +875,14 @@ export const api = {
   listStarredFolders: (signal?: AbortSignal) =>
     requestJson<StarredFoldersListResponse>('/api/hands/starred/folders', { signal }),
 
-  createStarredFolder: (name: string, color?: string) =>
+  createStarredFolder: (name: string, color?: string, expectedDbUuid?: string | null) =>
     requestJson<StarredFolderMutationResponse>('/api/hands/starred/folders', {
       method: 'POST',
-      body: JSON.stringify({ name, color: color ?? '' }),
+      body: JSON.stringify({
+        name,
+        color: color ?? '',
+        ...(expectedDbUuid?.trim() ? { expected_db_uuid: expectedDbUuid.trim() } : {}),
+      }),
     }),
 
   renameStarredFolder: (folderId: number, name: string, color?: string) =>
@@ -736,10 +902,15 @@ export const api = {
       body: JSON.stringify({ hand_uids: handUids, folder_id: folderId }),
     }),
 
-  deleteStarredHand: (handUid: number) =>
-    requestJson<{ removed: boolean; total_starred: number }>(`/api/hands/${handUid}/star`, {
-      method: 'DELETE',
-    }),
+  deleteStarredHand: (handUid: number, expectedDbUuid?: string | null) =>
+    requestJson<{ removed: boolean; total_starred: number }>(
+      `/api/hands/${handUid}/star${buildQuery({
+        expected_db_uuid: expectedDbUuid?.trim() || undefined,
+      })}`,
+      {
+        method: 'DELETE',
+      }
+    ),
 
   clearStarredHands: () =>
     requestJson<{ removed: number; total_starred: number }>('/api/hands/starred', {
@@ -752,10 +923,74 @@ export const api = {
       body: JSON.stringify(handUids ? { hand_uids: handUids } : {}),
     }),
 
+  previewHandsExport: (payload: ExportHandsFilterRequest, signal?: AbortSignal) =>
+    requestJson<ExportHandsPreviewResponse>('/api/hands/export/preview', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+      signal,
+    }),
+
+  startHandsExport: (payload: ExportHandsStartRequest) =>
+    requestJson<ExportJobStatusDto>('/api/hands/export/start', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  getHandsExportJob: (jobId: string, signal?: AbortSignal) =>
+    requestJson<ExportJobStatusDto>(`/api/hands/export/jobs/${encodeURIComponent(jobId)}`, {
+      signal,
+    }),
+
+  cancelHandsExportJob: (jobId: string) =>
+    requestJson<{ job_id: string; cancelling: boolean; status: ExportJobStatusDto }>(
+      `/api/hands/export/jobs/${encodeURIComponent(jobId)}/cancel`,
+      { method: 'POST', body: JSON.stringify({}) }
+    ),
+
+  downloadHandsExport: async (
+    payload: ExportHandsFilterRequest,
+    signal?: AbortSignal
+  ): Promise<{ blob: Blob; filename: string }> => {
+    const res = await fetch('/api/hands/export/download', {
+      method: 'POST',
+      signal,
+      headers: {
+        ...getApiAuthHeaders(),
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) {
+      let code = 'HTTP_ERROR';
+      let message =
+        getActiveUiLang() === 'en'
+          ? `Server error (${res.status})`
+          : `Ошибка сервера (${res.status})`;
+      try {
+        const errBody = (await res.json()) as { error?: { code?: string; message?: string } };
+        if (errBody?.error?.code) code = errBody.error.code;
+        if (errBody?.error?.message) message = errBody.error.message;
+      } catch {
+        const text = await res.text().catch(() => '');
+        if (text) message = text.slice(0, 240);
+      }
+      throw new ApiError(res.status, code, message);
+    }
+    const cd = res.headers.get('Content-Disposition') || '';
+    const m = /filename="?([^";\r\n]+)"?/i.exec(cd);
+    const filename =
+      m?.[1] || (payload.output_mode && payload.output_mode !== 'single_txt' ? 'bulochka_hands.zip' : 'bulochka_hands.txt');
+    const blob = await res.blob();
+    return { blob, filename };
+  },
+
   openHandWindow: (payload: {
     hand_uid: number;
     target_player_id?: number | null;
+    alias_id?: number | null;
     hand_list?: number[];
+    hand_targets?: (number | null)[];
+    hand_aliases?: (number | null)[];
     mode?: 'plain' | 'table' | 'both';
     unit?: 'bb' | 'cash';
     mask?: boolean;
@@ -774,7 +1009,10 @@ export const api = {
       body: JSON.stringify({
         hand_uid: payload.hand_uid,
         target_player_id: payload.target_player_id ?? null,
+        alias_id: payload.alias_id ?? null,
         hand_list: payload.hand_list ?? [],
+        hand_targets: payload.hand_targets ?? [],
+        hand_aliases: payload.hand_aliases ?? [],
         mode: payload.mode ?? 'plain',
         unit: payload.unit ?? 'bb',
         mask: Boolean(payload.mask),
@@ -805,6 +1043,30 @@ export const api = {
       width: number;
       height: number;
     }>('/api/windows/popup', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  openBulochkaAskWindow: (payload: {
+    src?: 'local' | 'cabinet' | 'study';
+    hand_uid?: number | null;
+    target_player_id?: number | null;
+    alias_id?: number | null;
+    cabinet_hand_id?: string | null;
+    study_eval_key?: string | null;
+    focus_dec_index?: number | null;
+    db_path?: string | null;
+    db_uuid?: string | null;
+    title?: string | null;
+  }) =>
+    requestJson<{
+      ok: boolean;
+      native: boolean;
+      window_id: number | null;
+      query: string;
+      width: number;
+      height: number;
+    }>('/api/windows/bulochka-ask', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
@@ -842,9 +1104,20 @@ export const api = {
 
   /* 8. Research & Scripts */
   listResearch: (opts?: { kind?: string; limit?: number; offset?: number }) =>
-    requestJson<{ runs: ResearchRunSummary[]; folders: string[] }>(
+    requestJson<{
+      runs: ResearchRunSummary[];
+      folders: string[];
+      current_db_uuid?: string;
+      current_db_snapshot_sig?: string;
+    }>(
       `/api/research${buildQuery(opts ?? {})}`
     ),
+
+  saveResearchRun: (payload: SaveResearchRunRequest) =>
+    requestJson<ResearchRunSummary>('/api/research/runs', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
 
   compareResearch: (payload: ResearchCompareRequest, signal?: AbortSignal) =>
     requestJson<ResearchCompareResponse>('/api/research/compare', {
@@ -897,6 +1170,7 @@ export const api = {
       room_id: number;
       tournament_hash: string;
       limit?: number;
+      tail?: boolean;
     },
     signal?: AbortSignal
   ) =>
@@ -909,10 +1183,15 @@ export const api = {
       }
     ),
 
-  getResearchRun: (runId: number) => requestJson<ResearchRunDetail>(`/api/research/${runId}`),
+  getResearchRun: (runId: number, expectedDbUuid?: string | null) =>
+    requestJson<ResearchRunDetail>(
+      `/api/research/${runId}${buildQuery({ expected_db_uuid: expectedDbUuid || undefined })}`
+    ),
 
-  exportResearchRun: (runId: number) =>
-    requestJson<PortableResearchReport>(`/api/research/${runId}/export`),
+  exportResearchRun: (runId: number, expectedDbUuid?: string | null) =>
+    requestJson<PortableResearchReport>(
+      `/api/research/${runId}/export${buildQuery({ expected_db_uuid: expectedDbUuid || undefined })}`
+    ),
 
   importResearchRun: (payload: {
     report?: PortableResearchReport;
@@ -925,17 +1204,24 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
-  deleteResearchRun: (runId: number) =>
-    requestJson<{ deleted: boolean; run_id: number }>(`/api/research/${runId}`, {
+  deleteResearchRun: (runId: number, expectedDbUuid?: string) => {
+    const exp = expectedDbUuid?.trim();
+    const qs = exp ? buildQuery({ expected_db_uuid: exp }) : '';
+    return requestJson<{ deleted: boolean; run_id: number }>(`/api/research/${runId}${qs}`, {
       method: 'DELETE',
-    }),
+      headers: exp ? { 'X-Expected-Db-Uuid': exp } : undefined,
+    });
+  },
 
-  moveResearchRunFolder: (runId: number, folder: string) =>
+  moveResearchRunFolder: (runId: number, folder: string, expectedDbUuid?: string) =>
     requestJson<{ updated: boolean; id: number; folder: string }>(
       `/api/research/${runId}/folder`,
       {
         method: 'PATCH',
-        body: JSON.stringify({ folder }),
+        body: JSON.stringify({
+          folder,
+          ...(expectedDbUuid?.trim() ? { expected_db_uuid: expectedDbUuid.trim() } : {}),
+        }),
       }
     ),
 
@@ -1005,22 +1291,44 @@ export const api = {
   listResearchFolders: (scope: ResearchFolderScope) =>
     requestJson<ResearchFoldersResponse>(`/api/research/folders${buildQuery({ scope })}`),
 
-  createResearchFolder: (scope: ResearchFolderScope, folder: string) =>
+  createResearchFolder: (
+    scope: ResearchFolderScope,
+    folder: string,
+    expectedDbUuid?: string
+  ) =>
     requestJson<ResearchFoldersResponse>('/api/research/folders', {
       method: 'POST',
-      body: JSON.stringify({ scope, folder }),
+      body: JSON.stringify({
+        scope,
+        folder,
+        ...(expectedDbUuid?.trim() ? { expected_db_uuid: expectedDbUuid.trim() } : {}),
+      }),
     }),
 
-  renameResearchFolder: (scope: ResearchFolderScope, old_folder: string, new_folder: string) =>
+  renameResearchFolder: (
+    scope: ResearchFolderScope,
+    old_folder: string,
+    new_folder: string,
+    expectedDbUuid?: string
+  ) =>
     requestJson<ResearchFoldersResponse>('/api/research/folders', {
       method: 'PUT',
-      body: JSON.stringify({ scope, old_folder, new_folder }),
+      body: JSON.stringify({
+        scope,
+        old_folder,
+        new_folder,
+        ...(expectedDbUuid?.trim() ? { expected_db_uuid: expectedDbUuid.trim() } : {}),
+      }),
     }),
 
-  deleteResearchFolder: (scope: ResearchFolderScope, folder: string) =>
+  deleteResearchFolder: (scope: ResearchFolderScope, folder: string, expectedDbUuid?: string) =>
     requestJson<ResearchFoldersResponse>('/api/research/folders', {
       method: 'DELETE',
-      body: JSON.stringify({ scope, folder }),
+      body: JSON.stringify({
+        scope,
+        folder,
+        ...(expectedDbUuid?.trim() ? { expected_db_uuid: expectedDbUuid.trim() } : {}),
+      }),
     }),
 
   /* 9. AntiFraud & Marks */
@@ -1029,11 +1337,14 @@ export const api = {
 
   runAntifraud: (
     payload: {
-      profile_id?: string;
+      profile_id?: string | null;
       profile_path?: string | null;
       min_hands?: number;
       filter?: FilterSpec | null;
       custom_profile_json?: Record<string, unknown> | null;
+      save?: boolean;
+      title?: string;
+      folder?: string;
     },
     signal?: AbortSignal
   ) =>
@@ -1057,6 +1368,11 @@ export const api = {
       top_pairs?: number;
       include_detectors?: boolean;
       filter?: FilterSpec | null;
+      save?: boolean;
+      title?: string;
+      folder?: string;
+      scan_limit?: number;
+      focus_player_id?: number | null;
     },
     signal?: AbortSignal
   ) =>
@@ -1115,12 +1431,14 @@ export const api = {
     handUid: number,
     targetPlayerId?: number | null,
     signal?: AbortSignal,
-    aliasId?: number | null
+    aliasId?: number | null,
+    expectedDbUuid?: string | null
   ) =>
     requestJson<BulochkaHandStateResponse>(
       `/api/bulochka/hands/${handUid}${buildQuery({
         target_player_id: targetPlayerId,
         alias_id: aliasId,
+        expected_db_uuid: expectedDbUuid,
       })}`,
       { signal }
     ),
@@ -1139,6 +1457,7 @@ export const api = {
     payload: {
       target_player_id?: number | null;
       alias_id?: number | null;
+      expected_db_uuid?: string | null;
       question?: string | null;
       model?: string | null;
       effort?: string | null;
@@ -1497,8 +1816,10 @@ export const api = {
     ),
 
   installCatalogPopup: (popupUid: string) =>
-    requestJson<PopupCatalogInstallResponse>(
-      `/api/popups/catalog/${encodeURIComponent(popupUid)}/install`,
-      { method: 'POST', body: JSON.stringify({}) }
+    withInvalidatePopups(
+      requestJson<PopupCatalogInstallResponse>(
+        `/api/popups/catalog/${encodeURIComponent(popupUid)}/install`,
+        { method: 'POST', body: JSON.stringify({}) }
+      )
     ),
 };

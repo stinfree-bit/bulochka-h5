@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AlertTriangle, BookmarkPlus, ChevronDown, Copy, ExternalLink, Play, Plus, RefreshCw, Save, Trash2, X } from 'lucide-react';
+import { AlertTriangle, BookmarkPlus, ChevronDown, ChevronRight, Copy, ExternalLink, Play, Plus, RefreshCw, Save, Search, Trash2, X } from 'lucide-react';
 import { api } from '../api/client';
 import type {
   AddStatToPopupResponse,
@@ -23,6 +23,7 @@ import {
   fmtInt,
   fmtRatioBp,
   fmtSignedBb,
+  normalizeStatSearchQuery,
 } from '../utils/format';
 import { CardRow } from '../components/CardTile';
 import { PdSelect } from '../components/PdSelect';
@@ -41,7 +42,9 @@ interface StatBuilderViewProps {
     handUid: number,
     handList: number[],
     previews?: HandPreviewItemDto[],
-    targetPlayerId?: number | null
+    targetPlayerId?: number | null,
+    pager?: null,
+    aliasId?: number | null
   ) => void;
   onNotify: (tone: 'info' | 'good' | 'bad', msg: string) => void;
   onCatalogChanged?: () => void;
@@ -182,7 +185,7 @@ interface VisualLineStep {
   street: LineStreet;
 }
 
-const ALL_POSITIONS = ['UTG', 'UTG+1', 'UTG+2', 'LJ', 'HJ', 'CO', 'BTN', 'SB', 'BB'];
+const ALL_POSITIONS = ['EP', 'EP1', 'EP2', 'MP', 'LJ', 'HJ', 'CO', 'BTN', 'SB', 'BB'];
 
 const CYRILLIC_MAP: Record<string, string> = {
   а: 'A', б: 'B', в: 'V', г: 'G', д: 'D', е: 'E', ё: 'E', ж: 'ZH', з: 'Z',
@@ -771,6 +774,7 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
   // Saved custom stats state
   const [customStats, setCustomStats] = useState<CustomStatDto[]>([]);
   const [savedSearch, setSavedSearch] = useState('');
+  const [savedCollapsed, setSavedCollapsed] = useState(false);
   const [editingStatId, setEditingStatId] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
@@ -1020,20 +1024,38 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
   }, [refreshCustomStats]);
 
   // Fetch active popup native H2N3 stats when building formulas
+  // Debounced H2N3 popup stats lookup inside Expression formula builder (active + cross-popup fallback)
+  const [globalFormulaStats, setGlobalFormulaStats] = useState<PopupStatItemDto[]>([]);
+
   useEffect(() => {
-    if (mode !== 'expression' || activePopupId == null) {
+    if (mode !== 'expression') {
       setPopupFormulaStats([]);
+      setGlobalFormulaStats([]);
       return;
     }
     const ctrl = new AbortController();
     const timer = window.setTimeout(async () => {
       try {
-        const res = await api.listPopupStats(
-          activePopupId,
-          { q: exprSearch.trim() || undefined, limit: 40 },
-          ctrl.signal
-        );
-        setPopupFormulaStats(res.stats);
+        const qTrim = normalizeStatSearchQuery(exprSearch);
+        if (activePopupId != null) {
+          const res = await api.listPopupStats(
+            activePopupId,
+            { q: qTrim || undefined, limit: 100 },
+            ctrl.signal
+          );
+          setPopupFormulaStats(res.stats);
+        } else {
+          setPopupFormulaStats([]);
+        }
+        if (qTrim.length >= 2) {
+          const gRes = await api.searchAllPopupStats(
+            { q: qTrim, exclude_popup_id: activePopupId ?? undefined, limit: 60 },
+            ctrl.signal
+          );
+          setGlobalFormulaStats(gRes.stats);
+        } else {
+          setGlobalFormulaStats([]);
+        }
       } catch {
         /* aborted or unavailable */
       }
@@ -1777,11 +1799,19 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
 
   // Merge saved custom stats, popup H2N3 stats, and catalog for Formula mode autocomplete
   const formulaCatalog = useMemo(() => {
-    const q = exprSearch.trim().toLowerCase();
+    const q = normalizeStatSearchQuery(exprSearch);
+    const tokens = q ? q.split(/\s+/).filter(Boolean) : [];
     const seen = new Set<string>();
-    const combined: Array<{ id: string; group: string; description: string; isCustom?: boolean }> = [];
+    const combined: Array<{
+      id: string;
+      group: string;
+      description: string;
+      formula?: string | null;
+      isCustom?: boolean;
+      fromServerSearch?: boolean;
+    }> = [];
     for (const c of customStats) {
-      if (c.stat_id === effectiveStatId) continue;
+      if (c.stat_id === effectiveStatId || seen.has(c.stat_id)) continue;
       seen.add(c.stat_id);
       combined.push({
         id: c.stat_id,
@@ -1797,6 +1827,21 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
         id: ps.stat_id,
         group: ps.page_title || tr('Попап', 'Popup'),
         description: ps.label || ps.stat_id,
+        formula: ps.formula,
+        fromServerSearch: true,
+      });
+    }
+    for (const gs of globalFormulaStats) {
+      if (gs.stat_id === effectiveStatId || seen.has(gs.stat_id)) continue;
+      seen.add(gs.stat_id);
+      combined.push({
+        id: gs.stat_id,
+        group: gs.source_popup_name
+          ? `${gs.source_popup_name} · ${gs.page_title || tr('Попап', 'Popup')}`
+          : gs.page_title || tr('Другие попапы', 'Other Popups'),
+        description: gs.label || gs.stat_id,
+        formula: gs.formula,
+        fromServerSearch: true,
       });
     }
     for (const c of catalog) {
@@ -1804,16 +1849,37 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
       seen.add(c.id);
       combined.push(c);
     }
-    const filtered = q
-      ? combined.filter(
-          (c) =>
-            c.id.toLowerCase().includes(q) ||
-            c.group.toLowerCase().includes(q) ||
-            c.description.toLowerCase().includes(q)
-        )
+    const filtered = tokens.length > 0
+      ? combined
+          .filter((c) => {
+            if (c.fromServerSearch) return true;
+            const hay = `${c.id} ${c.group} ${c.description} ${c.formula ?? ''}`.toLowerCase();
+            return tokens.every((tok) => hay.includes(tok));
+          })
+          .sort((a, b) => {
+            const rank = (id: string): number => {
+              const lo = id.toLowerCase();
+              const num = lo.replace(/^h2n_[ef]_/, '');
+              if (lo === q || num === q || lo === `h2n_f_${q}` || lo === `h2n_e_${q}`) return 2;
+              if (lo.startsWith(q) || num.startsWith(q)) return 1;
+              return 0;
+            };
+            return rank(b.id) - rank(a.id);
+          })
       : combined;
-    return filtered.slice(0, 32);
-  }, [catalog, customStats, popupFormulaStats, effectiveStatId, exprSearch, tr]);
+    return {
+      items: filtered.slice(0, 60),
+      filteredCount: filtered.length,
+      totalCount: combined.length,
+    };
+  }, [catalog, customStats, popupFormulaStats, globalFormulaStats, effectiveStatId, exprSearch, tr]);
+
+  // Reset collapsed state automatically if saved stats shrink back to <= 8
+  useEffect(() => {
+    if (customStats.length <= 8 && savedCollapsed) {
+      setSavedCollapsed(false);
+    }
+  }, [customStats.length, savedCollapsed]);
 
   const actionUids = preview?.action_hands.map((h) => h.hand_uid) ?? [];
   const missUids = preview?.miss_hands.map((h) => h.hand_uid) ?? [];
@@ -1847,34 +1913,60 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
             {/* Saved custom stats switcher */}
             <div className="sb-street-card">
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
-                <span style={{ fontSize: 12.5, fontWeight: 700, color: 'var(--dim)' }}>
-                  {tr(`Сохранённые статы (${customStats.length})`, `Saved Stats (${customStats.length})`)}
-                </span>
+                <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+                  {customStats.length > 8 || savedCollapsed ? (
+                    <button
+                      type="button"
+                      className="pd-btn xs ghost icon-only"
+                      aria-expanded={!savedCollapsed}
+                      aria-label={tr('Свернуть или развернуть сохранённые статы', 'Toggle saved stats list')}
+                      onClick={() => setSavedCollapsed((v) => !v)}
+                    >
+                      {savedCollapsed ? <ChevronRight size={12} /> : <ChevronDown size={12} />}
+                    </button>
+                  ) : null}
+                  <span style={{ fontSize: 12.5, fontWeight: 700, color: 'var(--dim)' }}>
+                    {tr(`Сохранённые статы (${customStats.length})`, `Saved Stats (${customStats.length})`)}
+                  </span>
+                </div>
                 <button type="button" className="pd-btn xs" onClick={handleResetDraft}>
                   <Plus size={12} />
                   {tr('Новый', 'New')}
                 </button>
               </div>
-              {customStats.length > 5 && (
-                <input
-                  className="pd-input xs"
-                  value={savedSearch}
-                  onChange={(e) => setSavedSearch(e.target.value)}
-                  placeholder={tr('Фильтр сохранённых статов...', 'Filter saved stats...')}
-                />
-              )}
-              {customStats.length > 0 ? (
-                <div className="sb-saved-strip">
-                  {customStats
-                    .filter((item) => {
-                      const q = savedSearch.trim().toLowerCase();
-                      return (
-                        !q ||
-                        item.stat_id.toLowerCase().includes(q) ||
-                        (item.name || '').toLowerCase().includes(q)
-                      );
-                    })
-                    .map((item) => {
+              {!savedCollapsed ? (
+                <>
+                  {customStats.length > 5 || savedSearch.trim() ? (
+                    <div style={{ position: 'relative', display: 'flex', alignItems: 'center' }}>
+                      <Search size={12} style={{ position: 'absolute', left: 8, color: 'var(--faint)', pointerEvents: 'none' }} />
+                      <input
+                        className="pd-input xs"
+                        style={{ paddingLeft: 26, width: '100%' }}
+                        value={savedSearch}
+                        onChange={(e) => setSavedSearch(e.target.value)}
+                        placeholder={tr('Фильтр сохранённых статов (имя, ID, группа)...', 'Filter saved stats (name, ID, group)...')}
+                      />
+                    </div>
+                  ) : null}
+                  {customStats.length > 0 ? (() => {
+                    const q = savedSearch.trim().toLowerCase();
+                    const filteredSaved = customStats.filter((item) =>
+                      !q ||
+                      item.stat_id.toLowerCase().includes(q) ||
+                      (item.name || '').toLowerCase().includes(q) ||
+                      (item.group || '').toLowerCase().includes(q)
+                    );
+                    const ungroupedLabel = tr('Без группы', 'Ungrouped');
+                    const groupsMap = new Map<string, CustomStatDto[]>();
+                    for (const item of filteredSaved) {
+                      const g = (item.group || '').trim() || ungroupedLabel;
+                      const list = groupsMap.get(g);
+                      if (list) list.push(item);
+                      else groupsMap.set(g, [item]);
+                    }
+                    const groupedEntries = Array.from(groupsMap.entries());
+                    const showGroupHeaders = groupedEntries.length > 1;
+                    const renderPill = (item: CustomStatDto) => {
                       const isActive = editingStatId === item.stat_id;
                       const confirming = confirmDeleteId === item.stat_id;
                       return (
@@ -1882,7 +1974,7 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
                           <button
                             type="button"
                             className="sb-saved-pill-main"
-                            title={item.stat_id}
+                            title={item.group ? `${item.group} · ${item.stat_id}` : item.stat_id}
                             onClick={() => handleLoadCustomStat(item)}
                           >
                             <span>{item.name || item.stat_id}</span>
@@ -1918,13 +2010,33 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
                           )}
                         </div>
                       );
-                    })}
-                </div>
-              ) : (
-                <div className="faint" style={{ fontSize: 11.5 }}>
-                  {tr('Сохранённых статов пока нет.', 'No saved stats yet.')}
-                </div>
-              )}
+                    };
+                    return filteredSaved.length === 0 ? (
+                      <div className="faint" style={{ fontSize: 11.5 }}>
+                        {tr('По фильтру статы не найдены.', 'No saved stats match the filter.')}
+                      </div>
+                    ) : (
+                      <div className="sb-saved-strip" data-testid="sb-saved-strip">
+                        {showGroupHeaders
+                          ? groupedEntries.map(([gName, items]) => (
+                              <div key={gName} className="sb-saved-group">
+                                <div className="sb-saved-group-head">
+                                  <span>{gName}</span>
+                                  <span className="faint num">({items.length})</span>
+                                </div>
+                                <div className="sb-saved-group-items">{items.map(renderPill)}</div>
+                              </div>
+                            ))
+                          : filteredSaved.map(renderPill)}
+                      </div>
+                    );
+                  })() : (
+                    <div className="faint" style={{ fontSize: 11.5 }}>
+                      {tr('Сохранённых статов пока нет.', 'No saved stats yet.')}
+                    </div>
+                  )}
+                </>
+              ) : null}
               <div className="sb-presets-row">
                 <span className="sb-presets-lbl">{tr('Быстрый старт:', 'Quick Start:')}</span>
                 {QUICK_STAT_PRESETS.map((pr) => (
@@ -2861,8 +2973,8 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
                 <div className="form-row">
                   <label>
                     {tr(
-                      `Вставить стат (${catalog.length + customStats.length + popupFormulaStats.length})`,
-                      `Insert stat (${catalog.length + customStats.length + popupFormulaStats.length})`
+                      `Вставить стат (${formulaCatalog.totalCount})`,
+                      `Insert stat (${formulaCatalog.totalCount})`
                     )}
                   </label>
                   <input
@@ -2872,7 +2984,7 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
                     placeholder={tr('Поиск стата (VPIP, PFR, RFI, свой...)', 'Search stat (VPIP, PFR, RFI, custom...)')}
                   />
                   <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, marginTop: 4 }}>
-                    {formulaCatalog.map((s) => (
+                    {formulaCatalog.items.map((s) => (
                       <button
                         key={s.id}
                         type="button"
@@ -2884,6 +2996,14 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
                       </button>
                     ))}
                   </div>
+                  {formulaCatalog.filteredCount > formulaCatalog.items.length ? (
+                    <div className="faint" style={{ fontSize: 11, marginTop: 3 }}>
+                      {tr(
+                        `Показано ${formulaCatalog.items.length} из ${formulaCatalog.filteredCount} — уточните поиск`,
+                        `Showing ${formulaCatalog.items.length} of ${formulaCatalog.filteredCount} — refine search`
+                      )}
+                    </div>
+                  ) : null}
                 </div>
               </>
             )}
@@ -3112,6 +3232,75 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
               </div>
             ) : null}
 
+            {(() => {
+              const previewIsExpr = Boolean(preview ? (preview.is_expression ?? mode === 'expression') : mode === 'expression');
+              const exprComps = preview?.expression_components ?? [];
+              if (previewIsExpr) {
+                return (
+                  <div className={isPreviewStale && !loading ? 'sb-preview-stale' : undefined} style={{ display: 'grid', gap: 12 }}>
+                    <div className="stat-summary-grid">
+                      <div className="stat-card">
+                        <small>{tr('Результат формулы', 'Formula Result')}</small>
+                        <b style={{ color: preview?.stat.no_data ? 'var(--faint)' : 'var(--accent)' }}>
+                          {preview ? preview.stat.display : '--'}
+                        </b>
+                        <span>{preview ? (previewMeta?.evaluatedLabel || statName) : statName}</span>
+                      </div>
+                      <div className="stat-card">
+                        <small>{tr('Компоненты', 'Components')}</small>
+                        <b>{preview ? fmtInt(exprComps.length) : '--'}</b>
+                        <span>{tr('Составная формула (без одной выборки)', 'Composite formula (no single sample)')}</span>
+                      </div>
+                    </div>
+                    {exprComps.length > 0 ? (
+                      <div className="ins-section" style={{ borderTop: 0, paddingTop: 0 }}>
+                        <div className="ins-sec-head">
+                          <span className="ins-sec-title">
+                            {tr('Компоненты формулы', 'Formula Components')} ({exprComps.length})
+                          </span>
+                        </div>
+                        <div className="pd-table-wrap" style={{ maxHeight: 360, overflowY: 'auto' }}>
+                          <table className="pd-table">
+                            <thead>
+                              <tr>
+                                <th>{tr('Компонент', 'Component')}</th>
+                                <th className="num">{tr('Значение', 'Value')}</th>
+                                <th className="num">{tr('Выборка', 'Sample')}</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {exprComps.map((comp) => (
+                                <tr key={comp.stat_id}>
+                                  <td>
+                                    <div style={{ fontWeight: 600, fontSize: 12.5 }}>{comp.label}</div>
+                                    {comp.label !== comp.stat_id ? (
+                                      <div className="faint mono" style={{ fontSize: 10.5 }}>{comp.stat_id}</div>
+                                    ) : null}
+                                  </td>
+                                  <td className="num" style={{ fontWeight: 700, color: comp.no_data ? 'var(--faint)' : 'var(--accent)' }}>
+                                    {comp.display}
+                                  </td>
+                                  <td className="num faint">
+                                    {comp.opps > 0 ? `${fmtInt(comp.actions)} / ${fmtInt(comp.opps)}` : '--'}
+                                  </td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="pd-empty" style={{ padding: 14 }}>
+                        {preview
+                          ? tr('Для формулы не найдено базовых компонентов с выборкой.', 'No base stat components resolved for this formula.')
+                          : tr('Нажмите «Пересчитать» для расчёта формулы и выборок компонентов.', 'Click Recalculate to evaluate the formula and component samples.')}
+                      </div>
+                    )}
+                  </div>
+                );
+              }
+              return (
+                <>
             <div className={`stat-summary-grid${isPreviewStale && !loading ? ' sb-preview-stale' : ''}`}>
               <div className="stat-card">
                 <small>{tr('Частота', 'Frequency')}</small>
@@ -3180,7 +3369,16 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
                         key={`a-${h.hand_uid}-${h.player_id}`}
                         type="button"
                         className="hlist-row"
-                        onClick={() => onOpenHand(h.hand_uid, actionUids, undefined, h.player_id)}
+                        onClick={() =>
+                          onOpenHand(
+                            h.hand_uid,
+                            actionUids,
+                            undefined,
+                            h.player_id,
+                            null,
+                            subject.kind === 'alias' ? subject.alias_id : null
+                          )
+                        }
                       >
                         <CardRow cards={h.hole_cards} width={21} flat tight emptyPlaceholder />
                         <div className="hlist-meta">
@@ -3229,7 +3427,16 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
                         key={`m-${h.hand_uid}-${h.player_id}`}
                         type="button"
                         className="hlist-row"
-                        onClick={() => onOpenHand(h.hand_uid, missUids, undefined, h.player_id)}
+                        onClick={() =>
+                          onOpenHand(
+                            h.hand_uid,
+                            missUids,
+                            undefined,
+                            h.player_id,
+                            null,
+                            subject.kind === 'alias' ? subject.alias_id : null
+                          )
+                        }
                       >
                         <CardRow cards={h.hole_cards} width={21} flat tight emptyPlaceholder />
                         <div className="hlist-meta">
@@ -3263,6 +3470,9 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
                 )}
               </div>
             </div>
+                </>
+              );
+            })()}
           </div>
         </section>
       </div>

@@ -6,12 +6,15 @@ import {
   Check,
   CheckCircle2,
   ChevronDown,
+  Download,
   ExternalLink,
   Filter,
   Gift,
   History,
   KeyRound,
+  MessageSquare,
   RefreshCw,
+  Search,
   Send,
   Sparkles,
   Star,
@@ -24,6 +27,7 @@ import type {
   BulochkaDecisionDto,
   BulochkaStatusDto,
   BulochkaUploadRecord,
+  ExportModalPreset,
   FilterSpec,
   HandDetailResponse,
   SubjectSpec,
@@ -31,7 +35,7 @@ import type {
   VychitkaPreviewResponse,
 } from '../../api/types';
 import { useI18n } from '../../i18n';
-import { feltVariantForFormat, fmtDateCompact, fmtInt, fmtSignedBb } from '../../utils/format';
+import { feltVariantForFormat, fmtDateCompact, fmtInt, fmtSignedBb, formatPositionLabel } from '../../utils/format';
 import { formatBadgeShort } from '../../utils/handText';
 import { AnchoredPopover } from '../AnchoredPopover';
 import { CardRow } from '../CardTile';
@@ -44,7 +48,10 @@ import {
   ModelBarsBlock,
   buildHeroDecisionStepMap,
   bulochkaActionLabel,
+  bulochkaConsensusDisplay,
   bulochkaStreetLabel,
+  findDecisionForCard,
+  resolveEvalSeat,
   zoneCssClass,
 } from './BulochkaHandPanel';
 import { BulochkaLimitBar, BulochkaQuotaNotice } from './BulochkaQuotaBar';
@@ -106,6 +113,16 @@ const PREFLOP_TOPICS = new Set([
 ]);
 
 type VychitkaSortMode = 'date_desc' | 'date_asc' | 'severity' | 'pot_desc';
+type VychitkaFormatFilter = 'all' | 'mtt' | 'cash' | 'cash_hu' | 'spin';
+
+function mistakeFormatBucket(m: VychitkaMistakeCardDto): 'mtt' | 'cash' | 'cash_hu' | 'spin' {
+  const gf = (m.game_format || m.eval?.game_format || '').toLowerCase();
+  const f = (m.format || '').toLowerCase();
+  if (gf === 'cash_hu' || f === 'cash_hu') return 'cash_hu';
+  if (gf === 'cash' || f === 'cash' || f === 'snap_zoom') return 'cash';
+  if (gf === 'spin' || f === 'blast_spin') return 'spin';
+  return 'mtt';
+}
 
 function fmtMistakeDateShort(tsUtc: number, lang: 'ru' | 'en'): string {
   if (!tsUtc || tsUtc <= 0) return '';
@@ -141,6 +158,7 @@ interface BulochkaVychitkaPanelProps {
   onBulochkaChanged: () => void;
   onSubjectsChanged?: () => void;
   onOpenSettings: () => void;
+  onOpenExport?: (preset: ExportModalPreset) => void;
   onNotify: (tone: 'info' | 'good' | 'bad', msg: string) => void;
 }
 
@@ -166,6 +184,7 @@ export const BulochkaVychitkaPanel: React.FC<BulochkaVychitkaPanelProps> = ({
   onBulochkaChanged,
   onSubjectsChanged,
   onOpenSettings,
+  onOpenExport,
   onNotify,
 }) => {
   const { lang, tr } = useI18n();
@@ -229,12 +248,14 @@ export const BulochkaVychitkaPanel: React.FC<BulochkaVychitkaPanelProps> = ({
 
   // Instant in-RAM filter & sort controls
   const [mistakeScope, setMistakeScope] = useState<'cabinet' | 'db'>('cabinet');
+  const [formatFilter, setFormatFilter] = useState<VychitkaFormatFilter>('all');
   const [nickFilter, setNickFilter] = useState<string>('');
   const [zoneFilter, setZoneFilter] = useState<'all' | '<10%' | '10-20%'>('all');
   const [topicFilter, setTopicFilter] = useState<string>('');
   const [streetFilter, setStreetFilter] = useState<string>('');
   const [onlyUnreviewed, setOnlyUnreviewed] = useState<boolean>(false);
   const [onlyStarred, setOnlyStarred] = useState<boolean>(false);
+  const [mistakeSearch, setMistakeSearch] = useState<string>('');
   const [sortMode, setSortMode] = useState<VychitkaSortMode>('date_desc');
   const [topicMenuOpen, setTopicMenuOpen] = useState(false);
   const topicBtnRef = useRef<HTMLButtonElement | null>(null);
@@ -547,11 +568,54 @@ export const BulochkaVychitkaPanel: React.FC<BulochkaVychitkaPanelProps> = ({
   // Reset pagination cap when user changes in-RAM filters
   useEffect(() => {
     setVisibleLimit(200);
-  }, [mistakeScope, nickFilter, zoneFilter, topicFilter, streetFilter, onlyUnreviewed, onlyStarred, sortMode]);
+  }, [mistakeScope, formatFilter, nickFilter, zoneFilter, topicFilter, streetFilter, onlyUnreviewed, onlyStarred, mistakeSearch, sortMode]);
+
+  const formatCounts = useMemo(() => {
+    let mtt = 0;
+    let cash = 0;
+    let cashHu = 0;
+    let spin = 0;
+    for (const m of allMistakes) {
+      const b = mistakeFormatBucket(m);
+      if (b === 'cash_hu') cashHu += 1;
+      else if (b === 'cash') cash += 1;
+      else if (b === 'spin') spin += 1;
+      else mtt += 1;
+    }
+    return {
+      total: allMistakes.length,
+      mtt,
+      cash,
+      cash_hu: cashHu,
+      spin,
+      hasCashOrSpin: cash > 0 || cashHu > 0 || spin > 0,
+    };
+  }, [allMistakes]);
+
+  useEffect(() => {
+    if (!formatCounts.hasCashOrSpin && formatFilter !== 'all') {
+      setFormatFilter('all');
+    } else if (
+      formatFilter !== 'all' &&
+      formatCounts[formatFilter] === 0
+    ) {
+      setFormatFilter('all');
+    }
+  }, [formatCounts, formatFilter]);
+
+  const formatFilteredTotal = useMemo(() => {
+    if (formatFilter === 'all') return allMistakes.length;
+    let n = 0;
+    for (const m of allMistakes) {
+      if (mistakeFormatBucket(m) === formatFilter) n += 1;
+    }
+    return n;
+  }, [allMistakes, formatFilter]);
 
   const nickOptions = useMemo(() => {
     const counts = new Map<string, number>();
     for (const m of allMistakes) {
+      if (formatFilter !== 'all' && mistakeFormatBucket(m) !== formatFilter) continue;
       const nm = (m.hero_name || '').trim();
       if (!nm || nm === 'Hero') continue;
       counts.set(nm, (counts.get(nm) ?? 0) + 1);
@@ -559,13 +623,22 @@ export const BulochkaVychitkaPanel: React.FC<BulochkaVychitkaPanelProps> = ({
     return Array.from(counts.entries())
       .map(([nick, count]) => ({ nick, count }))
       .sort((a, b) => b.count - a.count || a.nick.localeCompare(b.nick));
-  }, [allMistakes]);
+  }, [allMistakes, formatFilter]);
+
+  useEffect(() => {
+    if (!nickFilter) return;
+    const stillValid = nickOptions.some(
+      (n) => n.nick.toLowerCase() === nickFilter.toLowerCase()
+    );
+    if (!stillValid) setNickFilter('');
+  }, [nickOptions, nickFilter]);
 
   // Instant 0-ms in-RAM counts & filtering (ZERO server round-trips!)
   const zoneCounts = useMemo(() => {
     let severe = 0;
     let warn = 0;
     for (const m of allMistakes) {
+      if (formatFilter !== 'all' && mistakeFormatBucket(m) !== formatFilter) continue;
       if (nickFilter && m.hero_name.toLowerCase() !== nickFilter.toLowerCase()) continue;
       if (onlyUnreviewed && m.reviewed) continue;
       if (onlyStarred && !m.starred) continue;
@@ -575,11 +648,12 @@ export const BulochkaVychitkaPanel: React.FC<BulochkaVychitkaPanelProps> = ({
       else if (m.worst_zone === '10-20%') warn += 1;
     }
     return { all: severe + warn, severe, warn };
-  }, [allMistakes, nickFilter, onlyUnreviewed, onlyStarred, streetFilter, topicFilter]);
+  }, [allMistakes, formatFilter, nickFilter, onlyUnreviewed, onlyStarred, streetFilter, topicFilter]);
 
   const streetCounts = useMemo(() => {
     const counts = { total: 0, preflop: 0, flop: 0, turn: 0, river: 0 };
     for (const m of allMistakes) {
+      if (formatFilter !== 'all' && mistakeFormatBucket(m) !== formatFilter) continue;
       if (nickFilter && m.hero_name.toLowerCase() !== nickFilter.toLowerCase()) continue;
       if (zoneFilter !== 'all' && m.worst_zone !== zoneFilter) continue;
       if (onlyUnreviewed && m.reviewed) continue;
@@ -592,12 +666,13 @@ export const BulochkaVychitkaPanel: React.FC<BulochkaVychitkaPanelProps> = ({
       else if (m.primary_street === 'river') counts.river += 1;
     }
     return counts;
-  }, [allMistakes, nickFilter, zoneFilter, onlyUnreviewed, onlyStarred, topicFilter]);
+  }, [allMistakes, formatFilter, nickFilter, zoneFilter, onlyUnreviewed, onlyStarred, topicFilter]);
 
   const topicStats = useMemo(() => {
     const counts = new Map<string, number>();
     let total = 0;
     for (const m of allMistakes) {
+      if (formatFilter !== 'all' && mistakeFormatBucket(m) !== formatFilter) continue;
       if (nickFilter && m.hero_name.toLowerCase() !== nickFilter.toLowerCase()) continue;
       if (zoneFilter !== 'all' && m.worst_zone !== zoneFilter) continue;
       if (streetFilter && m.primary_street !== streetFilter) continue;
@@ -614,12 +689,13 @@ export const BulochkaVychitkaPanel: React.FC<BulochkaVychitkaPanelProps> = ({
     const preflop = allTopics.filter((t) => PREFLOP_TOPICS.has(t.topic));
     const postflop = allTopics.filter((t) => !PREFLOP_TOPICS.has(t.topic));
     return { total, allTopics, preflop, postflop };
-  }, [allMistakes, nickFilter, zoneFilter, streetFilter, onlyUnreviewed, onlyStarred]);
+  }, [allMistakes, formatFilter, nickFilter, zoneFilter, streetFilter, onlyUnreviewed, onlyStarred]);
 
   const statusCounts = useMemo(() => {
     let unreviewed = 0;
     let starred = 0;
     for (const m of allMistakes) {
+      if (formatFilter !== 'all' && mistakeFormatBucket(m) !== formatFilter) continue;
       if (nickFilter && m.hero_name.toLowerCase() !== nickFilter.toLowerCase()) continue;
       if (zoneFilter !== 'all' && m.worst_zone !== zoneFilter) continue;
       if (streetFilter && m.primary_street !== streetFilter) continue;
@@ -628,16 +704,37 @@ export const BulochkaVychitkaPanel: React.FC<BulochkaVychitkaPanelProps> = ({
       if (m.starred) starred += 1;
     }
     return { unreviewed, starred };
-  }, [allMistakes, nickFilter, zoneFilter, streetFilter, topicFilter]);
+  }, [allMistakes, formatFilter, nickFilter, zoneFilter, streetFilter, topicFilter]);
 
   const filteredMistakes = useMemo(() => {
+    const sq = mistakeSearch.trim().toLowerCase();
     const list = allMistakes.filter((m) => {
+      if (formatFilter !== 'all' && mistakeFormatBucket(m) !== formatFilter) return false;
       if (nickFilter && m.hero_name.toLowerCase() !== nickFilter.toLowerCase()) return false;
       if (zoneFilter !== 'all' && m.worst_zone !== zoneFilter) return false;
       if (streetFilter && m.primary_street !== streetFilter) return false;
       if (topicFilter && m.primary_topic !== topicFilter) return false;
       if (onlyUnreviewed && m.reviewed) return false;
       if (onlyStarred && !m.starred) return false;
+      if (sq) {
+        const uidStr = String(m.hand_uid);
+        const hay = [
+          `#${uidStr}`,
+          uidStr,
+          m.hero_name,
+          m.position,
+          m.primary_street,
+          m.primary_topic,
+          m.hero_action,
+          m.tournament_label ?? '',
+          m.stakes ?? '',
+          ...(m.hole_cards ?? []),
+          ...(m.board_cards ?? []),
+        ]
+          .join(' ')
+          .toLowerCase();
+        if (!hay.includes(sq)) return false;
+      }
       return true;
     });
     list.sort((a, b) => {
@@ -668,7 +765,7 @@ export const BulochkaVychitkaPanel: React.FC<BulochkaVychitkaPanelProps> = ({
       return b.timestamp_utc - a.timestamp_utc;
     });
     return list;
-  }, [allMistakes, nickFilter, zoneFilter, streetFilter, topicFilter, onlyUnreviewed, onlyStarred, sortMode]);
+  }, [allMistakes, formatFilter, nickFilter, zoneFilter, streetFilter, topicFilter, onlyUnreviewed, onlyStarred, mistakeSearch, sortMode]);
 
   const visibleMistakes = useMemo(
     () => filteredMistakes.slice(0, visibleLimit),
@@ -682,20 +779,24 @@ export const BulochkaVychitkaPanel: React.FC<BulochkaVychitkaPanelProps> = ({
   );
 
   const hasAnyActiveFilter =
+    formatFilter !== 'all' ||
     Boolean(nickFilter) ||
     zoneFilter !== 'all' ||
     Boolean(streetFilter) ||
     Boolean(topicFilter) ||
     onlyUnreviewed ||
-    onlyStarred;
+    onlyStarred ||
+    Boolean(mistakeSearch.trim());
 
   const resetAllMistakeFilters = () => {
+    setFormatFilter('all');
     setNickFilter('');
     setZoneFilter('all');
     setStreetFilter('');
     setTopicFilter('');
     setOnlyUnreviewed(false);
     setOnlyStarred(false);
+    setMistakeSearch('');
   };
 
   // Aggregated upload state (scales cleanly from 1 to 500+ uploads!)
@@ -824,12 +925,20 @@ export const BulochkaVychitkaPanel: React.FC<BulochkaVychitkaPanelProps> = ({
     setLoadingHand(true);
     const handPromise = selectedMistake.cabinet_hand_id
       ? api.bulochkaCabinetHand(selectedMistake.cabinet_hand_id, ac.signal)
-      : api.getHand(selectedMistake.hand_uid, selectedMistake.hero_player_id || heroPid, ac.signal);
+      : api.getHand(
+          selectedMistake.hand_uid,
+          selectedMistake.hero_player_id || heroPid,
+          ac.signal,
+          scopedAliasId ?? null
+        );
     handPromise
       .then((h) => {
         if (ac.signal.aborted) return;
         setSelectedHand(h);
-        const stepMap = buildHeroDecisionStepMap(h);
+        const stepMap = buildHeroDecisionStepMap(
+          h,
+          resolveEvalSeat(h, selectedMistake.hero_name, null)
+        );
         const targetIdx =
           selectedMistake.hero_dec_index < stepMap.length
             ? stepMap[selectedMistake.hero_dec_index]
@@ -847,8 +956,10 @@ export const BulochkaVychitkaPanel: React.FC<BulochkaVychitkaPanelProps> = ({
     selectedMistake?.cabinet_hand_id,
     selectedMistake?.hand_uid,
     selectedMistake?.hero_player_id,
+    selectedMistake?.hero_name,
     selectedMistake?.hero_dec_index,
     heroPid,
+    scopedAliasId,
   ]);
 
   const handleStartUpload = async () => {
@@ -878,6 +989,8 @@ export const BulochkaVychitkaPanel: React.FC<BulochkaVychitkaPanelProps> = ({
       onBulochkaChanged();
     } catch (err: unknown) {
       onNotify('bad', err instanceof Error ? err.message : tr('Не удалось отправить раздачи', 'Upload failed'));
+      void loadUploads();
+      void loadPreview();
     } finally {
       setUploading(false);
     }
@@ -1036,20 +1149,20 @@ export const BulochkaVychitkaPanel: React.FC<BulochkaVychitkaPanelProps> = ({
                   <Sparkles size={11} />
                   Bulochka.gg · {tr('Вычитка', 'Vychitka')}
                 </span>
-                <span className="pd-badge">{tr('Турнирный NL Hold’em', 'Tournament NL Hold’em')}</span>
+                <span className="pd-badge">{tr("NL Hold'em (MTT и кеш 2–6max)", "NL Hold'em (MTT & Cash 2–6max)")}</span>
               </div>
 
               <h2 style={{ margin: 0, fontSize: 19, lineHeight: 1.25 }}>
                 {tr(
-                  'Найдите самые дорогие ошибки в своей MTT-базе за минуты',
-                  'Find the biggest leaks in your MTT database in minutes'
+                  'Найдите самые дорогие ошибки в своей базе за минуты',
+                  'Find the biggest leaks in your database in minutes'
                 )}
               </h2>
 
               <p className="dim" style={{ margin: 0, fontSize: 13, lineHeight: 1.5 }}>
                 {tr(
-                  'Анализ турнирных раздач по 16 темам: вероятности 3 моделей, реплеер и разбор с Булочкой.',
-                  'Tournament leak analysis across 16 spots: 3-model probabilities, replayer, and Bulochka review.'
+                  'Анализ NLH-раздач (MTT и без-анте кеш 2–6max) по 16 темам: вероятности моделей, реплеер и разбор с Булочкой.',
+                  'NLH leak analysis (MTT & no-ante Cash 2–6max) across 16 spots: model probabilities, replayer, and Bulochka review.'
                 )}
               </p>
 
@@ -1180,15 +1293,30 @@ export const BulochkaVychitkaPanel: React.FC<BulochkaVychitkaPanelProps> = ({
               </button>
             </div>
 
-            <b style={{ fontSize: 13 }}>
-              {hasPendingSpot
+            {(() => {
+              const hdrText = hasPendingSpot
                 ? `${tr('Спот из попапа:', 'Popup spot:')} ${pendingSpotLabel || `${pendingHandUids?.length ?? 0} ${tr('рук', 'hands')}`}`
                 : mistakeScope === 'cabinet'
                   ? cabinetState?.label
                     ? `${tr('Кабинет', 'Cabinet')}: ${cabinetState.label}`
                     : tr('Кабинет bulochka.gg', 'Bulochka.gg Cabinet')
-                  : subjectLabel}
-            </b>
+                  : subjectLabel;
+              return (
+                <b
+                  title={hdrText}
+                  style={{
+                    fontSize: 13,
+                    maxWidth: 300,
+                    overflow: 'hidden',
+                    textOverflow: 'ellipsis',
+                    whiteSpace: 'nowrap',
+                    display: 'inline-block',
+                  }}
+                >
+                  {hdrText}
+                </b>
+              );
+            })()}
             {!hasPendingSpot && subject.kind === 'alias' ? (
               <span className="pd-badge gold" style={{ fontSize: 10.5 }}>
                 {tr('Алиас', 'Alias')}
@@ -1216,12 +1344,12 @@ export const BulochkaVychitkaPanel: React.FC<BulochkaVychitkaPanelProps> = ({
                 {tr('Синхронизируем кабинет bulochka.gg (школьные и прошлые разборы)…', 'Syncing bulochka.gg cabinet (school & prior analyses)…')}
               </span>
             ) : previewLoading ? (
-              tr('Считаем новые MTT NLH раздачи в базе…', 'Scanning eligible MTT NLH hands…')
+              tr('Считаем новые NLH-раздачи в базе…', 'Scanning eligible NLH hands…')
             ) : preview?.warning ? (
               <span style={{ color: 'var(--warn)' }}>{preview.warning}</span>
             ) : preview ? (
               <>
-                {tr('Новых MTT NLH:', 'New MTT NLH:')}{' '}
+                {tr('Новых NLH:', 'New NLH:')}{' '}
                 <b style={{ color: 'var(--text)' }}>{fmtInt(preview.new_to_send)}</b>
                 {preview.known_cards_pct != null && preview.known_cards_pct < 50 ? (
                   <span
@@ -1271,7 +1399,14 @@ export const BulochkaVychitkaPanel: React.FC<BulochkaVychitkaPanelProps> = ({
                   </span>
                 ) : null}
                 {preview.skipped_non_mtt_or_plo > 0 ? (
-                  <> · {tr('Кэш/PLO', 'Cash/PLO')}: {fmtInt(preview.skipped_non_mtt_or_plo)}</>
+                  <span
+                    title={tr(
+                      'Раздачи вне формата Вычитки: кеш с анте, 7–9max, страддлы, PLO',
+                      'Hands outside supported formats: Cash w/ ante, 7–9max, straddles, PLO'
+                    )}
+                  >
+                    {' '}· {tr('неподх.', 'unsupported')}: {fmtInt(preview.skipped_non_mtt_or_plo)}
+                  </span>
                 ) : null}
               </>
             ) : cabinetState && cabinetState.total_hands > 0 ? (
@@ -1649,7 +1784,34 @@ export const BulochkaVychitkaPanel: React.FC<BulochkaVychitkaPanelProps> = ({
             onChange={(val) => setStreetFilter(val)}
           />
 
-          {/* 2b. Hero nickname filter when cabinet contains multiple nicks */}
+          {/* 2b. Conditional format filter (hidden on pure-MTT views!) */}
+          {formatCounts.hasCashOrSpin ? (
+            <PdSelect
+              size="sm"
+              ariaLabel={tr('Фильтр по формату', 'Format filter')}
+              value={formatFilter}
+              testId="vy-format-filter"
+              style={{ minWidth: 138 }}
+              options={[
+                { value: 'all', label: `${tr('Все форматы', 'All formats')} (${fmtInt(formatCounts.total)})` },
+                ...(formatCounts.mtt > 0
+                  ? [{ value: 'mtt', label: `MTT (${fmtInt(formatCounts.mtt)})` }]
+                  : []),
+                ...(formatCounts.cash > 0
+                  ? [{ value: 'cash', label: `${tr('Кэш 3–6max', 'Cash 3–6max')} (${fmtInt(formatCounts.cash)})` }]
+                  : []),
+                ...(formatCounts.cash_hu > 0
+                  ? [{ value: 'cash_hu', label: `${tr('Кэш HU', 'Cash HU')} (${fmtInt(formatCounts.cash_hu)})` }]
+                  : []),
+                ...(formatCounts.spin > 0
+                  ? [{ value: 'spin', label: `${tr('Спины', 'Spin')} (${fmtInt(formatCounts.spin)})` }]
+                  : []),
+              ]}
+              onChange={(val) => setFormatFilter(val as VychitkaFormatFilter)}
+            />
+          ) : null}
+
+          {/* 2c. Hero nickname filter when cabinet contains multiple nicks */}
           {mistakeScope === 'cabinet' && nickOptions.length >= 2 ? (
             <PdSelect
               size="sm"
@@ -1657,7 +1819,7 @@ export const BulochkaVychitkaPanel: React.FC<BulochkaVychitkaPanelProps> = ({
               value={nickFilter}
               style={{ minWidth: 126 }}
               options={[
-                { value: '', label: `${tr('Все ники', 'All nicks')} (${fmtInt(allMistakes.length)})` },
+                { value: '', label: `${tr('Все ники', 'All nicks')} (${fmtInt(formatFilteredTotal)})` },
                 ...nickOptions.map((n) => ({
                   value: n.nick,
                   label: `${n.nick} (${fmtInt(n.count)})`,
@@ -1809,6 +1971,18 @@ export const BulochkaVychitkaPanel: React.FC<BulochkaVychitkaPanelProps> = ({
               : tr('Избр.', 'Starred')}
           </button>
 
+          <div style={{ position: 'relative', width: 175, display: 'inline-flex', alignItems: 'center' }}>
+            <Search size={12} style={{ position: 'absolute', left: 8, color: 'var(--faint)', pointerEvents: 'none' }} />
+            <input
+              className="pd-input xs"
+              data-testid="vy-mistake-search"
+              style={{ width: '100%', paddingLeft: 24, height: 27 }}
+              value={mistakeSearch}
+              onChange={(e) => setMistakeSearch(e.target.value)}
+              placeholder={tr('Поиск (#ID, карты, ник…)', 'Search (#ID, cards, nick…)')}
+            />
+          </div>
+
           {hasAnyActiveFilter ? (
             <button
               type="button"
@@ -1844,6 +2018,33 @@ export const BulochkaVychitkaPanel: React.FC<BulochkaVychitkaPanelProps> = ({
           <span className="faint num" style={{ fontSize: 12, whiteSpace: 'nowrap' }}>
             {tr('Найдено:', 'Found:')} <b style={{ color: 'var(--text)' }}>{fmtInt(filteredMistakes.length)}</b>
           </span>
+          {onOpenExport ? (
+            <button
+              type="button"
+              className="pd-btn sm"
+              data-testid="vychitka-export-btn"
+              disabled={filteredMistakes.length === 0}
+              onClick={() =>
+                onOpenExport({
+                  mode: 'vychitka',
+                  scope: mistakeScope,
+                  zone: zoneFilter,
+                  street: streetFilter,
+                  topic: topicFilter,
+                  heroNick: mistakeScope === 'cabinet' ? nickFilter : '',
+                  onlyUnreviewed,
+                  onlyStarred,
+                })
+              }
+              title={tr(
+                'Экспортировать раздачи с текущими фильтрами Вычитки (.txt / .zip)',
+                'Export mistakes matching active Vychitka filters (.txt / .zip)'
+              )}
+            >
+              <Download size={12} />
+              {tr('Экспорт', 'Export')}
+            </button>
+          ) : null}
         </div>
       </div>
 
@@ -1914,8 +2115,8 @@ export const BulochkaVychitkaPanel: React.FC<BulochkaVychitkaPanelProps> = ({
                             'Only decisions below 20% model probability appear here. Valid OK hands and single /evaluate reviews live in "Study · Spots".'
                           )
                         : tr(
-                            'Нажмите «Проверить раздачи» сверху, чтобы отправить новые MTT NLH руки текущего игрока на bulochka.gg.',
-                            'Click "Analyze hands" above to scan new MTT NLH hands for the active player on bulochka.gg.'
+                            'Нажмите «Проверить раздачи» сверху, чтобы отправить новые NLH-руки (MTT или без-анте кеш 2–6max) текущего игрока на bulochka.gg.',
+                            'Click "Analyze hands" above to scan new NLH hands (MTT or no-ante Cash 2–6max) for the active player on bulochka.gg.'
                           )}
                 </span>
                 <div style={{ display: 'flex', justifyContent: 'center', gap: 8, marginTop: 4, flexWrap: 'wrap' }}>
@@ -1963,7 +2164,7 @@ export const BulochkaVychitkaPanel: React.FC<BulochkaVychitkaPanelProps> = ({
                     <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
                       <div style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
                         <CardRow cards={m.hole_cards} width={20} flat tight emptyPlaceholder />
-                        <span className="pd-badge" style={{ fontSize: 10 }}>{m.position || '—'}</span>
+                        <span className="pd-badge" style={{ fontSize: 10 }}>{formatPositionLabel(m.position) || '—'}</span>
                         {m.primary_topic ? (
                           <span className="pd-badge" style={{ fontSize: 10 }}>{m.primary_topic}</span>
                         ) : null}
@@ -1978,7 +2179,15 @@ export const BulochkaVychitkaPanel: React.FC<BulochkaVychitkaPanelProps> = ({
                         <span className="faint">{bulochkaStreetLabel(m.primary_street, lang)}:</span>{' '}
                         <b>{bulochkaActionLabel(m.hero_action, lang)}</b>
                         <span className="faint"> → </span>
-                        <b style={{ color: 'var(--accent)' }}>{bulochkaActionLabel(m.models_consensus, lang)}</b>
+                        <b style={{ color: 'var(--accent)' }}>
+                          {
+                            bulochkaConsensusDisplay(
+                              findDecisionForCard(m.eval, m.hero_dec_index, m.primary_street),
+                              m.models_consensus,
+                              lang
+                            ).label
+                          }
+                        </b>
                       </span>
                       <span
                         className="num"
@@ -2001,16 +2210,31 @@ export const BulochkaVychitkaPanel: React.FC<BulochkaVychitkaPanelProps> = ({
                         {mistakeScope === 'cabinet' && nickOptions.length >= 2 && m.hero_name ? (
                           <span>{m.hero_name}</span>
                         ) : null}
-                        {m.format ? (
+                        {m.format ? (() => {
+                          const bucket = mistakeFormatBucket(m);
+                          const isCashCard = bucket === 'cash' || bucket === 'cash_hu';
+                          const baseBadge = formatBadgeShort(m.format, lang);
+                          const stakes = (m.stakes || m.eval?.stakes || '').trim();
+                          const tagText = isCashCard && stakes ? `${baseBadge} ${stakes}` : baseBadge;
+                          return (
+                            <span
+                              className="vy-fmt-tag"
+                              data-felt={isCashCard ? 'cash' : feltVariantForFormat(m.format)}
+                              title={m.tournament_label || tagText}
+                            >
+                              {tagText}
+                            </span>
+                          );
+                        })() : null}
+                        {dateShort ? <span className="num">{dateShort}</span> : null}
+                        {m.has_ask ? (
                           <span
-                            className="vy-fmt-tag"
-                            data-felt={feltVariantForFormat(m.format)}
-                            title={m.tournament_label || formatBadgeShort(m.format, lang)}
+                            className="bul-has-ask-pill"
+                            title={tr('Есть ответ Булочки', 'Has Bulochka answer')}
                           >
-                            {formatBadgeShort(m.format, lang)}
+                            <MessageSquare size={10} />
                           </span>
                         ) : null}
-                        {dateShort ? <span className="num">{dateShort}</span> : null}
                         {m.starred ? <span style={{ color: 'var(--accent)' }}>★</span> : null}
                         {m.reviewed ? <span style={{ color: 'var(--hero)' }}>✓</span> : null}
                       </span>
@@ -2063,8 +2287,10 @@ export const BulochkaVychitkaPanel: React.FC<BulochkaVychitkaPanelProps> = ({
             {selectedHand ? (
               <BulochkaHandPanel
                 hand={selectedHand}
+                dbPath={stableDb || dbKey || null}
                 cabinetHandId={selectedMistake?.cabinet_hand_id ?? null}
                 targetPlayerId={selectedMistake?.hero_player_id || heroPid}
+                aliasId={scopedAliasId ?? null}
                 currentStepIdx={stepIdx}
                 onSelectStep={setStepIdx}
                 bulochkaStatus={bulochkaStatus}
@@ -2205,8 +2431,13 @@ export const BulochkaVychitkaPanel: React.FC<BulochkaVychitkaPanelProps> = ({
                   extraLeft={
                     <>
                       <span>
-                        {tr('Подходят MTT NLH:', 'Eligible MTT NLH:')}{' '}
+                        {tr('Подходят NLH:', 'Eligible NLH:')}{' '}
                         <b>{fmtInt(confirmPreview.eligible_mtt_nlh)}</b>
+                        {(confirmPreview.eligible_cash_hands ?? 0) > 0 ? (
+                          <span className="faint" style={{ marginLeft: 4 }}>
+                            ({`MTT: ${fmtInt(confirmPreview.eligible_mtt_hands ?? 0)} · ${tr('Кэш', 'Cash')}: ${fmtInt(confirmPreview.eligible_cash_hands ?? 0)}`})
+                          </span>
+                        ) : null}
                       </span>
                       <span>
                         {tr('Уже проверялись:', 'Already sent:')}{' '}

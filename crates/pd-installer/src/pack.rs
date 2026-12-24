@@ -190,13 +190,32 @@ fn audit_whitelist(entries: &[(String, PathBuf)]) -> Result<(), String> {
     Ok(())
 }
 
-fn collect_clean_app_files(root: &Path, uninstaller: Option<&Path>) -> Vec<(String, PathBuf)> {
+// pd-pack itself is built with GNU even when the launcher is built with MSVC.
+// The default must keep the dynamic loader for GNU and legacy installers.
+enum WebView2Loader {
+    Dll,
+    Static,
+}
+
+fn desktop_binaries(dist: &Path, loader: WebView2Loader) -> Vec<(String, PathBuf)> {
+    let mut names = vec!["Bulochka-h5.exe"];
+    if matches!(loader, WebView2Loader::Dll) {
+        names.push("WebView2Loader.dll");
+    }
+    names.push("pokerdesk.dll");
+    names
+        .into_iter()
+        .map(|name| (name.to_owned(), dist.join(name)))
+        .collect()
+}
+
+fn collect_clean_app_files(
+    root: &Path,
+    uninstaller: Option<&Path>,
+    loader: WebView2Loader,
+) -> Vec<(String, PathBuf)> {
     let dist = root.join("dist");
-    let mut files: Vec<(String, PathBuf)> = vec![
-        ("Bulochka-h5.exe".to_string(), dist.join("Bulochka-h5.exe")),
-        ("WebView2Loader.dll".to_string(), dist.join("WebView2Loader.dll")),
-        ("pokerdesk.dll".to_string(), dist.join("pokerdesk.dll")),
-    ];
+    let mut files = desktop_binaries(&dist, loader);
     if let Some(uninst) = uninstaller {
         files.push(("Uninstall Bulochka-h5.exe".to_string(), uninst.to_path_buf()));
     }
@@ -362,7 +381,7 @@ fn generate_app_files_wxs(files: &[(String, PathBuf)], wxs_out: &Path) {
     write_dir_tree_xml(&mut xml, &dir_tree, 6);
     xml.push_str("    </DirectoryRef>\n\n    <ComponentGroup Id=\"AppPayloadFiles\">\n");
 
-    for (idx, (rel, _)) in files.iter().enumerate() {
+    for (rel, _) in files.iter() {
         if rel == "Bulochka-h5.exe" {
             continue;
         }
@@ -370,8 +389,8 @@ fn generate_app_files_wxs(files: &[(String, PathBuf)], wxs_out: &Path) {
             Some((dir_rel, _)) => msi_id("Dir", dir_rel),
             None => "INSTALLFOLDER".to_string(),
         };
-        let comp_id = msi_id(&format!("Comp_{idx:02}"), rel);
-        let file_id = msi_id(&format!("File_{idx:02}"), rel);
+        let comp_id = msi_id("Comp", rel);
+        let file_id = msi_id("File", rel);
         let guid = deterministic_msi_guid(rel);
         let win_rel = xml_escape(&rel.replace('/', "\\"));
         let companion_attr = if rel == "WebView2Loader.dll" {
@@ -420,8 +439,14 @@ fn generate_app_files_wxs(files: &[(String, PathBuf)], wxs_out: &Path) {
     });
 }
 
-fn run_msi_stage(root: &Path, stage_dir: &Path, ico_out: &Path, wxs_out: &Path) {
-    let files = collect_clean_app_files(root, None);
+fn run_msi_stage(
+    root: &Path,
+    stage_dir: &Path,
+    ico_out: &Path,
+    wxs_out: &Path,
+    loader: WebView2Loader,
+) {
+    let files = collect_clean_app_files(root, None, loader);
     if stage_dir.exists() {
         fs::remove_dir_all(stage_dir).expect("remove existing msi_stage directory");
     }
@@ -459,24 +484,31 @@ fn run_msi_stage(root: &Path, stage_dir: &Path, ico_out: &Path, wxs_out: &Path) 
 }
 
 fn main() {
+    const MSI_USAGE: &str =
+        "pd-pack --msi-stage <workspace_root> <stage_dir> <ico_out> <wxs_out> [--static-webview2]";
     let args: Vec<String> = env::args().collect();
     if args.get(1).map(String::as_str) == Some("--msi-stage") {
-        if args.len() != 6 {
-            eprintln!("Usage: pd-pack --msi-stage <workspace_root> <stage_dir> <ico_out> <wxs_out>");
-            std::process::exit(2);
-        }
+        let loader = match args.len() {
+            6 => WebView2Loader::Dll,
+            7 if args[6] == "--static-webview2" => WebView2Loader::Static,
+            _ => {
+                eprintln!("Usage: {MSI_USAGE}");
+                std::process::exit(2);
+            }
+        };
         run_msi_stage(
             Path::new(&args[2]),
             Path::new(&args[3]),
             Path::new(&args[4]),
             Path::new(&args[5]),
+            loader,
         );
         return;
     }
 
     if args.len() < 4 {
         eprintln!(
-            "Usage:\n  pd-pack --msi-stage <workspace_root> <stage_dir> <ico_out> <wxs_out>\n  pd-pack <workspace_root> <uninstaller_exe> <output_payload.pdpk.zst> [zstd_level]"
+            "Usage:\n  {MSI_USAGE}\n  pd-pack <workspace_root> <uninstaller_exe> <output_payload.pdpk.zst> [zstd_level]"
         );
         std::process::exit(2);
     }
@@ -489,7 +521,7 @@ fn main() {
         .and_then(|s| s.parse().ok())
         .unwrap_or(19);
 
-    let files = collect_clean_app_files(&root, Some(&uninstaller));
+    let files = collect_clean_app_files(&root, Some(&uninstaller), WebView2Loader::Dll);
 
     let (raw_bytes, compressed_bytes) =
         bundle::pack_files(&files, &output, level).expect("pack_files failed");
@@ -508,6 +540,25 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::scan_bytes_for_leaks;
+
+    #[test]
+    fn launcher_linkage_selects_only_the_required_desktop_binaries() {
+        use super::{desktop_binaries, WebView2Loader};
+        let names = |loader| {
+            desktop_binaries(std::path::Path::new("dist"), loader)
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names(WebView2Loader::Dll),
+            ["Bulochka-h5.exe", "WebView2Loader.dll", "pokerdesk.dll"]
+        );
+        assert_eq!(
+            names(WebView2Loader::Static),
+            ["Bulochka-h5.exe", "pokerdesk.dll"]
+        );
+    }
 
     #[test]
     fn detects_windows_user_path_ascii_and_utf16le() {
@@ -594,6 +645,43 @@ mod tests {
         assert!(xml.contains("<RemoveFile Id=\"RmLegacyUninstaller\" Directory=\"INSTALLFOLDER\" Name=\"Uninstall Hand2Note 5.exe\" On=\"install\" />"));
         assert!(xml.contains("<RemoveFile Id=\"RmLegacyHand2Note5Exe\" Directory=\"INSTALLFOLDER\" Name=\"Hand2Note 5.exe\" On=\"install\" />"));
         assert!(xml.contains("<RemoveFile Id=\"RmLegacyManifest\" Directory=\"INSTALLFOLDER\" Name=\"install_manifest.txt\" On=\"install\" />"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn generate_app_files_wxs_ids_are_order_independent() {
+        let tmp = std::env::temp_dir().join(format!("pd_pack_wxs_order_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let wxs_a = tmp.join("a.wxs");
+        let wxs_b = tmp.join("b.wxs");
+
+        let files_a = vec![
+            ("Bulochka-h5.exe".to_string(), tmp.join("Bulochka-h5.exe")),
+            ("pokerdesk.dll".to_string(), tmp.join("pokerdesk.dll")),
+            ("ui/dist/index.html".to_string(), tmp.join("ui/dist/index.html")),
+        ];
+        let files_b = vec![
+            ("Bulochka-h5.exe".to_string(), tmp.join("Bulochka-h5.exe")),
+            ("ui/dist/assets/chunk-EXTRA.js".to_string(), tmp.join("ui/dist/assets/chunk-EXTRA.js")),
+            ("WebView2Loader.dll".to_string(), tmp.join("WebView2Loader.dll")),
+            ("pokerdesk.dll".to_string(), tmp.join("pokerdesk.dll")),
+            ("ui/dist/index.html".to_string(), tmp.join("ui/dist/index.html")),
+        ];
+
+        super::generate_app_files_wxs(&files_a, &wxs_a);
+        super::generate_app_files_wxs(&files_b, &wxs_b);
+        let xml_a = std::fs::read_to_string(&wxs_a).unwrap();
+        let xml_b = std::fs::read_to_string(&wxs_b).unwrap();
+
+        let line_a = xml_a.lines().find(|l| l.contains("pokerdesk.dll")).unwrap();
+        let line_b = xml_b.lines().find(|l| l.contains("pokerdesk.dll")).unwrap();
+        assert_eq!(line_a, line_b, "Component/File IDs must depend on relative path only, not slice index");
+
+        let idx_a = xml_a.lines().find(|l| l.contains("ui\\dist\\index.html")).unwrap();
+        let idx_b = xml_b.lines().find(|l| l.contains("ui\\dist\\index.html")).unwrap();
+        assert_eq!(idx_a, idx_b);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
