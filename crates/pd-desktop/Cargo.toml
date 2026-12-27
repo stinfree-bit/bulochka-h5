@@ -2,7 +2,10 @@
 
 [package]
 name = "pd-desktop"
+# Private crate version stays fixed across releases (scripts/release.ps1).
+# The launcher, its resources and the DLL use the repository VERSION.
 version = "5.0.55"
+publish = false
 edition = "2024"
 description = "Bulochka-h5 — Native Windows Desktop Application (tao + wry WebView2 + in-process pd-server)"
 build = "build.rs"
@@ -11,18 +14,22 @@ build = "build.rs"
 name = "Bulochka-h5"
 path = "src/main.rs"
 
+# Tao requires the process main thread on macOS. libtest runs each test
+# on a worker, even with --test-threads=1.
+[[test]]
+name = "tao_exit"
+harness = false
+
 [dependencies]
-pd-server = { path = "../pd-server" }
-pd-storage = { path = "../pd-storage" }
 anyhow = "1"
-axum = { version = "0.8", features = ["ws", "multipart"] }
 clap = { version = "4", features = ["derive"] }
-rusqlite = { version = "0.34", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tao = "0.38"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time"] }
 wry = "0.58"
+
+[target.'cfg(not(windows))'.dependencies]
+libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 webview2-com = "0.39.1"
@@ -32,7 +39,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_Graphics_Gdi",
     "Win32_Security",
     "Win32_Storage_FileSystem",
-    "Win32_System_Diagnostics_Debug",
+    "Win32_System_IO",
     "Win32_System_Kernel",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
@@ -45,6 +52,7 @@ opt-level = 3
 lto = "thin"
 codegen-units = 1
 debug = false
+# GNU release profile. The MSVC release and cache jobs explicitly override this to "none".
 strip = "symbols"
 
 [profile.dev]

@@ -16,12 +16,18 @@ export type Room =
   | 'suprema'
   | 'clawpoker'
   | 'partypoker'
+  | 'pppoker'
+  | 'pokerdom'
+  | 'xpoker'
+  | 'vbet'
+  | 'autopilotpoker'
   | 'unknown';
 
 export type GameType = 'nlh' | 'plo4' | 'plo5' | 'plo6' | 'short_deck';
 
 export type GameFormat =
   | 'cash'
+  | 'cash_hu'
   | 'mtt'
   | 'pko'
   | 'mystery_bounty'
@@ -31,14 +37,20 @@ export type GameFormat =
   | 'allin_or_fold'
   | 'satellite'
   | 'flipout'
-  | 'battle_royale';
+  | 'battle_royale'
+  | 'rocket_dash';
+
+export type BattleRoyaleStage = 'rush' | 'flipout' | 'mystery_ft';
+
+export type MysteryBountyPhase = 'pre_bounty' | 'active';
 
 export type Currency = 'chips' | 'usd' | 'eur' | 'gbp' | 'usdt' | 'cny' | 'cad' | 'brl' | 'rub' | 'other';
 
 export type Position =
-  | 'UTG'
-  | 'UTG+1'
-  | 'UTG+2'
+  | 'EP'
+  | 'EP1'
+  | 'EP2'
+  | 'MP'
   | 'LJ'
   | 'HJ'
   | 'CO'
@@ -88,6 +100,10 @@ export interface FilterSpec {
   rooms?: Room[];
   game_types?: GameType[];
   game_formats?: GameFormat[];
+  battle_royale_stages?: BattleRoyaleStage[];
+  min_stage_x?: number | null;
+  max_stage_x?: number | null;
+  mystery_bounty_phase?: MysteryBountyPhase | null;
   min_bb?: number | null;
   max_bb?: number | null;
   min_level?: number | null;
@@ -114,6 +130,7 @@ export interface HealthResponse {
   version: string;
   active_db_path: string | null;
   active_db_hands: number;
+  active_db_uuid?: string | null;
   active_db_snapshot_sig?: string | null;
   uptime_secs: number;
   opening_db_path?: string | null;
@@ -170,10 +187,14 @@ export interface DatabaseInfo {
   max_timestamp_utc: number | null;
   disk_bytes: number;
   bytes_per_hand?: number | null;
+  db_uuid?: string;
   db_snapshot_sig: string;
   game_types?: GameTypeCountDto[];
   game_formats?: GameFormatCountDto[];
   summary_dirty?: boolean;
+  ev_overlay_backfill_pending?: boolean;
+  needs_formats_backfill?: boolean;
+  summary_loading?: boolean;
 }
 
 export interface SizingBucketsConfig {
@@ -250,6 +271,7 @@ export interface CustomStatDto {
 export interface DatabasesResponse {
   active_path: string | null;
   databases: DatabaseInfo[];
+  summaries_refreshing?: boolean;
 }
 
 /* 2. Import, Uploads, Rollback, Compaction & Quarantine */
@@ -303,6 +325,9 @@ export interface ImportReceipt {
   rooms: string[];
   duration_ms: number;
   hands_per_sec: number;
+  files_scanned?: number;
+  warnings?: string[];
+  no_hands_recognised?: string | null;
 }
 
 export interface UploadRecord {
@@ -390,6 +415,9 @@ export interface PlayerDto {
   ev_bb_per_100: number | null;
   mark: string | null;
   note: string | null;
+  stats_unavailable?: boolean;
+  stats_status?: string | null;
+  ev_backfill_pending?: boolean;
 }
 
 export interface PlayersResponse {
@@ -403,15 +431,15 @@ export interface PlayerGraphPointDto {
   hand_index: number;
   timestamp_utc: number;
   net_bb: number;
-  ev_bb: number;
+  ev_bb: number | null;
   sd_bb: number;
   nsd_bb: number;
   net_cash: number;
-  ev_cash: number;
+  ev_cash: number | null;
   sd_cash: number;
   nsd_cash: number;
   net_chips?: number;
-  ev_chips?: number;
+  ev_chips?: number | null;
   sd_chips?: number;
   nsd_chips?: number;
 }
@@ -425,21 +453,21 @@ export interface PlayerGraphResponse {
   currency_symbol: string;
   eval_ms: number;
   net_bb: number;
-  ev_bb: number;
+  ev_bb: number | null;
   sd_bb: number;
   nsd_bb: number;
   rake_bb: number;
   splash_bb?: number;
   fees_bb?: number;
   net_cash: number;
-  ev_cash: number;
+  ev_cash: number | null;
   sd_cash: number;
   nsd_cash: number;
   rake_cash: number;
   splash_cash?: number;
   fees_cash?: number;
   net_chips?: number;
-  ev_chips?: number;
+  ev_chips?: number | null;
   sd_chips?: number;
   nsd_chips?: number;
   bb_per_100: number | null;
@@ -452,6 +480,7 @@ export interface PlayerGraphResponse {
   nsd_chips_per_100?: number | null;
   cev_per_game?: number | null;
   net_chips_per_game?: number | null;
+  ev_backfill_pending?: boolean;
   points: PlayerGraphPointDto[];
 }
 
@@ -467,10 +496,16 @@ export interface AliasMemberDto {
 export interface AliasDto {
   alias_id: number;
   name: string;
+  folder?: string;
   members: AliasMemberDto[];
   matched_members?: number;
   total_hands?: number;
   created_at: number;
+}
+
+export interface AliasListResponse {
+  aliases: AliasDto[];
+  folders?: string[];
 }
 
 export interface AliasImportH2nResponse {
@@ -521,12 +556,18 @@ export interface CohortRule {
 export interface CohortDto {
   cohort_id: number;
   name: string;
+  folder?: string;
   mode: 'explicit' | 'dynamic';
   rule?: CohortRule | null;
   membership_hash: string;
   member_count: number;
-  player_ids: number[];
+  player_ids?: number[];
   created_at: number;
+}
+
+export interface CohortListResponse {
+  cohorts: CohortDto[];
+  folders?: string[];
 }
 
 /* 4. H2N3 Config Scanner & Importer */
@@ -810,6 +851,7 @@ export interface UpsertPopupRequest {
   name?: string | null;
   source?: string | null;
   theme?: Record<string, unknown> | null;
+  h2n_source_popup_ids?: number[];
 }
 
 export interface UpsertPopupResponse {
@@ -829,8 +871,8 @@ export interface EvaluatedCellDto {
   below_min_sample: boolean;
   color: string | null;
   net_bb_total: number;
-  ev_net_bb_total: number;
-  ev_from_node_bb_total: number;
+  ev_net_bb_total: number | null;
+  ev_from_node_bb_total: number | null;
   ev_from_node_bb_per_action: number | null;
   net_from_node_bb_total?: number;
   net_from_node_bb_per_action?: number | null;
@@ -844,6 +886,9 @@ export interface PopupEvaluateResponse {
   eval_ms: number;
   subject_label: string;
   total_hands: number;
+  unique_hands?: number | null;
+  player_hands?: number | null;
+  ev_backfill_pending?: boolean;
   cells: Record<string, EvaluatedCellDto>;
 }
 
@@ -871,8 +916,8 @@ export interface StatSummaryDto {
   display: string;
   no_data: boolean;
   net_bb_total: number;
-  ev_net_bb_total: number;
-  ev_from_node_bb_total: number;
+  ev_net_bb_total: number | null;
+  ev_from_node_bb_total: number | null;
   ev_from_node_bb_per_action: number | null;
   net_from_node_bb_total?: number;
   net_from_node_bb_per_action?: number | null;
@@ -881,6 +926,7 @@ export interface StatSummaryDto {
   won_any_pot: number;
   went_to_sd: number;
   won_at_sd: number;
+  ev_pending?: boolean;
 }
 
 export interface FcrDto {
@@ -921,7 +967,7 @@ export interface SizingBucketDto {
   action_pct?: number | null;
   share_of_street: number | null;
   share_of_opps: number | null;
-  ev_from_node_bb_sum: number;
+  ev_from_node_bb_sum: number | null;
   ev_from_node_bb_mean: number | null;
   net_bb_sum: number;
   mean_size_bp: number | null;
@@ -958,7 +1004,7 @@ export interface MatrixCellDto {
   bet_raise: number;
   allin: number;
   action_pct: number | null;
-  ev_bb_sum: number;
+  ev_bb_sum: number | null;
   ev_bb_mean: number | null;
   action_ev_bb_mean?: number | null;
   miss_ev_bb_mean?: number | null;
@@ -982,7 +1028,7 @@ export interface PostflopCategoryRowDto {
   bet_raise: number;
   allin: number;
   action_pct: number | null;
-  ev_bb_sum: number;
+  ev_bb_sum: number | null;
   ev_bb_mean: number | null;
   action_ev_bb_mean?: number | null;
   miss_ev_bb_mean?: number | null;
@@ -1025,7 +1071,7 @@ export interface DrilldownHandDto {
   action: string;
   sizing_bp: number | null;
   net_bb: number;
-  ev_net_bb: number;
+  ev_net_bb: number | null;
   ev_from_node_bb: number | null;
   is_action: boolean;
   timeline?: HandStripStreetDto[];
@@ -1039,7 +1085,7 @@ export interface PostflopDiagramClassDto {
   is_weak: boolean;
   count: number;
   share_pct: number | null;
-  ev_from_node_bb_sum: number;
+  ev_from_node_bb_sum: number | null;
   ev_from_node_bb_mean: number | null;
   net_bb_sum: number;
   net_bb_mean: number | null;
@@ -1121,9 +1167,11 @@ export interface StatsInspectResponse {
     limit: number;
     offset: number;
     items: DrilldownHandDto[];
+    ev_pending?: boolean;
   };
   expression_formula?: string | null;
   expression_components?: ExpressionComponentDto[];
+  ev_pending?: boolean;
 }
 
 export interface HandPreviewItemDto {
@@ -1139,6 +1187,8 @@ export interface HandPreviewItemDto {
   action?: string | null;
   sizing_bp?: number | null;
   timestamp_utc?: number;
+  target_player_id?: number | null;
+  alias_id?: number | null;
 }
 
 export interface HandBookmarkFolderDto {
@@ -1357,10 +1407,13 @@ export interface StatsPreviewRequest {
 export interface StatsPreviewResponse {
   eval_ms: number;
   stat: StatSummaryDto;
+  is_expression?: boolean;
+  expression_components?: ExpressionComponentDto[];
   action_hands: DrilldownHandDto[];
   miss_hands: DrilldownHandDto[];
   action_total: number;
   miss_total: number;
+  ev_pending?: boolean;
 }
 
 /* 7. Hand Viewer (H2N Plain + Visual Table Replayer + Raw HH) */
@@ -1373,12 +1426,13 @@ export interface HandSeatDto {
   starting_stack: number;
   starting_stack_bb: number;
   bounty: number;
+  knockout?: number;
   hole_cards: string[];
   net: number;
   net_bb: number;
-  ev_net: number;
-  ev_net_bb: number;
-  ev_diff_bb: number;
+  ev_net: number | null;
+  ev_net_bb: number | null;
+  ev_diff_bb: number | null;
   went_to_sd: boolean;
   won_at_sd: boolean;
   won_any_pot: boolean;
@@ -1389,6 +1443,8 @@ export interface HandSeatDto {
     vpip_pct: number | null;
     pfr_pct: number | null;
     game_type?: string | null;
+    stats_unavailable?: boolean;
+    stats_status?: string | null;
   } | null;
 }
 
@@ -1481,12 +1537,13 @@ export interface PlainAllinEvDto {
   player_name: string;
   position?: string;
   net_bb: number;
-  ev_net_bb: number;
-  ev_diff_bb: number;
+  ev_net_bb: number | null;
+  ev_diff_bb: number | null;
 }
 
 export interface HandDetailResponse {
   hand_uid: number;
+  db_uuid?: string | null;
   room_hand_id?: string | null;
   room: Room;
   game_type: GameType;
@@ -1524,6 +1581,7 @@ export interface HandDetailResponse {
     has_allin_equity: boolean;
     has_timings: boolean;
   };
+  allin_ev_unavailable_reason?: string | null;
   boards: string[][];
   board_texture_labels: string[];
   seats: HandSeatDto[];
@@ -1545,6 +1603,7 @@ export interface HandDetailResponse {
   has_raw_text?: boolean;
   raw_text: string | null;
   export_hh?: string;
+  ev_pending?: boolean;
 }
 
 export interface PopupStatPageDto {
@@ -1562,6 +1621,9 @@ export interface PopupStatItemDto {
   page_id: string;
   page_title: string;
   cell_id: string;
+  formula?: string;
+  source_popup_id?: number;
+  source_popup_name?: string;
 }
 
 export interface PopupStatsSearchResponse {
@@ -1570,6 +1632,11 @@ export interface PopupStatsSearchResponse {
   total_stats: number;
   total_matching: number;
   pages: PopupStatPageDto[];
+  stats: PopupStatItemDto[];
+}
+
+export interface GlobalPopupStatsSearchResponse {
+  total_matching: number;
   stats: PopupStatItemDto[];
 }
 
@@ -1596,6 +1663,7 @@ export interface ResearchCompareRequest {
   reference_subject_id?: string | null;
   filter?: FilterSpec | null;
   max_sample_hands?: number;
+  transposed?: boolean;
   save?: boolean;
   folder?: string;
 }
@@ -1606,7 +1674,7 @@ export interface ResearchCompareCellDto {
   opps: number;
   value: number | null;
   display: string;
-  ev_from_node_bb_total: number;
+  ev_from_node_bb_total: number | null;
   ev_from_node_bb_mean: number | null;
   net_bb_total: number;
   net_bb_mean: number | null;
@@ -1644,6 +1712,8 @@ export interface ResearchComparePayloadDto {
 export interface ResearchCompareResponse {
   eval_ms: number;
   saved_run_id: number | null;
+  db_uuid?: string;
+  db_snapshot_sig?: string;
   payload: ResearchComparePayloadDto;
 }
 
@@ -1656,10 +1726,27 @@ export interface ResearchRunSummary {
   params: Record<string, unknown>;
   folder: string;
   created_at: number;
+  db_uuid?: string | null;
+  current_db_uuid?: string | null;
+  db_snapshot_sig?: string | null;
+  is_stale?: boolean;
 }
 
 export interface ResearchRunDetail extends ResearchRunSummary {
   payload: Record<string, unknown>;
+  current_db_snapshot_sig?: string;
+  is_stale?: boolean;
+}
+
+export interface SaveResearchRunRequest {
+  title: string;
+  kind: string;
+  folder?: string;
+  expected_db_uuid?: string | null;
+  params?: Record<string, unknown>;
+  payload?: unknown;
+  pot_report?: PotReportResult;
+  pots_request?: PotsReportRequest;
 }
 
 export interface ResearchPresetDto {
@@ -1698,7 +1785,7 @@ export interface UpsertResearchPresetRequest {
   embed_script_code?: boolean;
 }
 
-export type ResearchFolderScope = 'presets' | 'runs' | 'spots';
+export type ResearchFolderScope = 'presets' | 'runs' | 'spots' | 'aliases' | 'cohorts';
 
 export interface ResearchFoldersResponse {
   scope: ResearchFolderScope;
@@ -1747,7 +1834,8 @@ export type PotBucketDrill =
   | { kind: 'pot_bucket'; min_bb?: number | null; max_bb?: number | null }
   | { kind: 'stas_tag'; tag: StasFilterTag }
   | { kind: 'pot_type_row'; key: string }
-  | { kind: 'hand_strength'; slot: number | null; street: HandStrengthStreet };
+  | { kind: 'hand_strength'; slot: number | null; street: HandStrengthStreet }
+  | { kind: 'battle_royale_stage'; key: string };
 
 export interface PotHandsPageResult {
   eval_ms: number;
@@ -1773,6 +1861,7 @@ export interface PotReportSections {
   by_pot_type: boolean;
   by_stas_filters: boolean;
   by_hand_strength?: boolean;
+  by_br_stage?: boolean;
   top_hands: boolean;
 }
 
@@ -1939,6 +2028,8 @@ export interface MttEntriesSummary {
   continuity_pct: number | null;
   missing_tournament_id_hands: number;
   needs_backfill: boolean;
+  limit_exceeded?: boolean;
+  hand_limit?: number;
   initial_entries: MttEntrySlice;
   reentries: MttEntrySlice;
   all_entries: MttEntrySlice;
@@ -1960,6 +2051,7 @@ export interface PotReportResult {
   by_pot_type: PotBucketRow[];
   by_stas_filters: PotBucketRow[];
   by_hand_strength?: PotBucketRow[];
+  by_br_stage?: PotBucketRow[];
   top_won: PotTopHand[];
   top_lost: PotTopHand[];
   largest_pots: PotTopHand[];
@@ -1992,6 +2084,7 @@ export interface FolderRuntimeStats {
   cards_merged: number;
   files_processed: number;
   last_error: string | null;
+  notice?: string | null;
 }
 
 export interface AutoImportRuntimeDto {
@@ -2035,6 +2128,9 @@ export interface PotsReportResponse {
   eval_ms: number;
   saved_run_id?: number | null;
   saved_preset?: ResearchPresetDto | null;
+  db_uuid?: string;
+  db_snapshot_sig?: string;
+  resolved_subject_hash?: string;
   report: PotReportResult;
   initial_hands?: PotHandsPageResult | null;
 }
@@ -2089,6 +2185,7 @@ export interface AntiFraudRosterItem {
   why?: string;
   reasons: AntiFraudReason[];
   evidence_hand_uids: number[];
+  evidence_note?: string | null;
   mark: string | null;
   note: string | null;
 }
@@ -2096,6 +2193,10 @@ export interface AntiFraudRosterItem {
 export interface AntiFraudRunResponse {
   profile_id: string;
   profile_name: string;
+  effective_rooms?: string[];
+  profile_room_tag?: string | null;
+  profile_sha256?: string;
+  profile_json?: Record<string, unknown> | null;
   run_ms: number;
   evaluated_players: number;
   flagged_for_review: number;
@@ -2108,6 +2209,10 @@ export interface AntiFraudRunResponse {
     sigma_hands: number | null;
   };
   roster: AntiFraudRosterItem[];
+  saved_run_id?: number | null;
+  db_uuid?: string;
+  db_snapshot_sig?: string;
+  roster_truncated_clear?: number;
 }
 
 export interface PortraitCube {
@@ -2151,10 +2256,14 @@ export interface SimilarityPair {
   chi2_stat: number | null;
   chi2_p_value: number | null;
   thinning_null_z: number | null;
-  shared_tables: number;
+  shared_tables: number | null;
   temporal_overlap_pct: number | null;
-  h2h_hands: number;
+  h2h_hands: number | null;
   h2h_net_a_to_b_bb: number | null;
+  h2h_transfer_std_dev_bb?: number | null;
+  h2h_z_score?: number | null;
+  h2h_p_value?: number | null;
+  h2h_constant_transfer?: boolean;
   flags: string[];
 }
 
@@ -2162,6 +2271,9 @@ export interface AntiFraudSimilarityResponse {
   run_ms: number;
   players_compared: number;
   pairs: SimilarityPair[];
+  saved_run_id?: number | null;
+  db_uuid?: string;
+  db_snapshot_sig?: string;
 }
 
 export interface PlayerMarkDto {
@@ -2171,6 +2283,7 @@ export interface PlayerMarkDto {
   mark: string;
   note: string;
   updated_at: number;
+  allow_ci_fallback?: boolean;
 }
 
 /* 10. Native Bulochka.gg Integration (Vychitka, 3-Model V7 Eval, Ask Bulochka) */
@@ -2200,6 +2313,8 @@ export interface BulochkaAskModelDto {
   label: string;
   label_ru: string | null;
   label_en: string | null;
+  model?: string | null;
+  model_label?: string | null;
   credits: number;
   efforts: string[];
 }
@@ -2271,12 +2386,19 @@ export interface BulochkaDecisionDto {
   decision: string | null;
   tournament_type: string | null;
   bounty: boolean | null;
+  agree?: boolean | null;
+  allin_eff?: boolean | null;
   models: BulochkaModelVoteDto[];
 }
 
 export interface BulochkaEvalPayload {
   hand_id: string;
+  hero?: string | null;
   source: 'evaluate' | 'vychitka' | string;
+  model_ver?: number;
+  game_format?: string | null;
+  stakes?: string | null;
+  models_order?: string[];
   size_lo: number[];
   size_hi: number[];
   remote_room?: string | null;
@@ -2319,6 +2441,8 @@ export interface BulochkaHandAskRecord {
 
 export interface HandEligibilityDto {
   is_mtt_nlh: boolean;
+  is_supported_nlh?: boolean;
+  game_format?: string | null;
   has_hero_cards: boolean;
   has_hero_decisions: boolean;
   hero_player_id: number | null;
@@ -2333,6 +2457,7 @@ export interface HandEligibilityDto {
 
 export interface BulochkaHandStateResponse {
   hand_uid: number;
+  db_uuid?: string;
   eligibility: HandEligibilityDto;
   eval: BulochkaEvalPayload | null;
   eval_meta: BulochkaHandEvalMeta | null;
@@ -2364,6 +2489,8 @@ export interface VychitkaPreviewResponse {
   hero_nick: string | null;
   total_scanned: number;
   eligible_mtt_nlh: number;
+  eligible_mtt_hands?: number;
+  eligible_cash_hands?: number;
   already_sent: number;
   already_in_cabinet?: number;
   new_to_send: number;
@@ -2463,7 +2590,10 @@ export interface VychitkaMistakeCardDto {
   pot_bb: number;
   reviewed: boolean;
   starred: boolean;
+  has_ask?: boolean;
   format?: string | null;
+  game_format?: string | null;
+  stakes?: string | null;
   tournament_label?: string | null;
   eval: BulochkaEvalPayload;
 }
@@ -2625,6 +2755,10 @@ export interface StudySetHandItemDto {
   pot_bb: number;
   reviewed: boolean;
   starred: boolean;
+  has_ask?: boolean;
+  format?: string | null;
+  game_format?: string | null;
+  stakes?: string | null;
   eval: BulochkaEvalPayload | null;
 }
 
@@ -2652,7 +2786,8 @@ export interface UpdateStatusDto {
   current_version: string;
   repo: string;
   key_configured: boolean;
-  auto_check_updates: boolean;
+  /** `null` until the user has answered whether to check for updates on startup. */
+  auto_check_updates: boolean | null;
   status: 'not_configured' | 'idle' | 'up_to_date' | 'update_available' | 'error' | string;
   latest_version: string | null;
   published_at: string | null;
@@ -2862,6 +2997,8 @@ export interface SpinAnalyticsReport {
   cev_std_dev: number | null;
   cev_min: number | null;
   cev_max: number | null;
+  five_six_way?: SpinPhaseSplit;
+  four_way?: SpinPhaseSplit;
   three_way: SpinPhaseSplit;
   hu: SpinPhaseSplit;
   financial: SpinFinancialSummary;
@@ -2869,10 +3006,105 @@ export interface SpinAnalyticsReport {
   by_multiplier: SpinMultiplierRow[];
   stack_brackets: SpinStackBracketRow[];
   games: SpinGameRow[];
+  effective_filter?: FilterSpec;
+  saved_run_id?: number | null;
+  db_uuid?: string;
+  db_snapshot_sig?: string;
 }
 
 export interface SpinReportRequest {
   subject: SubjectSpec;
   filter?: FilterSpec | null;
   max_games_listed?: number;
+  save?: boolean;
+  title?: string;
+  folder?: string;
 }
+
+export type ExportSourceMode = 'db' | 'cabinet' | 'hand_uids' | 'pot_report';
+export type ExportTextFormat = 'original' | 'pokerstars';
+export type ExportOutputMode = 'single_txt' | 'zip_by_day' | 'zip_chunks';
+
+export interface ExportHandsFilterRequest {
+  source_mode?: ExportSourceMode;
+  subject?: SubjectSpec | null;
+  filter?: FilterSpec | null;
+  hand_uids?: number[] | null;
+  pot_report_req?: PotsReportRequest | null;
+  pot_drill?: PotBucketDrill | null;
+  expected_db_uuid?: string | null;
+  expected_db_snapshot_sig?: string | null;
+  vychitka_zone?: string | null;
+  vychitka_street?: string | null;
+  vychitka_topic?: string | null;
+  vychitka_hero_nick?: string | null;
+  vychitka_only_unreviewed?: boolean;
+  vychitka_only_starred?: boolean;
+  vychitka_player?: string | null;
+  format?: ExportTextFormat;
+  output_mode?: ExportOutputMode;
+  chunk_size?: number;
+  anonymize?: boolean;
+}
+
+export interface ExportHandsStartRequest extends ExportHandsFilterRequest {
+  output_path: string;
+}
+
+export interface ExportHandsPreviewResponse {
+  matched: number;
+  subject_label: string;
+  source_mode: ExportSourceMode;
+  has_vychitka_evals: boolean;
+  recommended_zip: boolean;
+  browser_download_limit: number;
+  db_uuid?: string | null;
+  db_snapshot_sig?: string | null;
+  warning?: string | null;
+}
+
+export interface ExportJobStatusDto {
+  job_id: string;
+  status: 'running' | 'done' | 'cancelled' | 'error';
+  phase: string;
+  total_matched: number;
+  exported: number;
+  skipped: number;
+  bytes_written: number;
+  files_written: number;
+  output_path: string;
+  elapsed_sec: number;
+  hands_per_sec: number;
+  error?: string | null;
+}
+
+export type ExportModalPreset =
+  | { mode: 'db' }
+  | {
+      mode: 'vychitka';
+      scope: 'cabinet' | 'db';
+      zone: 'all' | '<10%' | '10-20%';
+      street: string;
+      topic: string;
+      heroNick: string;
+      onlyUnreviewed: boolean;
+      onlyStarred: boolean;
+      playerParam?: string;
+    }
+  | {
+      mode: 'spot';
+      label: string;
+      handUids?: number[];
+      fetchHandUids?: () => Promise<number[]>;
+      subject?: SubjectSpec;
+      subjectLabel?: string;
+    }
+  | {
+      mode: 'pot_report';
+      label: string;
+      potReportReq: PotsReportRequest;
+      potDrill?: PotBucketDrill | null;
+      expectedDbUuid?: string | null;
+      subject?: SubjectSpec;
+      subjectLabel?: string;
+    };

@@ -1,5 +1,6 @@
-import type { HandDetailResponse } from '../api/types';
+import type { HandDetailResponse, HandSeatDto } from '../api/types';
 import {
+  battleRoyaleStageForTableMax,
   currencySymbol,
   feltVariantForFormat,
   fmtBuyin,
@@ -8,6 +9,7 @@ import {
   fmtInt,
   formatLabel,
   gameTypeLabel,
+  isCashFormatKey,
   isTournamentFormatKey,
   roomLabel,
 } from './format';
@@ -22,6 +24,35 @@ export function getHandRawSource(hand: HandDetailResponse): string {
   return hand.raw_text && hand.raw_text.trim().length > 0
     ? hand.raw_text
     : (hand.export_hh ?? '');
+}
+
+/** Bounties are money in the buy-in currency, while a tournament hand itself counts in chips. */
+function fmtBounty(hand: HandDetailResponse, amount: number): string {
+  const sym = hand.buyin_currency_symbol
+    ? hand.buyin_currency_symbol
+    : !isTournamentFormatKey(hand.format)
+      ? (hand.currency_symbol ?? '')
+      : '';
+  return `${sym}${amount.toFixed(2)}`;
+}
+
+/** What knocking the player out pays at once: the amount shown next to the stack. */
+export function fmtKnockout(hand: HandDetailResponse, seat: HandSeatDto): string {
+  return fmtBounty(hand, seat.knockout ?? seat.bounty);
+}
+
+/** The whole bounty from the hand history, when it is not the amount that is shown. */
+export function knockoutHint(
+  hand: HandDetailResponse,
+  seat: HandSeatDto,
+  tr: (ru: string, en: string) => string
+): string | undefined {
+  if (seat.knockout == null || seat.knockout === seat.bounty) return undefined;
+  const whole = fmtBounty(hand, seat.bounty);
+  return tr(
+    `Столько платят сразу за нокаут. Полное баунти игрока — ${whole}: вторая половина прибавится к баунти победителя`,
+    `Paid at once for this knockout. The full bounty is ${whole}: the other half is added to the winner's own bounty`
+  );
 }
 
 /** Copies hand raw/exported HH text with normalized CRLF line endings. */
@@ -51,33 +82,65 @@ export async function copyHandRawToClipboard(hand: HandDetailResponse): Promise<
   }
 }
 
-export function formatBadgeShort(format: string | null | undefined, lang: 'ru' | 'en'): string {
+export function formatBadgeShort(
+  format: string | null | undefined,
+  lang: 'ru' | 'en',
+  tableMax?: number | null
+): string {
   const f = (format || '').toLowerCase();
   if (f === 'pko') return 'PKO';
   if (f === 'mystery_bounty' || f === 'mystery') return 'Mystery';
   if (f === 'mtt') return 'Freezeout';
-  if (f === 'battle_royale') return 'Battle Royale';
+  if (f === 'battle_royale') {
+    const st = battleRoyaleStageForTableMax(tableMax);
+    if (st === 'rush') return 'Battle Royale · Rush';
+    if (st === 'mystery_ft') return 'Battle Royale · Mystery FT';
+    if (st === 'flipout') return 'Battle Royale · Flipout';
+    return 'Battle Royale';
+  }
   if (f === 'blast_spin') return 'Spin';
   if (f === 'sng') return 'SNG';
+  if (f === 'rocket_dash') return 'Rocket Dash';
   if (f === 'satellite') return lang === 'en' ? 'Satellite' : 'Сателлит';
   if (f === 'flipout') return 'Flipout';
-  if (f === 'cash' || f === 'snap_zoom' || f === 'allin_or_fold') {
+  if (f === 'cash' || f === 'cash_hu' || f === 'snap_zoom' || f === 'allin_or_fold') {
     return formatLabel(f, lang);
   }
   return format ? formatLabel(format, lang) : '';
 }
 
-export function feltLegendHint(format: string | null | undefined, lang: 'ru' | 'en'): string {
-  const variant = feltVariantForFormat(format);
+export function feltLegendHint(
+  format: string | null | undefined,
+  lang: 'ru' | 'en',
+  tableMax?: number | null
+): string {
   const f = (format || '').toLowerCase();
+  if (f === 'battle_royale') {
+    const st = battleRoyaleStageForTableMax(tableMax);
+    if (st === 'mystery_ft') {
+      return lang === 'en'
+        ? 'Battle Royale · Mystery FT (bounty) · violet felt'
+        : 'Battle Royale · Mystery FT (баунти) · фиолетовое сукно';
+    }
+    if (st === 'rush') {
+      return lang === 'en'
+        ? 'Battle Royale · Rush (no bounty) · emerald felt'
+        : 'Battle Royale · Rush (без баунти) · изумрудное сукно';
+    }
+    if (st === 'flipout') {
+      return lang === 'en'
+        ? 'Battle Royale · Flipout (no bounty) · emerald felt'
+        : 'Battle Royale · Flipout (без баунти) · изумрудное сукно';
+    }
+  }
+  const variant = feltVariantForFormat(format, tableMax);
   if (variant === 'pko') {
-    const name = f === 'battle_royale' ? 'Battle Royale' : 'PKO';
-    return lang === 'en' ? `${name} · burgundy felt` : `${name} · бордовое сукно`;
+    return lang === 'en' ? 'PKO · burgundy felt' : 'PKO · бордовое сукно';
   }
   if (variant === 'mystery') {
     return lang === 'en' ? 'Mystery Bounty · violet felt' : 'Mystery Bounty · фиолетовое сукно';
   }
-  const base = formatBadgeShort(format, lang) || 'Freezeout';
+  const base = formatBadgeShort(format, lang, tableMax) || 'Freezeout';
   return lang === 'en' ? `${base} · emerald felt` : `${base} · изумрудное сукно`;
 }
 
@@ -106,16 +169,22 @@ export function buildHandContextMeta(
   hand: HandDetailResponse,
   lang: 'ru' | 'en'
 ): HandContextMeta {
-  const isTournament = isTournamentFormatKey(hand.format);
-  const feltVariant = feltVariantForFormat(hand.format);
-  const formatBadge = formatBadgeShort(hand.format, lang);
-  const formatTooltip = isTournament ? feltLegendHint(hand.format, lang) : formatBadge;
+  const effFormat =
+    hand.format === 'cash' && hand.seats.length === 2 ? 'cash_hu' : hand.format;
+  const isCash = isCashFormatKey(effFormat);
+  const isTournament = !isCash && isTournamentFormatKey(effFormat);
+  const feltVariant = feltVariantForFormat(effFormat, hand.table_max);
+  const formatBadge = formatBadgeShort(effFormat, lang, hand.table_max);
+  const formatTooltip = isTournament
+    ? feltLegendHint(effFormat, lang, hand.table_max)
+    : formatBadge;
 
   const fmtBlind = (val: number) => {
     if (isTournament) {
       return Number.isInteger(val) ? fmtInt(val, lang) : String(val);
     }
-    const sym = hand.currency_symbol || currencySymbol(hand.currency) || '$';
+    const sym =
+      hand.currency_symbol || currencySymbol(hand.currency) || (hand.currency === 'other' ? '' : '$');
     return `${sym}${Number.isInteger(val) ? val : val.toFixed(2)}`;
   };
   const blindsBase = `${fmtBlind(hand.sb)}/${fmtBlind(hand.bb)}`;
@@ -124,7 +193,7 @@ export function buildHandContextMeta(
       ? `${blindsBase} (${lang === 'en' ? 'ante' : 'анте'} ${fmtBlind(hand.ante)})`
       : blindsBase;
 
-  const buyinFallback = hand.buyin_known
+  const buyinFallback = isTournament && hand.buyin_known
     ? fmtBuyin(
         hand.buyin_cents,
         hand.buyin_currency,
@@ -133,9 +202,10 @@ export function buildHandContextMeta(
         lang
       )
     : '';
-  const buyinExpr = hand.tournament_buyin_raw?.trim() || buyinFallback;
-  const titleTrimmed = hand.tournament_title?.trim() || '';
-  const tidTrimmed = hand.tournament_id?.trim() || '';
+  const buyinExpr = isTournament ? hand.tournament_buyin_raw?.trim() || buyinFallback : '';
+  const titleTrimmed = isTournament ? hand.tournament_title?.trim() || '' : '';
+  const rawTid = isTournament ? hand.tournament_id?.trim() || '' : '';
+  const tidTrimmed = rawTid === '0' ? '' : rawTid;
 
   let primaryTitle = '';
   let buyinSuffix = '';

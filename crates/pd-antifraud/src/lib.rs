@@ -35,9 +35,10 @@ pub use layers::{
     evaluate_player_portrait, evaluate_player_portrait_cancellable,
     evaluate_player_portrait_with_pack_cancellable, extract_profile_values, extract_value,
     load_or_builtin_profile, run_profile, run_profile_cancellable, validate_profile,
-    AntiFraudProfile, AntiFraudRunReport, CompiledProfile, LayerOp, LayerRule, LayerVerdict,
-    LegacyMttThresholds, LegacyProveB, PlayerLayerVerdict, PlayerPortrait, PortraitAxisValue,
-    ProfileAxisMeta, ProfileLayers, RunProfileOptions, ShareSpec, ValueSpec, ValueSpecObj,
+    validate_profile_against_registry, AntiFraudProfile, AntiFraudRunReport, CompiledProfile,
+    LayerOp, LayerRule, LayerVerdict, LegacyMttThresholds, LegacyProveB, PlayerLayerVerdict,
+    PlayerPortrait, PortraitAxisValue, ProfileAxisMeta, ProfileLayers, RunProfileOptions, ShareSpec,
+    ValueSpec, ValueSpecObj,
 };
 pub use research::{
     build_spot_map, build_subjects_compare, build_subjects_compare_cancellable, save_research_run,
@@ -63,6 +64,123 @@ pub use stats_math::{
     chi2_sf, ln_gamma, normal_p_two_sided, round_opt, sample_hypergeometric,
     sample_multivariate_hypergeometric, HonestSummary, SplitMix64,
 };
+
+/// Paginate `Database::list_players` in bounded batches so pools with >1M players never truncate.
+pub(crate) fn list_all_players_paginated(
+    db: &pd_storage::Database,
+    room_filter: Option<pd_model::Room>,
+) -> std::result::Result<Vec<pd_storage::PlayerInfo>, pd_storage::StorageError> {
+    const PAGE: usize = 100_000;
+    let mut out = Vec::new();
+    let mut offset = 0usize;
+    loop {
+        let batch = db.list_players(room_filter, None, PAGE, offset)?;
+        let got = batch.len();
+        out.extend(batch);
+        if got < PAGE {
+            break;
+        }
+        offset = offset.saturating_add(got);
+    }
+    Ok(out)
+}
+
+/// Exact-first, unambiguous-case-insensitive lookup for human player marks within each room.
+pub(crate) struct PlayerMarkLookup {
+    exact: std::collections::HashMap<u8, std::collections::HashMap<String, (String, String)>>,
+    ci: std::collections::HashMap<
+        u8,
+        std::collections::HashMap<String, Option<(String, String, String)>>,
+    >,
+    player_ci_counts: std::collections::HashMap<u8, std::collections::HashMap<String, usize>>,
+}
+
+impl PlayerMarkLookup {
+    /// Build from `list_player_marks` (ordered `updated_at DESC`) plus room candidate players.
+    pub fn from_records_with_players(
+        records: Vec<pd_storage::PlayerMarkRecord>,
+        players: &[pd_storage::PlayerInfo],
+    ) -> Self {
+        use std::collections::{hash_map::Entry, HashMap};
+
+        let mut player_ci_counts: HashMap<u8, HashMap<String, usize>> = HashMap::new();
+        for p in players {
+            if !p.name.is_ascii() {
+                continue;
+            }
+            *player_ci_counts
+                .entry(p.room_id)
+                .or_default()
+                .entry(p.name.to_ascii_lowercase())
+                .or_insert(0) += 1;
+        }
+
+        let mut exact: HashMap<u8, HashMap<String, (String, String)>> = HashMap::new();
+        let mut ci: HashMap<u8, HashMap<String, Option<(String, String, String)>>> =
+            HashMap::new();
+
+        for m in records {
+            // Keep first-seen record per exact name (`list_player_marks` sorts `updated_at DESC`).
+            exact
+                .entry(m.room_id)
+                .or_default()
+                .entry(m.player_name.clone())
+                .or_insert_with(|| (m.mark.clone(), m.note.clone()));
+
+            if m.player_name.is_ascii() {
+                let lower = m.player_name.to_ascii_lowercase();
+                let ci_room = ci.entry(m.room_id).or_default();
+                match ci_room.entry(lower) {
+                    Entry::Vacant(e) => {
+                        e.insert(Some((m.player_name, m.mark, m.note)));
+                    }
+                    Entry::Occupied(mut e) => {
+                        if let Some((ref existing_name, _, _)) = *e.get() {
+                            if existing_name != &m.player_name {
+                                *e.get_mut() = None;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Self {
+            exact,
+            ci,
+            player_ci_counts,
+        }
+    }
+
+    pub fn get(&self, room_id: u8, player_name: &str) -> Option<(&str, &str)> {
+        if let Some((mark, note)) = self
+            .exact
+            .get(&room_id)
+            .and_then(|room_map| room_map.get(player_name))
+        {
+            return Some((mark.as_str(), note.as_str()));
+        }
+        if !player_name.is_ascii() {
+            return None;
+        }
+        let lower = player_name.to_ascii_lowercase();
+        if self
+            .player_ci_counts
+            .get(&room_id)
+            .and_then(|counts| counts.get(&lower))
+            .copied()
+            .unwrap_or(0)
+            > 1
+        {
+            return None;
+        }
+        self.ci
+            .get(&room_id)
+            .and_then(|room_map| room_map.get(&lower))
+            .and_then(|v| v.as_ref())
+            .map(|(_, mark, note)| (mark.as_str(), note.as_str()))
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -779,6 +897,117 @@ mod tests {
     }
 
     #[test]
+    fn v5106_coseat_bitset_pass1_and_pass2_match_full_and_cancel() {
+        let dir = TempDb::new("v5106_coseat_bitset");
+        let mut db = Database::open_or_create(&dir.0).unwrap();
+
+        let base_ts = 1_736_000_000i64;
+        let mut recs = Vec::new();
+        // 21 distinct opponents (plus TargetZero = 22 players >= 16 triggers bitset serial path in Pass 1 & Pass 2).
+        for opp in 1..=21u32 {
+            for k in 0..2i64 {
+                recs.push(mk_hu_hand(
+                    &format!("cs_{opp}_{k}"),
+                    base_ts + ((opp as i64 * 10 + k) * 60),
+                    "TargetZero",
+                    "Ah Kh",
+                    &format!("Opp_{opp:02}"),
+                    "Qs Js",
+                    true,
+                    false,
+                    25_000,
+                    Some(25_000),
+                ));
+            }
+        }
+        db.ingest_hands("coseat_bitset.txt", recs, vec![]).unwrap();
+
+        let target_pid = db
+            .resolve_players_by_exact_name("TargetZero")
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap()
+            .0;
+        let all_pids = db.list_all_player_ids().unwrap();
+        assert_eq!(all_pids.len(), 22);
+
+        let full = detect_coseat(
+            &db,
+            &CoseatConfig {
+                min_shared_hands: 1,
+                min_ratio: 0.0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(full.edges.len(), 21);
+        let mut full_edges = full.edges.clone();
+        full_edges.sort_by_key(|e| (e.player_a_id, e.player_b_id));
+
+        // Pass 1 bitset (>= 16 present focus players)
+        let focus_all = detect_coseat(
+            &db,
+            &CoseatConfig {
+                min_shared_hands: 1,
+                min_ratio: 0.0,
+                focus_player_ids: Some(all_pids),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(focus_all.edges.len(), full_edges.len());
+        let mut focus_edges = focus_all.edges.clone();
+        focus_edges.sort_by_key(|e| (e.player_a_id, e.player_b_id));
+        for (a, b) in focus_edges.iter().zip(full_edges.iter()) {
+            assert_eq!((a.player_a_id, a.player_b_id), (b.player_a_id, b.player_b_id));
+            assert_eq!(a.shared_hands, b.shared_hands);
+            assert_eq!(a.hands_a, b.hands_a);
+            assert_eq!(a.hands_b, b.hands_b);
+            assert!((a.expected_hands - b.expected_hands).abs() < 1e-11);
+        }
+
+        // Pass 2 bitset (>= 16 qualifying opps for target_player_id)
+        let target_res = detect_coseat(
+            &db,
+            &CoseatConfig {
+                min_shared_hands: 1,
+                min_ratio: 0.0,
+                target_player_id: Some(target_pid),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(target_res.edges.len(), 21);
+        let mut target_edges = target_res.edges.clone();
+        target_edges.sort_by_key(|e| (e.player_a_id, e.player_b_id));
+        for (a, b) in target_edges.iter().zip(full_edges.iter()) {
+            assert_eq!((a.player_a_id, a.player_b_id), (b.player_a_id, b.player_b_id));
+            assert_eq!(a.shared_hands, b.shared_hands);
+            assert_eq!(a.hands_a, b.hands_a);
+            assert_eq!(a.hands_b, b.hands_b);
+            assert!((a.expected_hands - b.expected_hands).abs() < 1e-11);
+        }
+
+        // Pre-cancelled hook must abort cleanly with Cancelled
+        let cancelled_err = detect_coseat_cancellable(
+            &db,
+            &CoseatConfig {
+                min_shared_hands: 1,
+                min_ratio: 0.0,
+                target_player_id: Some(target_pid),
+                ..Default::default()
+            },
+            &|| true,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            cancelled_err,
+            crate::AntiFraudError::Stats(pd_stats::StatsError::Cancelled)
+        ));
+    }
+
+    #[test]
     fn spin_blast_profile_entropy_cev_and_preset_compare() {
         let dir = TempDb::new("spin_blast");
         let mut db = Database::open_or_create(&dir.0).unwrap();
@@ -897,7 +1126,7 @@ mod tests {
                         player_name: p2.into(),
                         starting_stack: s2,
                         bounty: 0,
-                        hole_cards: HoleCards::parse_tokens("Qs Js"),
+                        hole_cards: HoleCards::parse_tokens("6s 5s"),
                         is_hero: false,
                         is_sitting_out: false,
                         showed_hand: show,
@@ -1227,6 +1456,7 @@ mod tests {
                 ev_net_bb_total: 0.0,
                 ev_from_node_bb_total: 0.0,
                 ev_from_street_bb_total: [0.0; 4],
+                ev_from_street_computed_mask: 0x0F,
                 net_bb_total: 0.0,
                 net_from_node_bb_total: 0.0,
                 net_currency_total: 0.0,
@@ -1235,6 +1465,8 @@ mod tests {
                 went_to_sd_cases: 0,
                 won_at_sd_cases: 0,
                 lost_at_sd_cases: 0,
+                missing_dep: false,
+                ev_pending: false,
             },
         );
         let share_spec = crate::layers::ValueSpec::Detailed(crate::layers::ValueSpecObj {
@@ -1445,8 +1677,9 @@ mod tests {
                 multiplier_x100: Some(200),
                 hero_name: "HeroSpin".into(),
                 hero_place: Some(3),
-                // GG omits prize line for 3rd unpaid place -> must count as $0 won!
-                hero_prize_cents: None,
+                // `parse_gg_tournament_summary` emits `Some(0)` for untruncated unpaid 3rd place;
+                // `None` means unknown/truncated payout and stays out of ROI denominator per S05.
+                hero_prize_cents: Some(0),
                 started_at_ts: Some(1_750_000_100),
                 updated_at: 0,
             },
@@ -1535,5 +1768,78 @@ mod tests {
         assert_eq!(pool_rep.tournaments_count, 3);
         assert_eq!(pool_rep.cev_per_game, None);
         assert!(!pool_rep.stack_brackets.is_empty());
+
+        // SPN-104: 4-max spin hands populate `four_way` without polluting `three_way`
+        assert_eq!(rep.four_way.hands, 0);
+        assert_eq!(pool_rep.four_way.hands, 0);
+        let h_gg_4max = mk_spin(
+            "SG4001",
+            "GG400",
+            Room::GGPoker,
+            1_750_000_300,
+            vec![
+                seat_p(1, "VillBtn", 500, false, ""),
+                seat_p(2, "VillSb", 500, false, ""),
+                seat_p(3, "VillBb", 500, false, ""),
+                seat_p(4, "HeroSpin", 500, true, "As Ks"),
+            ],
+            vec![
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, bb / 2),
+                RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, bb),
+                raise_ev(4, Street::Preflop, bb * 2),
+                RawEvent::simple(1, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(2, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(3, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(4, Street::Preflop, ActionKind::UncalledReturn, bb),
+                RawEvent::simple(4, Street::Preflop, ActionKind::Collect, (bb * 5) / 2),
+            ],
+            5000,
+            Currency::Usd,
+        );
+        db.ingest_hands("spin_4max_test", vec![h_gg_4max], Vec::new()).unwrap();
+        let rep4 = build_spin_analytics_report_cancellable(
+            &db,
+            &Subject::player(hero_id),
+            "HeroSpin".into(),
+            &QueryFilter::new(),
+            100,
+            &|| false,
+        )
+        .unwrap();
+        assert_eq!(rep4.four_way.hands, 1);
+        assert_eq!(rep4.three_way.hands, 2);
+        assert_eq!(rep4.hu.hands, 1);
+        assert!(
+            rep4.stack_brackets.iter().any(|r| r.table_state == "4max" && r.position == "CO" && r.opps == 1),
+            "expected 4max CO bracket row, got: {:?}",
+            rep4.stack_brackets
+        );
+
+        let mut cohort_pids = vec![hero_id];
+        cohort_pids.extend(8_800_001u64..=8_800_070u64);
+        let rep_large_cohort = build_spin_analytics_report_cancellable(
+            &db,
+            &Subject::Cohort {
+                name: Some("Spin71".into()),
+                player_ids: cohort_pids,
+            },
+            "Spin71".into(),
+            &QueryFilter::new(),
+            100,
+            &|| false,
+        )
+        .unwrap();
+        assert!(
+            rep_large_cohort.is_pool_mode,
+            "Spin cohort > 64 members must switch to bounded pool_mode"
+        );
+        assert_eq!(
+            rep_large_cohort.total_hands,
+            rep4.total_hands,
+            "large spin cohort pool_mode must filter strictly to cohort members ({} vs {})",
+            rep_large_cohort.total_hands,
+            rep4.total_hands
+        );
+        assert_ne!(vill_rep.total_hands, 0);
     }
 }

@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import { api } from '../../api/client';
 import type {
+  AliasDto,
   HandBookmarkFolderDto,
   HandPreviewItemDto,
   OpenHandFn,
@@ -29,6 +30,7 @@ import {
   fmtInt,
   fmtSignedBb,
   formatLabel,
+  formatPositionLabel,
   isTournamentFormatKey,
   roomLabel,
 } from '../../utils/format';
@@ -47,6 +49,7 @@ interface StarredHandsModalProps {
   dbIdentity?: string;
   starredRev: number;
   currentSubject: ActiveSubjectInfo;
+  aliases?: AliasDto[];
   bulochkaConnected?: boolean;
   onOpenHand: OpenHandFn;
   onUpdateStarNote: (handUid: number, note: string) => Promise<void> | void;
@@ -58,7 +61,10 @@ interface StarredHandsModalProps {
   onNotify?: (tone: 'info' | 'good' | 'bad', msg: string) => void;
 }
 
-function toHandPreview(item: StarredHandItemDto): HandPreviewItemDto {
+function toHandPreview(
+  item: StarredHandItemDto,
+  overrideAliasId: number | null
+): HandPreviewItemDto {
   return {
     hand_uid: item.hand_uid,
     room: item.room,
@@ -70,6 +76,8 @@ function toHandPreview(item: StarredHandItemDto): HandPreviewItemDto {
     pot_bb: item.pot_bb,
     net_bb: item.net_bb,
     timestamp_utc: item.timestamp_utc,
+    target_player_id: item.target_player_id ?? null,
+    alias_id: overrideAliasId,
   };
 }
 
@@ -80,6 +88,7 @@ export const StarredHandsModal: React.FC<StarredHandsModalProps> = ({
   dbIdentity,
   starredRev,
   currentSubject,
+  aliases = [],
   bulochkaConnected = false,
   onOpenHand,
   onUpdateStarNote,
@@ -98,6 +107,7 @@ export const StarredHandsModal: React.FC<StarredHandsModalProps> = ({
   const [items, setItems] = useState<StarredHandItemDto[]>([]);
   const [folders, setFolders] = useState<HandBookmarkFolderDto[]>([]);
   const [totalAll, setTotalAll] = useState(0);
+  const [totalScope, setTotalScope] = useState(0);
   const [unfiledCount, setUnfiledCount] = useState(0);
   const [folderScope, setFolderScope] = useState<FolderScope>('all');
   const [staleCount, setStaleCount] = useState(0);
@@ -164,12 +174,39 @@ export const StarredHandsModal: React.FC<StarredHandsModalProps> = ({
 
   const currentPlayerSpec =
     currentSubject.spec.kind === 'player' ? currentSubject.spec : null;
+  const currentAliasSpec =
+    currentSubject.spec.kind === 'alias' ? currentSubject.spec : null;
+  const supportsSubjectFilter = Boolean(currentPlayerSpec || currentAliasSpec);
+
+  const activeAliasObj = useMemo(() => {
+    if (!currentAliasSpec) return null;
+    return aliases.find((a) => a.alias_id === currentAliasSpec.alias_id) ?? null;
+  }, [aliases, currentAliasSpec]);
+
+  const activeAliasMemberIds = useMemo(() => {
+    const s = new Set<number>();
+    if (!activeAliasObj) return s;
+    for (const m of activeAliasObj.members) {
+      if (m.player_id != null && m.player_id > 0) s.add(m.player_id);
+    }
+    return s;
+  }, [activeAliasObj]);
+
+  const activeAliasMemberNames = useMemo(() => {
+    const s = new Set<string>();
+    if (!activeAliasObj) return s;
+    for (const m of activeAliasObj.members) {
+      const nm = (m.player_name || '').trim().toLowerCase();
+      if (nm) s.add(nm);
+    }
+    return s;
+  }, [activeAliasObj]);
 
   useEffect(() => {
-    if (!currentPlayerSpec && onlyCurrentSubject) {
+    if (!supportsSubjectFilter && onlyCurrentSubject) {
       setOnlyCurrentSubject(false);
     }
-  }, [currentPlayerSpec, onlyCurrentSubject]);
+  }, [supportsSubjectFilter, onlyCurrentSubject]);
 
   useEffect(() => {
     if (!open) {
@@ -191,6 +228,7 @@ export const StarredHandsModal: React.FC<StarredHandsModalProps> = ({
         if (ctrl.signal.aborted) return;
         setItems(res.items);
         setFolders(res.folders ?? []);
+        setTotalScope(res.total ?? res.items.length);
         setTotalAll(res.total_all ?? res.total);
         setUnfiledCount(res.unfiled_count ?? 0);
         setStaleCount(res.stale_count ?? 0);
@@ -235,13 +273,20 @@ export const StarredHandsModal: React.FC<StarredHandsModalProps> = ({
     const bareSubjectName = currentSubject.label.replace(/\s*\([^)]*\)\s*$/, '').trim().toLowerCase();
     const fullSubjectLower = currentSubject.label.trim().toLowerCase();
     const list = items.filter((it) => {
-      if (onlyCurrentSubject && currentPlayerSpec) {
-        const pidMatch = it.target_player_id === currentPlayerSpec.player_id;
+      if (onlyCurrentSubject && supportsSubjectFilter) {
         const pLower = it.player_name.trim().toLowerCase();
-        const nameMatch =
-          (Boolean(bareSubjectName) && pLower === bareSubjectName) ||
-          (Boolean(fullSubjectLower) && pLower === fullSubjectLower);
-        if (!pidMatch && !nameMatch) return false;
+        if (currentPlayerSpec) {
+          const pidMatch = it.target_player_id === currentPlayerSpec.player_id;
+          const nameMatch =
+            (Boolean(bareSubjectName) && pLower === bareSubjectName) ||
+            (Boolean(fullSubjectLower) && pLower === fullSubjectLower);
+          if (!pidMatch && !nameMatch) return false;
+        } else if (currentAliasSpec) {
+          const pidMatch =
+            it.target_player_id != null && activeAliasMemberIds.has(it.target_player_id);
+          const nameMatch = Boolean(pLower) && activeAliasMemberNames.has(pLower);
+          if (!pidMatch && !nameMatch) return false;
+        }
       }
       if (!q) return true;
       const uidStr = String(it.hand_uid);
@@ -275,15 +320,39 @@ export const StarredHandsModal: React.FC<StarredHandsModalProps> = ({
       return Math.abs(b.net_bb) - Math.abs(a.net_bb) || b.hand_uid - a.hand_uid;
     });
     return sorted;
-  }, [items, search, onlyCurrentSubject, currentPlayerSpec, currentSubject.label, sortMode]);
+  }, [
+    items,
+    search,
+    onlyCurrentSubject,
+    supportsSubjectFilter,
+    currentPlayerSpec,
+    currentAliasSpec,
+    activeAliasMemberIds,
+    activeAliasMemberNames,
+    currentSubject.label,
+    sortMode,
+  ]);
+
+  const resolveAliasIdForRow = useCallback(
+    (row: StarredHandItemDto): number | null => {
+      if (!currentAliasSpec) return null;
+      const pLower = (row.player_name || '').trim().toLowerCase();
+      const belongsToAlias =
+        row.target_player_id == null ||
+        activeAliasMemberIds.has(row.target_player_id) ||
+        (Boolean(pLower) && activeAliasMemberNames.has(pLower));
+      return belongsToAlias ? currentAliasSpec.alias_id : null;
+    },
+    [currentAliasSpec, activeAliasMemberIds, activeAliasMemberNames]
+  );
 
   const filteredUids = useMemo(
     () => filteredItems.map((it) => it.hand_uid),
     [filteredItems]
   );
   const filteredPreviews = useMemo(
-    () => filteredItems.map(toHandPreview),
-    [filteredItems]
+    () => filteredItems.map((it) => toHandPreview(it, resolveAliasIdForRow(it))),
+    [filteredItems, resolveAliasIdForRow]
   );
 
   const activeFolderObj = useMemo(
@@ -432,10 +501,12 @@ export const StarredHandsModal: React.FC<StarredHandsModalProps> = ({
         row.hand_uid,
         filteredUids,
         filteredPreviews,
-        row.target_player_id ?? null
+        row.target_player_id ?? null,
+        null,
+        resolveAliasIdForRow(row)
       );
     },
-    [filteredPreviews, filteredUids, onClose, onOpenHand]
+    [resolveAliasIdForRow, filteredPreviews, filteredUids, onClose, onOpenHand]
   );
 
   const handleReplayAll = useCallback(() => {
@@ -517,14 +588,20 @@ export const StarredHandsModal: React.FC<StarredHandsModalProps> = ({
   const commitNote = useCallback(
     async (row: StarredHandItemDto, rawVal?: string) => {
       const nextTrimmed = (rawVal ?? noteDrafts[row.hand_uid] ?? row.note ?? '').trim();
-      const prevTrimmed = (row.note ?? '').trim();
+      const prevTrimmed = (loadedNotesRef.current[row.hand_uid] ?? row.note ?? '').trim();
       if (nextTrimmed === prevTrimmed) return;
+      loadedNotesRef.current[row.hand_uid] = nextTrimmed;
       setItems((prev) =>
         prev.map((x) =>
           x.hand_uid === row.hand_uid ? { ...x, note: nextTrimmed } : x
         )
       );
-      await onUpdateStarNote(row.hand_uid, nextTrimmed);
+      try {
+        await onUpdateStarNote(row.hand_uid, nextTrimmed);
+      } catch (err) {
+        loadedNotesRef.current[row.hand_uid] = prevTrimmed;
+        throw err;
+      }
     },
     [noteDrafts, onUpdateStarNote]
   );
@@ -664,18 +741,21 @@ export const StarredHandsModal: React.FC<StarredHandsModalProps> = ({
               </div>
             ) : null}
 
-            {currentPlayerSpec ? (
+            {supportsSubjectFilter ? (
               <button
                 type="button"
                 className={`pd-btn sm ${onlyCurrentSubject ? 'active' : ''}`}
                 data-testid="starred-subject-toggle"
                 onClick={() => setOnlyCurrentSubject((v) => !v)}
-                title={tr(
-                  'Показать только раздачи текущего выбранного игрока',
-                  'Filter to currently selected player'
-                )}
+                style={{
+                  maxWidth: 220,
+                  minWidth: 0,
+                }}
+                title={`${tr('Показать только раздачи субъекта:', 'Filter to current subject:')} ${currentSubject.label}`}
               >
-                {tr('Только', 'Only')} {currentSubject.label}
+                <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', minWidth: 0 }}>
+                  {tr('Только', 'Only')} {currentSubject.label}
+                </span>
               </button>
             ) : null}
 
@@ -1038,6 +1118,24 @@ export const StarredHandsModal: React.FC<StarredHandsModalProps> = ({
               </div>
             ) : (
               <div className="pd-star-list" data-testid="starred-hands-list">
+                {totalScope > items.length ? (
+                  <div
+                    className="pd-badge gold"
+                    data-testid="starred-limit-warning"
+                    style={{
+                      fontSize: 11.5,
+                      marginBottom: 8,
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: 6,
+                    }}
+                  >
+                    {tr(
+                      `Показаны последние ${fmtInt(items.length)} из ${fmtInt(totalScope)} отмеченных раздач в этом разделе — используйте папки или поиск.`,
+                      `Showing latest ${fmtInt(items.length)} of ${fmtInt(totalScope)} starred hands in this scope — use folders or search to narrow down.`
+                    )}
+                  </div>
+                ) : null}
                 {filteredItems.map((row) => {
                   const showBuyin =
                     isTournamentFormatKey(row.format) && row.buyin_known;
@@ -1086,7 +1184,7 @@ export const StarredHandsModal: React.FC<StarredHandsModalProps> = ({
 
                         <div className="pd-star-row-cards">
                           <div className="pd-star-player">
-                            <span className="pd-badge">{row.position || '—'}</span>
+                            <span className="pd-badge">{formatPositionLabel(row.position) || '—'}</span>
                             <b className="pd-star-player-name">{row.player_name || '—'}</b>
                           </div>
 
@@ -1206,7 +1304,6 @@ export const StarredHandsModal: React.FC<StarredHandsModalProps> = ({
                               }
                               noteEscapeUnregRef.current?.();
                               noteEscapeUnregRef.current = null;
-                              void commitNote(row, e.currentTarget.value);
                               e.currentTarget.blur();
                             } else if (e.key === 'Escape') {
                               e.stopPropagation();

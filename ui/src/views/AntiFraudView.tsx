@@ -1,6 +1,6 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, FolderOpen, GitCompare, Play, Save, Search, X } from 'lucide-react';
-import { api } from '../api/client';
+import { api, formatSaveResearchError } from '../api/client';
 import type {
   AntiFraudPortraitResponse,
   AntiFraudProfileSummary,
@@ -11,14 +11,26 @@ import type {
   FilterSpec,
   PlayerDto,
   PlayerMarkKind,
+  ResearchRunDetail,
   SimilarityPair,
 } from '../api/types';
 import { useI18n } from '../i18n';
-import { cleanPath, fmtInt, fmtNum, fmtPct, fmtSigned, roomLabel } from '../utils/format';
+import { cleanPath, fileBasename, filtersStructurallyEqual, fmtDateCompact, fmtInt, fmtNum, fmtPValue, fmtPct, fmtSigned, roomLabel } from '../utils/format';
 import { getUiPref, setUiPref, subscribeUiPrefs } from '../utils/uiPrefs';
+import { Modal } from '../components/Modal';
 import { PdSelect } from '../components/PdSelect';
 
 const ROW_H = 44;
+
+function formatEvidenceNote(note: string, lang: 'ru' | 'en'): string {
+  if (lang !== 'ru') return note;
+  const m = /^No matching (Action|Miss|Opp) hands for '([^']+)' in active filter \(sample=(\d+)\)$/.exec(
+    note.trim()
+  );
+  if (!m) return note;
+  const kindRu = m[1] === 'Action' ? 'Действие' : m[1] === 'Miss' ? 'Пропуск' : 'Ситуация';
+  return `Нет подходящих рук (${kindRu}) для «${m[2]}» в текущем фильтре (выборка n=${m[3]})`;
+}
 
 function isSyntheticMetaReason(r: AntiFraudReason): boolean {
   const id = (r.rule_id || r.label || '').toLowerCase();
@@ -108,6 +120,8 @@ function similarityFlagRu(flag: string, lang: 'ru' | 'en' = 'ru'): string {
     case 'chipdump':
     case 'h2h_transfer_anomaly':
       return en ? 'H2H Anomaly' : 'Аномалия H2H';
+    case 'h2h_constant_transfer':
+      return en ? 'Constant H2H Transfer (σ=0)' : 'Постоянный перелив H2H (σ=0)';
     case 'softplay_signal':
       return en ? 'Low H2H Aggression' : 'Низкая агрессия H2H';
     default:
@@ -119,6 +133,14 @@ function profileMinHands(p?: AntiFraudProfileSummary | null): number {
   if (!p) return 0;
   const alt = (p as AntiFraudProfileSummary & { minHands?: number }).minHands;
   return p.min_hands_default || alt || 0;
+}
+
+function parseMinHands(text: string, fallback: number): number {
+  const trimmed = text.trim();
+  if (!trimmed) return fallback;
+  const n = Number(trimmed);
+  if (!Number.isFinite(n) || n < 0) return fallback;
+  return Math.floor(n);
 }
 
 function countCoveredComponents(c: SimilarityPair['components']): number {
@@ -141,7 +163,18 @@ export interface FieldScreeningPanelProps {
   dbKey: string;
   dbIdentity?: string;
   filter: FilterSpec | null;
-  onOpenHand: (handUid: number, handList: number[]) => void;
+  runFolders?: string[];
+  loadedRun?: ResearchRunDetail | null;
+  onConsumedLoadedRun?: () => void;
+  onSavedRun?: (runId: number) => void;
+  onOpenHand: (
+    handUid: number,
+    handList: number[],
+    previews?: undefined,
+    targetPlayerId?: number | null,
+    pager?: null,
+    aliasId?: number | null
+  ) => void;
   onInspectSimilarity: (playerId: number, playerName: string) => void;
   onNotify: (tone: 'info' | 'good' | 'bad', msg: string) => void;
 }
@@ -151,6 +184,10 @@ export const FieldScreeningPanel: React.FC<FieldScreeningPanelProps> = ({
   dbKey,
   dbIdentity,
   filter,
+  runFolders = [],
+  loadedRun = null,
+  onConsumedLoadedRun,
+  onSavedRun,
   onOpenHand,
   onInspectSimilarity,
   onNotify,
@@ -163,10 +200,34 @@ export const FieldScreeningPanel: React.FC<FieldScreeningPanelProps> = ({
   const [customJsonPath, setCustomJsonPath] = useState('');
   const [pickingJson, setPickingJson] = useState(false);
   const [minHandsText, setMinHandsText] = useState('500');
-  const minHands = Math.max(1, Math.floor(Number(minHandsText) || 500));
+  const minHands = parseMinHands(minHandsText, 500);
 
   const [runData, setRunData] = useState<AntiFraudRunResponse | null>(null);
   const [running, setRunning] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [savedMeta, setSavedMeta] = useState<{
+    runId?: number | null;
+    title?: string;
+    createdAt?: number;
+    dbSig?: string | null;
+    isStale?: boolean;
+  } | null>(null);
+  const [computedSnap, setComputedSnap] = useState<{
+    profileId: string;
+    profileName: string;
+    profilePath: string | null;
+    minHands: number;
+    filter: FilterSpec | null;
+    dbUuid: string | null;
+    dbSig: string | null;
+    effectiveRooms?: string[] | null;
+    profileRoomTag?: string | null;
+    profileSha256?: string | null;
+    profileJson?: Record<string, unknown> | null;
+  } | null>(null);
+  const [saveModalOpen, setSaveModalOpen] = useState(false);
+  const [saveTitle, setSaveTitle] = useState('');
+  const [saveFolder, setSaveFolder] = useState('');
 
   const [search, setSearch] = useState('');
   const [verdictFilter, setVerdictFilter] = useState<string>('all');
@@ -186,6 +247,162 @@ export const FieldScreeningPanel: React.FC<FieldScreeningPanelProps> = ({
 
   const runAbortRef = useRef<AbortController | null>(null);
   const lastLoadedProfilesDbKeyRef = useRef<string>('');
+  const userRanScreeningRef = useRef<boolean>(false);
+  const restoredSourceRef = useRef<boolean>(false);
+  const customJsonPathRef = useRef<string>('');
+  customJsonPathRef.current = customJsonPath;
+  const lastAutoRestoreDbRef = useRef<string>('');
+
+  const hydrateScreeningRun = useCallback(
+    (
+      detail: ResearchRunDetail,
+      liveMarks?: Array<{ room: string; player_name: string; mark: string; note: string; allow_ci_fallback?: boolean }>
+    ): boolean => {
+      const raw = detail.payload as unknown as AntiFraudRunResponse | null;
+      if (!raw || !Array.isArray(raw.roster) || !raw.pool_summary) {
+        return false;
+      }
+      userRanScreeningRef.current = true;
+      const isAsciiStr = (s: string): boolean => /^[\x00-\x7F]*$/.test(s);
+      const toAsciiLower = (s: string): string =>
+        s.replace(/[A-Z]/g, (c) => String.fromCharCode(c.charCodeAt(0) + 32));
+      const exactMarks = new Map<string, { mark: string; note: string }>();
+      const ciMarks = new Map<string, { exactName: string; mark: string; note: string } | null>();
+      const rosterCiCounts = new Map<string, number>();
+      if (liveMarks) {
+        for (const r of raw.roster) {
+          if (!isAsciiStr(r.player_name)) continue;
+          const k = `${toAsciiLower(r.room)}\0${toAsciiLower(r.player_name)}`;
+          rosterCiCounts.set(k, (rosterCiCounts.get(k) ?? 0) + 1);
+        }
+        for (const m of liveMarks) {
+          const roomLower = toAsciiLower(m.room);
+          const exactKey = `${roomLower}\0${m.player_name}`;
+          if (!exactMarks.has(exactKey)) {
+            exactMarks.set(exactKey, { mark: m.mark, note: m.note });
+          }
+          if (m.allow_ci_fallback === true && isAsciiStr(m.player_name)) {
+            const ciKey = `${roomLower}\0${toAsciiLower(m.player_name)}`;
+            if (!ciMarks.has(ciKey)) {
+              ciMarks.set(ciKey, { exactName: m.player_name, mark: m.mark, note: m.note });
+            } else {
+              const prev = ciMarks.get(ciKey);
+              if (prev && prev.exactName !== m.player_name) {
+                ciMarks.set(ciKey, null);
+              }
+            }
+          }
+        }
+      }
+      const overlaidRoster = liveMarks
+        ? raw.roster.map((r) => {
+            const roomLower = toAsciiLower(r.room);
+            const exactHit = exactMarks.get(`${roomLower}\0${r.player_name}`);
+            if (exactHit) {
+              return { ...r, mark: exactHit.mark, note: exactHit.note };
+            }
+            if (!isAsciiStr(r.player_name)) {
+              return { ...r, mark: null, note: '' };
+            }
+            const ciKey = `${roomLower}\0${toAsciiLower(r.player_name)}`;
+            const ciHit = (rosterCiCounts.get(ciKey) ?? 0) <= 1 ? ciMarks.get(ciKey) : null;
+            return ciHit ? { ...r, mark: ciHit.mark, note: ciHit.note } : { ...r, mark: null, note: '' };
+          })
+        : raw.roster;
+      const hydrated: AntiFraudRunResponse = { ...raw, roster: overlaidRoster };
+      const p = (detail.params ?? {}) as Record<string, unknown>;
+      const restoredPath =
+        typeof p.profile_path === 'string' && p.profile_path.trim()
+          ? cleanPath(p.profile_path)
+          : '';
+      restoredSourceRef.current = true;
+      if (restoredPath) {
+        customJsonPathRef.current = restoredPath;
+        setCustomJsonPath(restoredPath);
+        setProfileId('');
+      } else {
+        customJsonPathRef.current = '';
+        setCustomJsonPath('');
+        if (typeof p.profile_id === 'string' && p.profile_id) {
+          setProfileId(p.profile_id);
+        } else {
+          setProfileId('');
+        }
+      }
+      if (typeof p.min_hands === 'number' && Number.isFinite(p.min_hands) && p.min_hands >= 0) {
+        setMinHandsText(String(Math.round(p.min_hands)));
+      }
+      const restoredFilter =
+        p.filter && typeof p.filter === 'object' && !Array.isArray(p.filter)
+          ? (p.filter as FilterSpec)
+          : null;
+      const restoredDbUuid =
+        detail.db_uuid ??
+        raw.db_uuid ??
+        (typeof p.db_uuid === 'string' ? p.db_uuid : null);
+      const restoredDbSig =
+        detail.db_snapshot_sig ??
+        raw.db_snapshot_sig ??
+        (typeof p.db_snapshot_sig === 'string' ? p.db_snapshot_sig : null);
+      const restoredEffectiveRooms = Array.isArray(p.effective_rooms)
+        ? (p.effective_rooms as string[])
+        : Array.isArray(raw.effective_rooms)
+          ? raw.effective_rooms
+          : null;
+      const restoredRoomTag =
+        typeof p.profile_room_tag === 'string'
+          ? p.profile_room_tag
+          : typeof raw.profile_room_tag === 'string'
+            ? raw.profile_room_tag
+            : null;
+      const restoredSha256 =
+        typeof p.profile_sha256 === 'string' && p.profile_sha256
+          ? p.profile_sha256
+          : typeof raw.profile_sha256 === 'string' && raw.profile_sha256
+            ? raw.profile_sha256
+            : null;
+      const restoredProfileJson =
+        p.profile_json && typeof p.profile_json === 'object' && !Array.isArray(p.profile_json)
+          ? (p.profile_json as Record<string, unknown>)
+          : raw.profile_json && typeof raw.profile_json === 'object' && !Array.isArray(raw.profile_json)
+            ? raw.profile_json
+            : null;
+      setComputedSnap({
+        profileId: typeof p.profile_id === 'string' ? p.profile_id : hydrated.profile_id,
+        profileName: typeof p.profile_name === 'string' ? p.profile_name : hydrated.profile_name,
+        profilePath: typeof p.profile_path === 'string' && p.profile_path.trim() ? p.profile_path : null,
+        minHands:
+          typeof p.min_hands === 'number' && Number.isFinite(p.min_hands) && p.min_hands >= 0
+            ? Math.round(p.min_hands)
+            : 500,
+        filter: restoredFilter,
+        dbUuid: restoredDbUuid,
+        dbSig: restoredDbSig,
+        effectiveRooms: restoredEffectiveRooms,
+        profileRoomTag: restoredRoomTag,
+        profileSha256: restoredSha256,
+        profileJson: restoredProfileJson,
+      });
+      setRunData(hydrated);
+      if (hydrated.roster.length > 0) {
+        const first = hydrated.roster[0];
+        setSelectedPlayer(first);
+        setMarkDraft((first.mark as PlayerMarkKind) || 'review');
+        setNoteDraft(first.note || '');
+      } else {
+        setSelectedPlayer(null);
+      }
+      setSavedMeta({
+        runId: detail.run_id,
+        title: detail.title,
+        createdAt: detail.created_at,
+        dbSig: restoredDbSig,
+        isStale: detail.is_stale,
+      });
+      return true;
+    },
+    []
+  );
 
   useEffect(() => {
     return () => {
@@ -198,8 +415,17 @@ export const FieldScreeningPanel: React.FC<FieldScreeningPanelProps> = ({
     if (lastLoadedProfilesDbKeyRef.current !== stableDb) {
       runAbortRef.current?.abort();
       runAbortRef.current = null;
+      userRanScreeningRef.current = false;
+      restoredSourceRef.current = false;
+      customJsonPathRef.current = '';
+      setCustomJsonPath('');
+      lastAutoRestoreDbRef.current = '';
       setRunData(null);
       setSelectedPlayer(null);
+      setSavedMeta(null);
+      setComputedSnap(null);
+      setSaveModalOpen(false);
+      setSaving(false);
       setRunning(false);
       setSearch('');
       setVerdictFilter('all');
@@ -218,12 +444,14 @@ export const FieldScreeningPanel: React.FC<FieldScreeningPanelProps> = ({
         setProfiles(res.profiles);
         if (res.profiles.length > 0) {
           const picked = res.profiles.find((p) => p.id === profileId) ?? res.profiles[0];
-          setProfileId(picked.id);
-          const defMin = profileMinHands(picked);
-          if (defMin > 0) {
-            setMinHandsText(String(defMin));
+          if (!userRanScreeningRef.current && !restoredSourceRef.current && !customJsonPathRef.current.trim()) {
+            setProfileId(picked.id);
+            const defMin = profileMinHands(picked);
+            if (defMin > 0) {
+              setMinHandsText(String(defMin));
+            }
           }
-        } else {
+        } else if (!userRanScreeningRef.current && !restoredSourceRef.current && !customJsonPathRef.current.trim()) {
           setProfileId('');
         }
       })
@@ -240,6 +468,54 @@ export const FieldScreeningPanel: React.FC<FieldScreeningPanelProps> = ({
   }, [stableDb, visible, profilesLoaded]);
 
   useEffect(() => {
+    if (!visible || !stableDb) return;
+    if (lastAutoRestoreDbRef.current === stableDb || userRanScreeningRef.current) return;
+    if (loadedRun?.kind === 'antifraud_run') return;
+    let cancelled = false;
+    api
+      .listResearch({ kind: 'antifraud_run', limit: 1 })
+      .then((listRes) => {
+        if (cancelled || userRanScreeningRef.current || listRes.runs.length === 0) return;
+        return Promise.all([
+          api.getResearchRun(listRes.runs[0].run_id, listRes.current_db_uuid),
+          api.listMarks().catch(() => null),
+        ]).then(([detail, marksRes]) => {
+          if (cancelled || userRanScreeningRef.current) return;
+          hydrateScreeningRun(detail, marksRes ? marksRes.marks : undefined);
+        });
+      })
+      .catch(() => {
+        // ignore transient auto-restore errors
+      })
+      .finally(() => {
+        if (!cancelled) {
+          lastAutoRestoreDbRef.current = stableDb;
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [visible, stableDb, loadedRun, hydrateScreeningRun]);
+
+  useEffect(() => {
+    if (!loadedRun || loadedRun.kind !== 'antifraud_run') return;
+    lastAutoRestoreDbRef.current = stableDb;
+    userRanScreeningRef.current = true;
+    let cancelled = false;
+    api
+      .listMarks()
+      .catch(() => null)
+      .then((marksRes) => {
+        if (cancelled) return;
+        hydrateScreeningRun(loadedRun, marksRes ? marksRes.marks : undefined);
+        onConsumedLoadedRun?.();
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [loadedRun, stableDb, hydrateScreeningRun, onConsumedLoadedRun]);
+
+  useEffect(() => {
     const el = viewportRef.current;
     if (!el) return;
     const update = () => setViewportH(el.clientHeight || 460);
@@ -249,7 +525,8 @@ export const FieldScreeningPanel: React.FC<FieldScreeningPanelProps> = ({
     return () => ro.disconnect();
   }, [Boolean(runData)]);
 
-  const activeProfile = profiles.find((p) => p.id === profileId);
+  const isCustomPath = Boolean(customJsonPath.trim());
+  const activeProfile = isCustomPath ? undefined : profiles.find((p) => p.id === profileId);
 
   const handleRunScreening = async () => {
     const pathArg = customJsonPath.trim();
@@ -257,21 +534,50 @@ export const FieldScreeningPanel: React.FC<FieldScreeningPanelProps> = ({
       onNotify('bad', tr('Выберите JSON-профиль или укажите путь к файлу профиля', 'Select a JSON profile or enter a profile path'));
       return;
     }
+    userRanScreeningRef.current = true;
     runAbortRef.current?.abort();
     const ac = new AbortController();
     runAbortRef.current = ac;
     setRunning(true);
+    const snapProfileId = pathArg ? undefined : profileId || undefined;
+    const snapProfileName = pathArg
+      ? fileBasename(pathArg).replace(/\.json$/i, '') || 'JSON'
+      : activeProfile?.name || profileId || 'JSON';
+    const snapPath = pathArg || null;
+    const snapMinHands = minHands;
+    const snapFilter = filter ?? null;
     try {
+      const autoTitle = pathArg
+        ? undefined
+        : tr(
+            `Скрининг · ${snapProfileName} (≥${snapMinHands} рук)`,
+            `Screening · ${snapProfileName} (≥${snapMinHands} hands)`
+          );
       const res = await api.runAntifraud(
         {
-          profile_id: pathArg ? undefined : profileId || undefined,
-          profile_path: pathArg || null,
-          min_hands: minHands,
-          filter,
+          profile_id: snapProfileId || null,
+          profile_path: snapPath,
+          min_hands: snapMinHands,
+          filter: snapFilter,
+          save: true,
+          title: autoTitle,
         },
         ac.signal
       );
       if (ac.signal.aborted) return;
+      setComputedSnap({
+        profileId: res.profile_id || snapProfileId || '',
+        profileName: res.profile_name || snapProfileName,
+        profilePath: snapPath,
+        minHands: snapMinHands,
+        filter: snapFilter,
+        dbUuid: res.db_uuid ?? null,
+        dbSig: res.db_snapshot_sig ?? null,
+        effectiveRooms: res.effective_rooms ?? null,
+        profileRoomTag: res.profile_room_tag ?? null,
+        profileSha256: res.profile_sha256 ?? null,
+        profileJson: res.profile_json ?? null,
+      });
       setRunData(res);
       if (res.roster.length > 0) {
         const first = res.roster[0];
@@ -280,6 +586,21 @@ export const FieldScreeningPanel: React.FC<FieldScreeningPanelProps> = ({
         setNoteDraft(first.note || '');
       } else {
         setSelectedPlayer(null);
+      }
+      setSavedMeta({
+        runId: res.saved_run_id ?? null,
+        title:
+          autoTitle ??
+          tr(
+            `Скрининг · ${res.profile_name} (≥${snapMinHands} рук)`,
+            `Screening · ${res.profile_name} (≥${snapMinHands} hands)`
+          ),
+        createdAt: Math.floor(Date.now() / 1000),
+        dbSig: res.db_snapshot_sig ?? null,
+        isStale: false,
+      });
+      if (res.saved_run_id != null) {
+        onSavedRun?.(res.saved_run_id);
       }
       const reviewCnt = res.roster.filter((r) => r.verdict === 'review').length;
       onNotify(
@@ -297,6 +618,70 @@ export const FieldScreeningPanel: React.FC<FieldScreeningPanelProps> = ({
         runAbortRef.current = null;
         setRunning(false);
       }
+    }
+  };
+
+  const openScreeningSaveModal = () => {
+    if (!runData) return;
+    const snapMin = computedSnap?.minHands ?? minHands;
+    setSaveTitle(
+      savedMeta?.title?.trim() ||
+        tr(
+          `Скрининг · ${runData.profile_name} (≥${snapMin} рук)`,
+          `Screening · ${runData.profile_name} (≥${snapMin} hands)`
+        )
+    );
+    setSaveModalOpen(true);
+  };
+
+  const handleConfirmScreeningSave = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!runData || !saveTitle.trim()) return;
+    setSaving(true);
+    try {
+      const saved = await api.saveResearchRun({
+        title: saveTitle.trim(),
+        kind: 'antifraud_run',
+        folder: saveFolder.trim(),
+        expected_db_uuid: computedSnap?.dbUuid ?? runData.db_uuid ?? undefined,
+        params: {
+          profile_id: computedSnap?.profileId ?? runData.profile_id,
+          profile_name: computedSnap?.profileName ?? runData.profile_name,
+          profile_path: computedSnap ? computedSnap.profilePath : customJsonPath.trim() || null,
+          min_hands: computedSnap?.minHands ?? minHands,
+          effective_rooms: computedSnap?.effectiveRooms ?? runData.effective_rooms ?? undefined,
+          profile_room_tag: computedSnap?.profileRoomTag ?? runData.profile_room_tag ?? undefined,
+          profile_sha256: computedSnap?.profileSha256 ?? runData.profile_sha256 ?? undefined,
+          profile_json: computedSnap?.profileJson ?? runData.profile_json ?? undefined,
+          filter: computedSnap ? computedSnap.filter : (filter ?? null),
+          evaluated_players: runData.evaluated_players,
+          flagged_for_review: runData.flagged_for_review,
+          run_ms: runData.run_ms,
+          db_uuid: computedSnap?.dbUuid ?? runData.db_uuid ?? undefined,
+          db_snapshot_sig: computedSnap?.dbSig ?? runData.db_snapshot_sig ?? savedMeta?.dbSig ?? null,
+        },
+        payload: runData as unknown as Record<string, unknown>,
+      });
+      setSavedMeta((prev) => ({
+        runId: saved.run_id,
+        title: saved.title,
+        createdAt: saved.created_at,
+        dbSig: saved.db_snapshot_sig ?? runData.db_snapshot_sig ?? null,
+        isStale: saved.is_stale ?? prev?.isStale ?? false,
+      }));
+      setSaveModalOpen(false);
+      onNotify(
+        'good',
+        tr(
+          `Скрининг «${saved.title}» сохранён мгновенно без пересчёта`,
+          `Screening "${saved.title}" saved instantly without recomputation`
+        )
+      );
+      onSavedRun?.(saved.run_id);
+    } catch (err: unknown) {
+      onNotify('bad', formatSaveResearchError(err, tr));
+    } finally {
+      setSaving(false);
     }
   };
 
@@ -343,11 +728,19 @@ export const FieldScreeningPanel: React.FC<FieldScreeningPanelProps> = ({
     return counts;
   }, [runData]);
 
+  const calibrationProfile = useMemo(() => {
+    if (runData) {
+      if (computedSnap ? computedSnap.profilePath : isCustomPath) return undefined;
+      return profiles.find((p) => p.id === (computedSnap?.profileId || runData.profile_id));
+    }
+    return activeProfile;
+  }, [runData, computedSnap, isCustomPath, profiles, activeProfile]);
+
   // Honest calibration warning banner when room mismatches OR sample < profile.min_hands_default
   const calibrationWarning = useMemo(() => {
-    if (!activeProfile) return null;
-    const profRoom = (activeProfile.room || '').toLowerCase();
-    const profMin = profileMinHands(activeProfile);
+    if (!calibrationProfile) return null;
+    const profRoom = (calibrationProfile.room || '').toLowerCase();
+    const profMin = profileMinHands(calibrationProfile);
 
     if (!runData) {
       if (profMin > 0 && minHands < profMin) {
@@ -377,7 +770,7 @@ export const FieldScreeningPanel: React.FC<FieldScreeningPanelProps> = ({
       `Профиль откалиброван под ${profRoom ? `${roomLabel(profRoom)} / ` : ''}≥${fmtInt(profMin)} рук; текущая выборка: ${roomsStr}, ${rangeStr}.`,
       `Profile is calibrated for ${profRoom ? `${roomLabel(profRoom)} / ` : ''}≥${fmtInt(profMin)} hands; current sample: ${roomsStr}, ${rangeStr}.`
     );
-  }, [activeProfile, minHands, runData, tr]);
+  }, [calibrationProfile, minHands, runData, tr]);
 
   const filteredRoster = useMemo(() => {
     if (!runData) return [];
@@ -445,31 +838,49 @@ export const FieldScreeningPanel: React.FC<FieldScreeningPanelProps> = ({
     return Array.from(grouped.values()).sort((a, b) => Number(b.triggered) - Number(a.triggered));
   }, [selectedPlayer]);
 
-  const profileMinDefault = profileMinHands(activeProfile);
+  const profileMinDefault = profileMinHands(calibrationProfile);
 
   return (
-    <div style={{ flex: '1 1 0', minHeight: 0, display: 'flex', flexDirection: 'column', gap: 10 }}>
+    <div className="af-flex-pane" style={{ gap: 10 }}>
       {/* Compact Profile Runner Bar */}
-      <div className="pd-panel" style={{ padding: '9px 12px', display: 'grid', gap: 8 }}>
+      <div className="pd-panel" style={{ flex: 'none', padding: '9px 12px', display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: 8 }}>
         <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
           {profiles.length > 0 ? (
-            <PdSelect
-              size="sm"
-              ariaLabel={tr('JSON-профиль скрининга', 'JSON screening profile')}
-              style={{ minWidth: 220 }}
-              value={profileId}
-              options={profiles.map((p) => ({
-                value: p.id,
-                label: p.room ? `${p.name} (${roomLabel(p.room)})` : p.name,
-              }))}
-              onChange={(val) => {
-                setProfileId(val);
-                setCustomJsonPath('');
-                const found = profiles.find((p) => p.id === val);
-                const defMin = profileMinHands(found);
-                if (defMin > 0) setMinHandsText(String(defMin));
-              }}
-            />
+            <div style={{ flex: '1 1 220px', minWidth: 0, maxWidth: '100%' }}>
+              <PdSelect
+                size="sm"
+                fullWidth
+                ariaLabel={tr('JSON-профиль скрининга', 'JSON screening profile')}
+                value={isCustomPath ? '__custom__' : profileId}
+                options={[
+                  ...(isCustomPath
+                    ? [
+                        {
+                          value: '__custom__',
+                          label: tr(
+                            `Свой JSON: ${fileBasename(customJsonPath.trim())}`,
+                            `Custom JSON: ${fileBasename(customJsonPath.trim())}`
+                          ),
+                        },
+                      ]
+                    : []),
+                  ...profiles.map((p) => ({
+                    value: p.id,
+                    label: p.room ? `${p.name} (${roomLabel(p.room)})` : p.name,
+                  })),
+                ]}
+                onChange={(val) => {
+                  if (val === '__custom__') return;
+                  restoredSourceRef.current = false;
+                  setProfileId(val);
+                  customJsonPathRef.current = '';
+                  setCustomJsonPath('');
+                  const found = profiles.find((p) => p.id === val);
+                  const defMin = profileMinHands(found);
+                  if (defMin > 0) setMinHandsText(String(defMin));
+                }}
+              />
+            </div>
           ) : (
             <span className="dim" style={{ fontSize: 12.5 }}>
               {profilesLoaded
@@ -483,7 +894,7 @@ export const FieldScreeningPanel: React.FC<FieldScreeningPanelProps> = ({
             <input
               className="pd-input"
               type="number"
-              min={1}
+              min={0}
               style={{ width: 84, height: 29 }}
               value={minHandsText}
               onChange={(e) => setMinHandsText(e.target.value)}
@@ -503,7 +914,11 @@ export const FieldScreeningPanel: React.FC<FieldScreeningPanelProps> = ({
                   filters: [{ name: tr('JSON профили', 'JSON Profiles'), extensions: ['json'] }],
                 });
                 if (!res.cancelled && res.paths.length > 0) {
-                  setCustomJsonPath(cleanPath(res.paths[0]));
+                  restoredSourceRef.current = false;
+                  const picked = cleanPath(res.paths[0]);
+                  customJsonPathRef.current = picked;
+                  setCustomJsonPath(picked);
+                  setProfileId('');
                 }
               } catch (err: unknown) {
                 onNotify('bad', err instanceof Error ? err.message : tr('Не удалось открыть диалог выбора JSON', 'Failed to open JSON picker'));
@@ -517,7 +932,27 @@ export const FieldScreeningPanel: React.FC<FieldScreeningPanelProps> = ({
             {pickingJson ? tr('Выбор...', 'Picking...') : tr('Файл JSON…', 'JSON File…')}
           </button>
 
-          <div style={{ display: 'inline-flex', gap: 6, marginLeft: 'auto', alignItems: 'center' }}>
+          <div style={{ display: 'inline-flex', flexWrap: 'wrap', gap: 6, marginLeft: 'auto', alignItems: 'center' }}>
+            {savedMeta ? (
+              <span className="pd-badge" data-testid="af-screening-saved-badge" style={{ fontSize: 10.5 }}>
+                {tr('Сохранено', 'Saved')}
+                {savedMeta.createdAt ? ` · ${fmtDateCompact(savedMeta.createdAt)}` : ''}
+              </span>
+            ) : null}
+            {savedMeta?.isStale ? (
+              <span
+                className="pd-badge"
+                data-testid="af-screening-stale-badge"
+                style={{
+                  fontSize: 10.5,
+                  borderColor: 'rgba(245, 179, 66, 0.55)',
+                  color: '#f5b342',
+                  background: 'rgba(245, 179, 66, 0.12)',
+                }}
+              >
+                {tr('База обновилась', 'DB updated')}
+              </span>
+            ) : null}
             {running ? (
               <button
                 type="button"
@@ -542,6 +977,17 @@ export const FieldScreeningPanel: React.FC<FieldScreeningPanelProps> = ({
               <Play size={13} />
               {running ? tr('Проверка...', 'Running...') : tr('Запустить профиль', 'Run Profile')}
             </button>
+            <button
+              type="button"
+              className="pd-btn sm"
+              data-testid="af-screening-save-btn"
+              disabled={running || saving || !runData}
+              onClick={openScreeningSaveModal}
+              title={tr('Сохранить снимок в новую папку/имя без пересчёта', 'Save snapshot under custom title/folder without recomputing')}
+            >
+              <Save size={13} />
+              {saving ? tr('Сохраняю…', 'Saving…') : tr('Сохранить как…', 'Save As…')}
+            </button>
           </div>
         </div>
 
@@ -551,21 +997,32 @@ export const FieldScreeningPanel: React.FC<FieldScreeningPanelProps> = ({
               className="pd-input mono"
               style={{ flex: '1 1 320px', fontSize: 12 }}
               value={customJsonPath}
-              onChange={(e) => setCustomJsonPath(e.target.value)}
+              onChange={(e) => {
+                const next = e.target.value;
+                restoredSourceRef.current = false;
+                customJsonPathRef.current = next;
+                setCustomJsonPath(next);
+                if (next.trim()) setProfileId('');
+              }}
               placeholder={tr('Выберите JSON-профиль кнопкой «Файл JSON…» или вставьте путь', 'Choose a JSON profile or paste a path')}
             />
             {customJsonPath.trim() ? (
               <button
                 type="button"
                 className="pd-btn xs ghost"
-                onClick={() => setCustomJsonPath('')}
+                onClick={() => {
+                  restoredSourceRef.current = false;
+                  customJsonPathRef.current = '';
+                  setCustomJsonPath('');
+                  if (!profileId && profiles.length > 0) setProfileId(profiles[0].id);
+                }}
               >
                 {tr('Сбросить', 'Clear')}
               </button>
             ) : null}
           </div>
         ) : activeProfile?.source_path ? (
-          <div className="faint" style={{ fontSize: 11.5 }}>
+          <div className="faint" style={{ fontSize: 11.5, overflowWrap: 'anywhere' }}>
             {tr('Отбор → Подтверждение → Вето', 'Reduce → Prove → Veto')} · {cleanPath(activeProfile.source_path)}
           </div>
         ) : null}
@@ -575,6 +1032,7 @@ export const FieldScreeningPanel: React.FC<FieldScreeningPanelProps> = ({
       {calibrationWarning ? (
         <div
           style={{
+            flex: 'none',
             display: 'flex',
             alignItems: 'center',
             gap: 8,
@@ -589,6 +1047,58 @@ export const FieldScreeningPanel: React.FC<FieldScreeningPanelProps> = ({
         >
           <AlertTriangle size={14} style={{ flex: 'none' }} />
           <span>{calibrationWarning}</span>
+        </div>
+      ) : null}
+
+      {runData && computedSnap && !filtersStructurallyEqual(computedSnap.filter, filter ?? null) ? (
+        <div
+          data-testid="af-screening-filter-mismatch"
+          style={{
+            flex: 'none',
+            display: 'flex',
+            alignItems: 'center',
+            gap: 8,
+            padding: '7px 12px',
+            borderRadius: 9,
+            border: '1px solid rgba(245, 179, 66, 0.5)',
+            background: 'rgba(245, 179, 66, 0.1)',
+            color: '#f5b342',
+            fontSize: 12.5,
+            fontWeight: 550,
+          }}
+        >
+          <AlertTriangle size={14} style={{ flex: 'none' }} />
+          <span>
+            {tr(
+              'Глобальные фильтры в шапке изменились после этого расчёта — сохранённый отчёт отражает прежний фильтр. Пересчитайте скрининг при необходимости.',
+              'Global header filters changed since this screening was computed — saved snapshot keeps the filter used during calculation. Re-run to update.'
+            )}
+          </span>
+        </div>
+      ) : null}
+
+      {Number(runData?.roster_truncated_clear) > 0 ? (
+        <div
+          data-testid="af-screening-truncated-banner"
+          style={{
+            flex: 'none',
+            display: 'flex',
+            alignItems: 'center',
+            gap: 8,
+            padding: '7px 12px',
+            borderRadius: 9,
+            border: '1px solid var(--line)',
+            background: 'var(--bg-2)',
+            color: 'var(--dim)',
+            fontSize: 12,
+          }}
+        >
+          <span>
+            {tr(
+              `Сохранены 100% игроков со статусами «На разбор», «Наблюдение», «Снят (вето)» и пометками. Хвост из ${fmtInt(Number(runData?.roster_truncated_clear))} «Чисто»-строк усечён при сохранении (итоги и средние выше — по полному пулу).`,
+              `100% of Review, Watch, Vetoed, and marked rows are preserved. ${fmtInt(Number(runData?.roster_truncated_clear))} Clear tail rows were trimmed on storage (totals above reflect the full pool).`
+            )}
+          </span>
         </div>
       ) : null}
 
@@ -749,12 +1259,27 @@ export const FieldScreeningPanel: React.FC<FieldScreeningPanelProps> = ({
 
           {/* Compact honest pool footer */}
           {runData ? (
-            <div style={{ padding: '6px 12px', borderTop: '1px solid var(--line)', display: 'flex', flexWrap: 'wrap', gap: 10, fontSize: 11.5, color: 'var(--faint)' }}>
+            <div style={{ flexShrink: 0, padding: '6px 12px', borderTop: '1px solid var(--line)', display: 'flex', flexWrap: 'wrap', gap: 10, fontSize: 11.5, color: 'var(--faint)' }}>
               <span className="keep-case">
                 {lang === 'en'
                   ? `Mean: ${fmtNum(runData.pool_summary.mean_hands, 0)} hands (σ = ${fmtNum(runData.pool_summary.sigma_hands, 0)}, ${fmtInt(runData.pool_summary.min_hands)}..${fmtInt(runData.pool_summary.max_hands)})`
                   : `Среднее: ${fmtNum(runData.pool_summary.mean_hands, 0)} рук (σ = ${fmtNum(runData.pool_summary.sigma_hands, 0)}, ${fmtInt(runData.pool_summary.min_hands)}..${fmtInt(runData.pool_summary.max_hands)})`}
               </span>
+              {runData.pool_summary.n_players > 0 &&
+              typeof runData.pool_summary.sigma_hands === 'number' &&
+              runData.pool_summary.sigma_hands === 0 ? (
+                <span
+                  className="pd-badge"
+                  data-testid="af-zero-sigma-badge"
+                  title={tr(
+                    'У всех игроков пула одинаковый разброс или выборка без дисперсии (σ = 0): z-оценки и сравнительные отклонения не применяются (—)',
+                    'Zero pool variance (σ = 0): standardized z-deviations are not applicable (—)'
+                  )}
+                  style={{ fontSize: 10.5 }}
+                >
+                  {tr('σ = 0 · — (нулевая дисперсия)', 'σ = 0 · — (zero variance)')}
+                </span>
+              ) : null}
               <span style={{ marginLeft: 'auto' }}>
                 {tr('Решение по игроку всегда принимает аналитик.', 'Final verdict always belongs to the human analyst.')}
               </span>
@@ -780,7 +1305,7 @@ export const FieldScreeningPanel: React.FC<FieldScreeningPanelProps> = ({
                 onClick={() => onInspectSimilarity(selectedPlayer.player_id, selectedPlayer.player_name)}
               >
                 <GitCompare size={12} />
-                {tr('Сходство / 94 →', 'Clones / 94 →')}
+                {tr('Сходство / Портрет →', 'Clones / Portrait →')}
               </button>
             </div>
 
@@ -841,7 +1366,13 @@ export const FieldScreeningPanel: React.FC<FieldScreeningPanelProps> = ({
                   {tr('Доказательные раздачи', 'Evidence Hands')} ({selectedPlayer.evidence_hand_uids.length})
                 </div>
                 {selectedPlayer.evidence_hand_uids.length === 0 ? (
-                  <div className="dim" style={{ fontSize: 12.5 }}>{tr('Нет привязанных раздач.', 'No linked hands.')}</div>
+                  selectedPlayer.evidence_note ? (
+                    <div className="dim" data-testid="af-evidence-note" style={{ fontSize: 12.5 }}>
+                      {formatEvidenceNote(selectedPlayer.evidence_note, lang)}
+                    </div>
+                  ) : (
+                    <div className="dim" style={{ fontSize: 12.5 }}>{tr('Нет привязанных раздач.', 'No linked hands.')}</div>
+                  )
                 ) : (
                   <div style={{ display: 'flex', flexWrap: 'wrap', gap: 5 }}>
                     {(showAllEvidence
@@ -852,7 +1383,16 @@ export const FieldScreeningPanel: React.FC<FieldScreeningPanelProps> = ({
                         key={uid}
                         type="button"
                         className="pd-btn xs"
-                        onClick={() => onOpenHand(uid, selectedPlayer.evidence_hand_uids)}
+                        onClick={() =>
+                          onOpenHand(
+                            uid,
+                            selectedPlayer.evidence_hand_uids,
+                            undefined,
+                            selectedPlayer.player_id,
+                            null,
+                            null
+                          )
+                        }
                       >
                         #{uid}
                       </button>
@@ -911,6 +1451,54 @@ export const FieldScreeningPanel: React.FC<FieldScreeningPanelProps> = ({
           </aside>
         ) : null}
       </div>
+
+      <Modal
+        open={saveModalOpen}
+        onClose={() => !saving && setSaveModalOpen(false)}
+        title={tr('Сохранить отчёт скрининга', 'Save Screening Report')}
+      >
+        <form onSubmit={(e) => void handleConfirmScreeningSave(e)} style={{ display: 'grid', gap: 10 }}>
+          <label className="pots-field-col">
+            <span>{tr('Название', 'Title')}</span>
+            <input
+              className="pd-input"
+              data-testid="af-screening-save-title-input"
+              required
+              autoFocus
+              value={saveTitle}
+              onChange={(e) => setSaveTitle(e.target.value)}
+            />
+          </label>
+          <label className="pots-field-col">
+            <span>{tr('Папка (через /)', 'Folder (use / for nested)')}</span>
+            <input
+              className="pd-input"
+              list="af-screening-folders"
+              value={saveFolder}
+              onChange={(e) => setSaveFolder(e.target.value)}
+              placeholder={tr('Корень (без папки)', 'Root (no folder)')}
+            />
+            <datalist id="af-screening-folders">
+              {runFolders.map((f) => (
+                <option key={f} value={f} />
+              ))}
+            </datalist>
+          </label>
+          <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 4 }}>
+            <button type="button" className="pd-btn" disabled={saving} onClick={() => setSaveModalOpen(false)}>
+              {tr('Отмена', 'Cancel')}
+            </button>
+            <button
+              type="submit"
+              className="pd-btn gold"
+              data-testid="af-screening-save-confirm"
+              disabled={saving || !saveTitle.trim()}
+            >
+              {saving ? tr('Сохраняю…', 'Saving…') : tr('Сохранить', 'Save')}
+            </button>
+          </div>
+        </form>
+      </Modal>
     </div>
   );
 };
@@ -979,7 +1567,12 @@ export interface PlayerSimilarityPanelProps {
   dbKey: string;
   dbIdentity?: string;
   filter: FilterSpec | null;
+  runFolders?: string[];
+  loadedRun?: ResearchRunDetail | null;
+  onConsumedLoadedRun?: () => void;
+  onSavedRun?: (runId: number) => void;
   initialPlayerId?: number | null;
+  initialPlayerName?: string | null;
   onNotify: (tone: 'info' | 'good' | 'bad', msg: string) => void;
 }
 
@@ -988,7 +1581,12 @@ export const PlayerSimilarityPanel: React.FC<PlayerSimilarityPanelProps> = ({
   dbKey,
   dbIdentity,
   filter,
+  runFolders = [],
+  loadedRun = null,
+  onConsumedLoadedRun,
+  onSavedRun,
   initialPlayerId = null,
+  initialPlayerName = null,
   onNotify,
 }) => {
   const { lang, tr } = useI18n();
@@ -999,13 +1597,17 @@ export const PlayerSimilarityPanel: React.FC<PlayerSimilarityPanelProps> = ({
   const [playerBId, setPlayerBId] = useState<string>('');
   const [scanTargetId, setScanTargetId] = useState<string>('');
   const [minHandsText, setMinHandsText] = useState('100');
-  const minHands = Math.max(1, Math.floor(Number(minHandsText) || 100));
+  const minHands = parseMinHands(minHandsText, 100);
 
   const [pairSim, setPairSim] = useState<SimilarityPair | null>(null);
   const [pairSimMs, setPairSimMs] = useState<number | null>(null);
   const [runningPair, setRunningPair] = useState(false);
 
   const [scanRes, setScanRes] = useState<AntiFraudSimilarityResponse | null>(null);
+  const [scanLimit, setScanLimit] = useState<60 | 120 | 200>(60);
+  const [pairSearch, setPairSearch] = useState('');
+  const [pairFilterShared, setPairFilterShared] = useState(false);
+  const [pairFilterH2h, setPairFilterH2h] = useState(false);
   const [runningScan, setRunningScan] = useState(false);
   const [showExtraCols, setShowExtraCols] = useState(false);
   const [selectedScanPair, setSelectedScanPair] = useState<SimilarityPair | null>(null);
@@ -1082,9 +1684,106 @@ export const PlayerSimilarityPanel: React.FC<PlayerSimilarityPanelProps> = ({
   const [loadingPortraits, setLoadingPortraits] = useState(false);
   const [onlyDivergent, setOnlyDivergent] = useState(false);
   const [playerQuery, setPlayerQuery] = useState('');
+  const [savedRestoreChecked, setSavedRestoreChecked] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [savedMeta, setSavedMeta] = useState<{
+    runId?: number | null;
+    title?: string;
+    createdAt?: number;
+    dbSig?: string | null;
+    isStale?: boolean;
+  } | null>(null);
+  const [scanSnap, setScanSnap] = useState<{
+    minHands: number;
+    scanLimit: number;
+    focusPlayerId: number | null;
+    filter: FilterSpec | null;
+    dbUuid: string | null;
+    dbSig: string | null;
+  } | null>(null);
+  const [saveModalOpen, setSaveModalOpen] = useState(false);
+  const [saveTitle, setSaveTitle] = useState('');
+  const [saveFolder, setSaveFolder] = useState('');
+
   const scanAbortRef = useRef<AbortController | null>(null);
   const pairAbortRef = useRef<AbortController | null>(null);
   const portraitAbortRef = useRef<AbortController | null>(null);
+  const userScannedRef = useRef<boolean>(false);
+  const lastAutoRestoreDbRef = useRef<string>('');
+  const lastPlayersKeyRef = useRef<string>('');
+  const lastPairKeyRef = useRef<string>('');
+  const lastPortraitKeyRef = useRef<string>('');
+
+  const hydrateSimilarityRun = useCallback(
+    (detail: ResearchRunDetail, switchToScan = true): boolean => {
+      const raw = detail.payload as unknown as AntiFraudSimilarityResponse | null;
+      if (!raw || typeof raw.players_compared !== 'number' || !Array.isArray(raw.pairs)) {
+        return false;
+      }
+      userScannedRef.current = true;
+      const p = (detail.params ?? {}) as Record<string, unknown>;
+      if (typeof p.min_hands === 'number' && Number.isFinite(p.min_hands) && p.min_hands >= 0) {
+        setMinHandsText(String(Math.round(p.min_hands)));
+      }
+      if (p.scan_limit === 200 || p.scan_limit === 120 || p.scan_limit === 60) {
+        setScanLimit(p.scan_limit);
+      }
+      if (typeof p.focus_player_id === 'number' && p.focus_player_id > 0) {
+        setScanTargetId(String(p.focus_player_id));
+      } else if (p.focus_player_id === null) {
+        setScanTargetId('');
+      }
+      const targetId = typeof p.focus_player_id === 'number' ? p.focus_player_id : null;
+      const restoredLimit = p.scan_limit === 200 || p.scan_limit === 120 || p.scan_limit === 60 ? p.scan_limit : 120;
+      const restoredMinHands =
+        typeof p.min_hands === 'number' && Number.isFinite(p.min_hands) && p.min_hands >= 0
+          ? Math.round(p.min_hands)
+          : 100;
+      const restoredFilter =
+        p.filter && typeof p.filter === 'object' && !Array.isArray(p.filter)
+          ? (p.filter as FilterSpec)
+          : null;
+      const restoredDbUuid =
+        detail.db_uuid ??
+        raw.db_uuid ??
+        (typeof p.db_uuid === 'string' ? p.db_uuid : null);
+      const restoredDbSig =
+        detail.db_snapshot_sig ??
+        raw.db_snapshot_sig ??
+        (typeof p.db_snapshot_sig === 'string' ? p.db_snapshot_sig : null);
+      setScanSnap({
+        minHands: restoredMinHands,
+        scanLimit: restoredLimit,
+        focusPlayerId: targetId,
+        filter: restoredFilter,
+        dbUuid: restoredDbUuid,
+        dbSig: restoredDbSig,
+      });
+      const filtered = (targetId
+        ? raw.pairs.filter((pair) => pair.player_a_id === targetId || pair.player_b_id === targetId)
+        : [...raw.pairs]
+      ).sort((a, b) => {
+        const relA = countCoveredComponents(a.components) >= 3 ? 1 : 0;
+        const relB = countCoveredComponents(b.components) >= 3 ? 1 : 0;
+        if (relA !== relB) return relB - relA;
+        return (b.overall_similarity ?? -1) - (a.overall_similarity ?? -1);
+      });
+      setScanRes(raw);
+      setSelectedScanPair(filtered[0] ?? null);
+      if (switchToScan) {
+        setMode('scan');
+      }
+      setSavedMeta({
+        runId: detail.run_id,
+        title: detail.title,
+        createdAt: detail.created_at,
+        dbSig: restoredDbSig,
+        isStale: detail.is_stale,
+      });
+      return true;
+    },
+    []
+  );
 
   useEffect(() => {
     scanAbortRef.current?.abort();
@@ -1093,6 +1792,16 @@ export const PlayerSimilarityPanel: React.FC<PlayerSimilarityPanelProps> = ({
     pairAbortRef.current = null;
     portraitAbortRef.current?.abort();
     portraitAbortRef.current = null;
+    userScannedRef.current = false;
+    lastAutoRestoreDbRef.current = '';
+    lastPlayersKeyRef.current = '';
+    lastPairKeyRef.current = '';
+    lastPortraitKeyRef.current = '';
+    setSavedRestoreChecked(false);
+    setSavedMeta(null);
+    setScanSnap(null);
+    setSaveModalOpen(false);
+    setSaving(false);
     setScanRes(null);
     setSelectedScanPair(null);
     setPairSim(null);
@@ -1103,6 +1812,9 @@ export const PlayerSimilarityPanel: React.FC<PlayerSimilarityPanelProps> = ({
     setRunningPair(false);
     setLoadingPortraits(false);
     setPlayerQuery('');
+    setPairSearch('');
+    setPairFilterShared(false);
+    setPairFilterH2h(false);
     setPlayerAId(initialPlayerId ? String(initialPlayerId) : '');
     setPlayerBId('');
     setScanTargetId('');
@@ -1117,22 +1829,96 @@ export const PlayerSimilarityPanel: React.FC<PlayerSimilarityPanelProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [stableDb]);
 
-  // Live server-side player search across ALL players in DB (no 150-player blind spot!)
+  // Restore latest saved Clones & Links scan before permitting auto-scan
   useEffect(() => {
     if (!visible || !stableDb) return;
+    if (lastAutoRestoreDbRef.current === stableDb) return;
+    if (loadedRun?.kind === 'antifraud_similarity') {
+      lastAutoRestoreDbRef.current = stableDb;
+      setSavedRestoreChecked(true);
+      return;
+    }
+    let cancelled = false;
+    api
+      .listResearch({ kind: 'antifraud_similarity', limit: 1 })
+      .then((listRes) => {
+        if (cancelled || userScannedRef.current || listRes.runs.length === 0) return;
+        return api.getResearchRun(listRes.runs[0].run_id, listRes.current_db_uuid).then((detail) => {
+          if (cancelled || userScannedRef.current) return;
+          hydrateSimilarityRun(detail, !initialPlayerId);
+        });
+      })
+      .catch(() => {
+        // ignore transient auto-restore errors
+      })
+      .finally(() => {
+        if (!cancelled) {
+          lastAutoRestoreDbRef.current = stableDb;
+          setSavedRestoreChecked(true);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [visible, stableDb, loadedRun, initialPlayerId, hydrateSimilarityRun]);
+
+  useEffect(() => {
+    if (!loadedRun || loadedRun.kind !== 'antifraud_similarity') return;
+    lastAutoRestoreDbRef.current = stableDb;
+    userScannedRef.current = true;
+    setSavedRestoreChecked(true);
+    hydrateSimilarityRun(loadedRun, true);
+    onConsumedLoadedRun?.();
+  }, [loadedRun, stableDb, hydrateSimilarityRun, onConsumedLoadedRun]);
+
+  // Live server-side player search across ALL players in DB (no 150-player blind spot!)
+  useEffect(() => {
+    if (!visible || !dbKey) return;
+    const selectedIds = [
+      playerAId,
+      playerBId,
+      scanTargetId,
+      initialPlayerId ? String(initialPlayerId) : '',
+    ].filter((v, i, arr) => /^\d+$/.test(v) && Number(v) > 0 && arr.indexOf(v) === i);
+    const key = `${dbKey}|${playerQuery.trim()}|${selectedIds.join(',')}`;
+    if (lastPlayersKeyRef.current === key) return;
     const ac = new AbortController();
     const id = window.setTimeout(() => {
+      lastPlayersKeyRef.current = key;
       api
         .listPlayers({ q: playerQuery.trim() || undefined, limit: 150, sort: 'hands' }, ac.signal)
-        .then((res) => {
+        .then(async (res) => {
           if (ac.signal.aborted) return;
-          setPlayers((prev) => {
-            // Preserve currently selected Player A / B options even while filtering by query
-            const keep = prev.filter(
-              (p) => String(p.player_id) === playerAId || String(p.player_id) === playerBId
+          const seen = new Set(res.players.map((p) => p.player_id));
+          const missingIds = selectedIds
+            .map((v) => Number(v))
+            .filter((pid) => Number.isFinite(pid) && pid > 0 && !seen.has(pid));
+          let fetchedSelected: PlayerDto[] = [];
+          if (missingIds.length > 0) {
+            const extra = await Promise.all(
+              missingIds.map((pid) =>
+                api
+                  .listPlayers({ player_id: pid, limit: 1 }, ac.signal)
+                  .then((r) => r.players[0] ?? null)
+                  .catch(() => null)
+              )
             );
-            const seen = new Set(res.players.map((p) => p.player_id));
-            return [...res.players, ...keep.filter((p) => !seen.has(p.player_id))];
+            if (ac.signal.aborted) return;
+            fetchedSelected = extra.filter((p): p is PlayerDto => p !== null);
+          }
+          const fetchedIds = new Set(fetchedSelected.map((p) => p.player_id));
+          setPlayers((prev) => {
+            // Refresh selected options outside the search slice; keep previous only if lookup returned empty
+            const keep = prev.filter(
+              (p) =>
+                !seen.has(p.player_id) &&
+                !fetchedIds.has(p.player_id) &&
+                (String(p.player_id) === playerAId ||
+                  String(p.player_id) === playerBId ||
+                  String(p.player_id) === scanTargetId ||
+                  (initialPlayerId ? p.player_id === initialPlayerId : false))
+            );
+            return [...res.players, ...fetchedSelected, ...keep];
           });
           if (!playerQuery.trim() && res.players.length >= 2) {
             const firstId = String(initialPlayerId || res.players[0].player_id);
@@ -1153,7 +1939,7 @@ export const PlayerSimilarityPanel: React.FC<PlayerSimilarityPanelProps> = ({
       ac.abort();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [stableDb, initialPlayerId, playerQuery, visible]);
+  }, [dbKey, initialPlayerId, playerQuery, visible, playerAId, playerBId, scanTargetId]);
 
   useEffect(() => {
     if (initialPlayerId) {
@@ -1168,21 +1954,26 @@ export const PlayerSimilarityPanel: React.FC<PlayerSimilarityPanelProps> = ({
 
   // Auto-compute 6-component pair similarity whenever Player A & B change in Pair mode
   useEffect(() => {
-    if (!visible || !stableDb || mode !== 'pair') {
+    if (mode !== 'pair') {
       pairAbortRef.current?.abort();
       pairAbortRef.current = null;
       setRunningPair(false);
       return;
     }
+    if (!visible || !dbKey || !savedRestoreChecked) return;
     const idA = Number(playerAId) || null;
     const idB = Number(playerBId) || null;
     if (!idA || !idB || idA === idB) {
       pairAbortRef.current?.abort();
       pairAbortRef.current = null;
+      lastPairKeyRef.current = '';
       setRunningPair(false);
       setPairSim(null);
       return;
     }
+    const pairKey = `${dbKey}|${idA}|${idB}|${JSON.stringify(filter ?? null)}`;
+    if (lastPairKeyRef.current === pairKey) return;
+    lastPairKeyRef.current = pairKey;
     pairAbortRef.current?.abort();
     const ac = new AbortController();
     pairAbortRef.current = ac;
@@ -1214,24 +2005,23 @@ export const PlayerSimilarityPanel: React.FC<PlayerSimilarityPanelProps> = ({
           setRunningPair(false);
         }
       });
-    return () => {
-      ac.abort();
-      if (pairAbortRef.current === ac) pairAbortRef.current = null;
-    };
-  }, [visible, stableDb, mode, playerAId, playerBId, filter, onNotify]);
+  }, [visible, dbKey, savedRestoreChecked, mode, playerAId, playerBId, filter, onNotify, tr]);
 
   // Auto-load portraits for the currently active pair (works in BOTH Pair & Scan modes!)
   useEffect(() => {
-    if (!visible || !stableDb || !activeIdA || !activeIdB || activeIdA === activeIdB) {
+    if (!visible || !dbKey) return;
+    if (!activeIdA || !activeIdB || activeIdA === activeIdB) {
       portraitAbortRef.current?.abort();
       portraitAbortRef.current = null;
+      lastPortraitKeyRef.current = '';
       setLoadingPortraits(false);
-      if (!activeIdA || !activeIdB || activeIdA === activeIdB) {
-        setPortraitA(null);
-        setPortraitB(null);
-      }
+      setPortraitA(null);
+      setPortraitB(null);
       return;
     }
+    const portraitKey = `${dbKey}|${activeIdA}|${activeIdB}|${JSON.stringify(filter ?? null)}`;
+    if (lastPortraitKeyRef.current === portraitKey) return;
+    lastPortraitKeyRef.current = portraitKey;
     portraitAbortRef.current?.abort();
     const ac = new AbortController();
     portraitAbortRef.current = ac;
@@ -1252,37 +2042,48 @@ export const PlayerSimilarityPanel: React.FC<PlayerSimilarityPanelProps> = ({
           setLoadingPortraits(false);
         }
       });
-    return () => {
-      ac.abort();
-      if (portraitAbortRef.current === ac) portraitAbortRef.current = null;
-    };
-  }, [visible, stableDb, activeIdA, activeIdB, filter]);
+  }, [visible, dbKey, activeIdA, activeIdB, filter]);
 
   const handleScanClones = async () => {
+    userScannedRef.current = true;
     scanAbortRef.current?.abort();
     const ac = new AbortController();
     scanAbortRef.current = ac;
     setRunningScan(true);
+    const snapMinHands = minHands;
+    const snapScanLimit = scanLimit;
+    const snapFilter = filter ?? null;
+    const targetId = Number(scanTargetId) || null;
     try {
-      const targetId = Number(scanTargetId) || null;
-      // Fetch unfiltered top-60 players by hands so Pair-mode search query NEVER silently truncates Clone Scan!
+      // Fetch unfiltered top-N players by hands so search query NEVER silently truncates Clone Scan!
       const topRes = await api
-        .listPlayers({ limit: 60, sort: 'hands' }, ac.signal)
-        .catch(() => ({ players: players.slice(0, 60), total: players.length }));
+        .listPlayers({ limit: snapScanLimit, sort: 'hands' }, ac.signal)
+        .catch(() => ({ players: players.slice(0, snapScanLimit), total: players.length }));
       if (ac.signal.aborted) return;
       const topPool = topRes.players.map((p) => p.player_id);
       if (targetId && !topPool.includes(targetId)) topPool.unshift(targetId);
       const res = await api.runSimilarity(
         {
           player_ids: topPool.length ? topPool : undefined,
-          min_hands: minHands,
+          min_hands: snapMinHands,
           top_pairs: 200,
           include_detectors: true,
-          filter,
+          filter: snapFilter,
+          save: true,
+          scan_limit: snapScanLimit,
+          focus_player_id: targetId,
         },
         ac.signal
       );
       if (ac.signal.aborted) return;
+      setScanSnap({
+        minHands: snapMinHands,
+        scanLimit: snapScanLimit,
+        focusPlayerId: targetId,
+        filter: snapFilter,
+        dbUuid: res.db_uuid ?? null,
+        dbSig: res.db_snapshot_sig ?? null,
+      });
       setScanRes(res);
       const filtered = (targetId
         ? res.pairs.filter((p) => p.player_a_id === targetId || p.player_b_id === targetId)
@@ -1294,6 +2095,15 @@ export const PlayerSimilarityPanel: React.FC<PlayerSimilarityPanelProps> = ({
         return (b.overall_similarity ?? -1) - (a.overall_similarity ?? -1);
       });
       setSelectedScanPair(filtered[0] ?? null);
+      setSavedMeta({
+        runId: res.saved_run_id ?? null,
+        createdAt: Math.floor(Date.now() / 1000),
+        dbSig: res.db_snapshot_sig ?? null,
+        isStale: false,
+      });
+      if (res.saved_run_id != null) {
+        onSavedRun?.(res.saved_run_id);
+      }
       onNotify(
         'good',
         tr(
@@ -1312,43 +2122,146 @@ export const PlayerSimilarityPanel: React.FC<PlayerSimilarityPanelProps> = ({
     }
   };
 
-  // Auto-run clone scan once when user switches to "Найти двойников" and hasn't scanned yet
+  const openSimilaritySaveModal = () => {
+    if (!scanRes) return;
+    setSaveTitle(
+      savedMeta?.title?.trim() ||
+        tr(
+          `Клоны и связи · ${scanRes.players_compared} игроков (${scanRes.pairs.length} пар)`,
+          `Clones & Links · ${scanRes.players_compared} players (${scanRes.pairs.length} pairs)`
+        )
+    );
+    setSaveModalOpen(true);
+  };
+
+  const handleConfirmSimilaritySave = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!scanRes || !saveTitle.trim()) return;
+    setSaving(true);
+    try {
+      const saved = await api.saveResearchRun({
+        title: saveTitle.trim(),
+        kind: 'antifraud_similarity',
+        folder: saveFolder.trim(),
+        expected_db_uuid: scanSnap?.dbUuid ?? scanRes.db_uuid ?? undefined,
+        params: {
+          min_hands: scanSnap?.minHands ?? minHands,
+          top_pairs: 200,
+          scan_limit: scanSnap?.scanLimit ?? scanLimit,
+          focus_player_id: scanSnap ? scanSnap.focusPlayerId : Number(scanTargetId) || null,
+          players_compared: scanRes.players_compared,
+          include_detectors: true,
+          filter: scanSnap ? scanSnap.filter : (filter ?? null),
+          run_ms: scanRes.run_ms,
+          db_uuid: scanSnap?.dbUuid ?? scanRes.db_uuid ?? undefined,
+          db_snapshot_sig: scanSnap?.dbSig ?? scanRes.db_snapshot_sig ?? savedMeta?.dbSig ?? null,
+        },
+        payload: scanRes as unknown as Record<string, unknown>,
+      });
+      setSavedMeta((prev) => ({
+        runId: saved.run_id,
+        title: saved.title,
+        createdAt: saved.created_at,
+        dbSig: saved.db_snapshot_sig ?? scanRes.db_snapshot_sig ?? null,
+        isStale: saved.is_stale ?? prev?.isStale ?? false,
+      }));
+      setSaveModalOpen(false);
+      onNotify(
+        'good',
+        tr(
+          `Скан клонов «${saved.title}» сохранён мгновенно без пересчёта`,
+          `Clone scan "${saved.title}" saved instantly without recomputation`
+        )
+      );
+      onSavedRun?.(saved.run_id);
+    } catch (err: unknown) {
+      onNotify('bad', formatSaveResearchError(err, tr));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  // Auto-run clone scan once when user switches to "Найти двойников" and hasn't restored/scanned yet
   useEffect(() => {
-    if (!visible) return;
-    if (mode === 'scan' && !scanRes && !runningScan && players.length >= 2) {
+    if (!visible || !savedRestoreChecked || loadedRun?.kind === 'antifraud_similarity') return;
+    if (mode === 'scan' && !scanRes && !runningScan && players.length >= 2 && !userScannedRef.current) {
       void handleScanClones();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [mode, players.length, visible]);
+  }, [mode, players.length, visible, savedRestoreChecked, loadedRun, scanRes, runningScan]);
 
-  const playerOptions = useMemo(
-    () =>
-      players.map((p) => ({
-        value: String(p.player_id),
-        label: `${p.name} (${roomLabel(p.room)}, ${fmtInt(p.hands)})`,
-      })),
-    [players]
-  );
+  const playerOptions = useMemo(() => {
+    const opts = players.map((p) => ({
+      value: String(p.player_id),
+      label: `${p.name} (${roomLabel(p.room)}, ${fmtInt(p.hands)})`,
+    }));
+    const ensureOption = (idStr: string, fallbackName?: string | null) => {
+      if (!idStr || opts.some((o) => o.value === idStr)) return;
+      if (portraitA && String(portraitA.player_id) === idStr) {
+        opts.unshift({
+          value: idStr,
+          label: `${portraitA.player_name} (${roomLabel(portraitA.room)}, ${fmtInt(portraitA.hands)})`,
+        });
+        return;
+      }
+      if (portraitB && String(portraitB.player_id) === idStr) {
+        opts.unshift({
+          value: idStr,
+          label: `${portraitB.player_name} (${roomLabel(portraitB.room)}, ${fmtInt(portraitB.hands)})`,
+        });
+        return;
+      }
+      opts.unshift({
+        value: idStr,
+        label: fallbackName ? `${fallbackName} (#${idStr})` : `#${idStr}`,
+      });
+    };
+    if (initialPlayerId) {
+      ensureOption(String(initialPlayerId), initialPlayerName);
+    }
+    ensureOption(playerAId, initialPlayerId && String(initialPlayerId) === playerAId ? initialPlayerName : null);
+    ensureOption(playerBId, null);
+    ensureOption(scanTargetId, null);
+    return opts;
+  }, [players, initialPlayerId, initialPlayerName, playerAId, playerBId, scanTargetId, portraitA, portraitB]);
 
   const scanTargetOptions = useMemo(
-    () => [{ value: '', label: tr('Все пары в базе', 'All Pairs in DB') }, ...playerOptions],
-    [playerOptions, tr]
+    () => [
+      {
+        value: '',
+        label: tr(`Все пары (топ-${scanLimit} по рукам)`, `All Pairs (Top ${scanLimit} by hands)`),
+      },
+      ...playerOptions,
+    ],
+    [playerOptions, scanLimit, tr]
   );
 
   const visibleScanPairs = useMemo(() => {
     if (!scanRes) return [];
     const targetId = Number(scanTargetId) || null;
-    const base = targetId
-      ? scanRes.pairs.filter((p) => p.player_a_id === targetId || p.player_b_id === targetId)
-      : [...scanRes.pairs];
+    const pq = pairSearch.trim().toLowerCase();
+    const base = scanRes.pairs.filter((p) => {
+      if (targetId && p.player_a_id !== targetId && p.player_b_id !== targetId) return false;
+      if (pairFilterShared && !((p.shared_tables ?? 0) > 0 || p.flags.some((f) => f === 'coseat' || f === 'elevated_coseat'))) {
+        return false;
+      }
+      if (pairFilterH2h && !p.flags.some((f) => f === 'chipdump' || f === 'h2h_transfer_anomaly' || f === 'h2h_constant_transfer')) {
+        return false;
+      }
+      if (pq) {
+        const hay = `${p.player_a_name} ${p.player_b_name}`.toLowerCase();
+        if (!hay.includes(pq)) return false;
+      }
+      return true;
+    });
     // Always rank reliable pairs (covered >= 3 axes) above low-coverage 1/6 noise!
-    return base.sort((a, b) => {
+    return [...base].sort((a, b) => {
       const relA = countCoveredComponents(a.components) >= 3 ? 1 : 0;
       const relB = countCoveredComponents(b.components) >= 3 ? 1 : 0;
       if (relA !== relB) return relB - relA;
       return (b.overall_similarity ?? -1) - (a.overall_similarity ?? -1);
     });
-  }, [scanRes, scanTargetId]);
+  }, [scanRes, scanTargetId, pairSearch, pairFilterShared, pairFilterH2h]);
 
   // Keep selectedScanPair strictly in sync with visibleScanPairs (never show a stale portrait!)
   useEffect(() => {
@@ -1403,7 +2316,29 @@ export const PlayerSimilarityPanel: React.FC<PlayerSimilarityPanelProps> = ({
     [portraitA]
   );
 
-  const activeSimCard = mode === 'pair' ? pairSim : selectedScanPair;
+  const activeSimCard: SimilarityPair | null = (() => {
+    if (mode !== 'pair') return selectedScanPair;
+    if (!pairSim || !activeIdA || !activeIdB || activeIdA === activeIdB) return null;
+    if (pairSim.player_a_id === activeIdA && pairSim.player_b_id === activeIdB) {
+      return pairSim;
+    }
+    if (pairSim.player_a_id === activeIdB && pairSim.player_b_id === activeIdA) {
+      return {
+        ...pairSim,
+        player_a_id: pairSim.player_b_id,
+        player_a_name: pairSim.player_b_name,
+        player_b_id: pairSim.player_a_id,
+        player_b_name: pairSim.player_a_name,
+        h2h_net_a_to_b_bb:
+          pairSim.h2h_net_a_to_b_bb == null
+            ? null
+            : pairSim.h2h_net_a_to_b_bb === 0
+              ? 0
+              : -pairSim.h2h_net_a_to_b_bb,
+      };
+    }
+    return null;
+  })();
   const activeCovered = activeSimCard ? countCoveredComponents(activeSimCard.components) : 0;
   const simVerdict = similarityLevel(activeSimCard?.overall_similarity, activeCovered, lang);
 
@@ -1419,9 +2354,9 @@ export const PlayerSimilarityPanel: React.FC<PlayerSimilarityPanelProps> = ({
     : [];
 
   return (
-    <div style={{ flex: '1 1 0', minHeight: 0, display: 'flex', flexDirection: 'column', gap: 10 }}>
+    <div className="af-flex-pane" style={{ gap: 10 }}>
       {/* Crystal-Clear Single-Purpose Top Bar (ONE explicit mode switch, ZERO competing buttons!) */}
-      <div className="pd-panel" style={{ padding: '9px 12px', display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 10 }}>
+      <div className="pd-panel" style={{ flex: 'none', padding: '9px 12px', display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 10 }}>
         <div className="pd-seg" role="group" aria-label={tr('Режим анализа сходства', 'Similarity analysis mode')}>
           <button type="button" aria-pressed={mode === 'pair'} onClick={() => setMode('pair')}>
             {tr('Сравнить 2 игроков', 'Compare 2 Players')}
@@ -1433,18 +2368,31 @@ export const PlayerSimilarityPanel: React.FC<PlayerSimilarityPanelProps> = ({
 
         {mode === 'pair' ? (
           <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8, flex: '1 1 auto' }}>
-            <div style={{ position: 'relative', display: 'inline-flex', alignItems: 'center', width: 170 }}>
+            <div style={{ position: 'relative', display: 'inline-flex', alignItems: 'center', width: 175 }}>
               <Search size={13} style={{ position: 'absolute', left: 9, color: 'var(--faint)', pointerEvents: 'none' }} />
               <input
                 className="pd-input"
-                style={{ width: '100%', paddingLeft: 28, height: 29 }}
+                data-testid="sim-player-search"
+                style={{ width: '100%', paddingLeft: 28, paddingRight: playerQuery ? 24 : 8, height: 29 }}
                 value={playerQuery}
                 onChange={(e) => setPlayerQuery(e.target.value)}
                 placeholder={tr('Найти ник в базе...', 'Find nick in DB...')}
               />
+              {playerQuery ? (
+                <button
+                  type="button"
+                  className="pd-btn xs ghost icon-only"
+                  style={{ position: 'absolute', right: 2 }}
+                  aria-label={tr('Очистить поиск игрока', 'Clear player search')}
+                  onClick={() => setPlayerQuery('')}
+                >
+                  <X size={11} />
+                </button>
+              ) : null}
             </div>
             <PdSelect
               size="sm"
+              testId="sim-player-a-select"
               ariaLabel={tr('Игрок A', 'Player A')}
               style={{ width: 230 }}
               value={playerAId}
@@ -1454,6 +2402,7 @@ export const PlayerSimilarityPanel: React.FC<PlayerSimilarityPanelProps> = ({
             <span className="dim" style={{ fontWeight: 700, fontSize: 12 }}>vs</span>
             <PdSelect
               size="sm"
+              testId="sim-player-b-select"
               ariaLabel={tr('Игрок B', 'Player B')}
               style={{ width: 230 }}
               value={playerBId}
@@ -1469,26 +2418,100 @@ export const PlayerSimilarityPanel: React.FC<PlayerSimilarityPanelProps> = ({
           </div>
         ) : (
           <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8, flex: '1 1 auto' }}>
+            <div style={{ position: 'relative', display: 'inline-flex', alignItems: 'center', width: 175 }}>
+              <Search size={13} style={{ position: 'absolute', left: 9, color: 'var(--faint)', pointerEvents: 'none' }} />
+              <input
+                className="pd-input"
+                data-testid="sim-scan-player-search"
+                style={{ width: '100%', paddingLeft: 28, paddingRight: playerQuery ? 24 : 8, height: 29 }}
+                value={playerQuery}
+                onChange={(e) => setPlayerQuery(e.target.value)}
+                placeholder={tr('Найти ник в базе...', 'Find nick in DB...')}
+              />
+              {playerQuery ? (
+                <button
+                  type="button"
+                  className="pd-btn xs ghost icon-only"
+                  style={{ position: 'absolute', right: 2 }}
+                  aria-label={tr('Очистить поиск игрока', 'Clear player search')}
+                  onClick={() => setPlayerQuery('')}
+                >
+                  <X size={11} />
+                </button>
+              ) : null}
+            </div>
             <PdSelect
               size="sm"
+              testId="sim-scan-scope-select"
               ariaLabel={tr('Область поиска', 'Scan scope')}
-              style={{ width: 235 }}
+              style={{ width: 245 }}
               value={scanTargetId}
               options={scanTargetOptions}
               onChange={setScanTargetId}
+            />
+            <PdSelect<string>
+              size="sm"
+              testId="sim-scan-limit-select"
+              ariaLabel={tr('Охват игроков для скана', 'Top players limit')}
+              style={{ width: 115 }}
+              value={String(scanLimit)}
+              options={[
+                { value: '60', label: tr('Топ 60', 'Top 60') },
+                { value: '120', label: tr('Топ 120', 'Top 120') },
+                { value: '200', label: tr('Топ 200', 'Top 200') },
+              ]}
+              onChange={(v) => setScanLimit(v === '200' ? 200 : v === '120' ? 120 : 60)}
             />
             <label style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 12, color: 'var(--dim)' }}>
               {tr('Мин. рук:', 'Min hands:')}
               <input
                 className="pd-input"
                 type="number"
-                min={1}
+                min={0}
                 style={{ width: 76, height: 29 }}
                 value={minHandsText}
                 onChange={(e) => setMinHandsText(e.target.value)}
               />
             </label>
-            <div style={{ display: 'inline-flex', gap: 6, marginLeft: 'auto', alignItems: 'center' }}>
+            <div style={{ display: 'inline-flex', flexWrap: 'wrap', gap: 6, marginLeft: 'auto', alignItems: 'center' }}>
+              {savedMeta ? (
+                <span className="pd-badge" data-testid="af-similarity-saved-badge" style={{ fontSize: 10.5 }}>
+                  {tr('Сохранено', 'Saved')}
+                  {savedMeta.createdAt ? ` · ${fmtDateCompact(savedMeta.createdAt)}` : ''}
+                </span>
+              ) : null}
+              {scanRes && scanSnap && !filtersStructurallyEqual(scanSnap.filter, filter ?? null) ? (
+                <span
+                  className="pd-badge"
+                  data-testid="af-similarity-filter-mismatch"
+                  title={tr(
+                    'Фильтр в шапке изменился после запуска скана клонов — сохранение фиксирует исходный фильтр расчёта',
+                    'Header filter changed since clone scan was run — saving keeps the original computed filter'
+                  )}
+                  style={{
+                    fontSize: 10.5,
+                    borderColor: 'rgba(245, 179, 66, 0.55)',
+                    color: '#f5b342',
+                    background: 'rgba(245, 179, 66, 0.12)',
+                  }}
+                >
+                  {tr('Фильтр изменён', 'Filter changed')}
+                </span>
+              ) : null}
+              {savedMeta?.isStale ? (
+                <span
+                  className="pd-badge"
+                  data-testid="af-similarity-stale-badge"
+                  style={{
+                    fontSize: 10.5,
+                    borderColor: 'rgba(245, 179, 66, 0.55)',
+                    color: '#f5b342',
+                    background: 'rgba(245, 179, 66, 0.12)',
+                  }}
+                >
+                  {tr('База обновилась', 'DB updated')}
+                </span>
+              ) : null}
               {runningScan ? (
                 <button
                   type="button"
@@ -1512,6 +2535,17 @@ export const PlayerSimilarityPanel: React.FC<PlayerSimilarityPanelProps> = ({
               >
                 <Play size={13} />
                 {runningScan ? tr('Поиск...', 'Scanning...') : tr('Запустить скан', 'Run Scan')}
+              </button>
+              <button
+                type="button"
+                className="pd-btn sm"
+                data-testid="af-similarity-save-btn"
+                disabled={runningScan || saving || !scanRes}
+                onClick={openSimilaritySaveModal}
+                title={tr('Сохранить снимок в новую папку/имя без пересчёта', 'Save snapshot under custom title/folder without recomputing')}
+              >
+                <Save size={13} />
+                {saving ? tr('Сохраняю…', 'Saving…') : tr('Сохранить как…', 'Save As…')}
               </button>
             </div>
           </div>
@@ -1575,17 +2609,43 @@ export const PlayerSimilarityPanel: React.FC<PlayerSimilarityPanelProps> = ({
             </div>
             <div className="sim-meta-line">
               <span className="faint">H2H (A → B)</span>
-              <b>{fmtSigned(activeSimCard.h2h_net_a_to_b_bb, 1)} bb</b>
+              <b>
+                {activeSimCard.h2h_net_a_to_b_bb == null
+                  ? '--'
+                  : `${fmtSigned(activeSimCard.h2h_net_a_to_b_bb, 1, ' bb')}${activeSimCard.h2h_hands != null ? ` (n=${fmtInt(activeSimCard.h2h_hands)})` : ''}`}
+              </b>
             </div>
-            {activeSimCard.flags.length > 0 ? (
-              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, marginTop: 2 }}>
-                {activeSimCard.flags.map((f) => (
-                  <span key={f} className="pd-badge gold" style={{ fontSize: 10 }}>
-                    {similarityFlagRu(f, lang)}
-                  </span>
-                ))}
+            {activeSimCard.h2h_transfer_std_dev_bb != null ||
+            activeSimCard.h2h_z_score != null ||
+            activeSimCard.h2h_p_value != null ? (
+              <div className="sim-meta-line" data-testid="sim-h2h-stats">
+                <span className="faint">H2H σ / z / p</span>
+                <b className="num" style={{ whiteSpace: 'nowrap' }}>
+                  σ={fmtNum(activeSimCard.h2h_transfer_std_dev_bb, 1)} · z={fmtNum(activeSimCard.h2h_z_score, 2)} · p={fmtPValue(activeSimCard.h2h_p_value)}
+                </b>
               </div>
             ) : null}
+            {activeSimCard.h2h_constant_transfer ? (
+              <div className="sim-meta-line" data-testid="sim-h2h-constant-note">
+                <span className="pd-badge gold" style={{ fontSize: 10 }}>
+                  {tr('Постоянный перелив H2H (σ=0)', 'Constant H2H Transfer (σ=0)')}
+                </span>
+              </div>
+            ) : null}
+            {(() => {
+              const visibleFlags = activeSimCard.flags.filter(
+                (f) => !(activeSimCard.h2h_constant_transfer && f === 'h2h_constant_transfer')
+              );
+              return visibleFlags.length > 0 ? (
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, marginTop: 2 }}>
+                  {visibleFlags.map((f) => (
+                    <span key={f} className="pd-badge gold" style={{ fontSize: 10 }}>
+                      {similarityFlagRu(f, lang)}
+                    </span>
+                  ))}
+                </div>
+              ) : null;
+            })()}
           </div>
         </div>
       ) : null}
@@ -1601,14 +2661,42 @@ export const PlayerSimilarityPanel: React.FC<PlayerSimilarityPanelProps> = ({
           className="pd-panel scroll-col sim-scan-top"
           style={{ flex: `0 0 ${scanTopPct}%`, minHeight: 140 }}
         >
-          <div className="pd-panel-head">
+          <div className="pd-panel-head" style={{ gap: 8, flexWrap: 'wrap' }}>
             <h3 className="pd-panel-title">
-              {tr('Найденные пары', 'Found Pairs')} ({visibleScanPairs.length})
+              {tr('Найденные пары', 'Found Pairs')} ({visibleScanPairs.length}
+              {scanRes && visibleScanPairs.length !== scanRes.pairs.length ? ` / ${scanRes.pairs.length}` : ''})
               <span className="faint" style={{ fontSize: 11.5, fontWeight: 400, marginLeft: 8 }}>
                 {tr('кликните строку для разбора портрета ниже', 'click a row to inspect portrait below')}
               </span>
             </h3>
-            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', marginLeft: 'auto' }}>
+              <div style={{ position: 'relative', display: 'inline-flex', alignItems: 'center', width: 160 }}>
+                <Search size={12} style={{ position: 'absolute', left: 8, color: 'var(--faint)', pointerEvents: 'none' }} />
+                <input
+                  className="pd-input xs"
+                  data-testid="sim-pairs-search"
+                  style={{ width: '100%', paddingLeft: 24, height: 26 }}
+                  value={pairSearch}
+                  onChange={(e) => setPairSearch(e.target.value)}
+                  placeholder={tr('Ник в таблице…', 'Filter pairs…')}
+                />
+              </div>
+              <button
+                type="button"
+                className={`pd-btn xs ${pairFilterShared ? 'active' : 'ghost'}`}
+                aria-pressed={pairFilterShared}
+                onClick={() => setPairFilterShared((v) => !v)}
+              >
+                {tr('Общие столы', 'Shared Tables')}
+              </button>
+              <button
+                type="button"
+                className={`pd-btn xs ${pairFilterH2h ? 'active' : 'ghost'}`}
+                aria-pressed={pairFilterH2h}
+                onClick={() => setPairFilterH2h((v) => !v)}
+              >
+                {tr('Аномалия H2H', 'H2H Anomaly')}
+              </button>
               <button
                 type="button"
                 className={`pd-btn xs ${showExtraCols ? 'active' : 'ghost'}`}
@@ -1699,10 +2787,28 @@ export const PlayerSimilarityPanel: React.FC<PlayerSimilarityPanelProps> = ({
                           <td className="num">{fmtSimPct(pair.components.post_by_hand)}</td>
                           {showExtraCols ? (
                             <>
-                              <td className="num">{fmtNum(pair.chi2_p_value, 2)}</td>
+                              <td className="num">{fmtPValue(pair.chi2_p_value)}</td>
                               <td className="num">{fmtInt(pair.shared_tables)}</td>
                               <td className="num">{fmtPct(pair.temporal_overlap_pct, 0)}</td>
-                              <td className="num">{fmtSigned(pair.h2h_net_a_to_b_bb, 1)}</td>
+                              <td
+                                className="num"
+                                title={
+                                  pair.h2h_hands != null
+                                    ? `H2H n=${pair.h2h_hands}, σ=${fmtNum(pair.h2h_transfer_std_dev_bb, 1)}, z=${fmtNum(pair.h2h_z_score, 2)}, p=${fmtPValue(pair.h2h_p_value)}`
+                                    : undefined
+                                }
+                              >
+                                {fmtSigned(pair.h2h_net_a_to_b_bb, 1)}
+                                {pair.h2h_constant_transfer ? (
+                                  <span className="faint" style={{ marginLeft: 4, fontSize: 10 }}>
+                                    (σ=0)
+                                  </span>
+                                ) : pair.h2h_z_score != null ? (
+                                  <span className="faint" style={{ marginLeft: 4, fontSize: 10 }}>
+                                    (z={fmtNum(pair.h2h_z_score, 1)})
+                                  </span>
+                                ) : null}
+                              </td>
                             </>
                           ) : null}
                           <td>
@@ -1860,6 +2966,54 @@ export const PlayerSimilarityPanel: React.FC<PlayerSimilarityPanelProps> = ({
         </div>
       </section>
       </div>
+
+      <Modal
+        open={saveModalOpen}
+        onClose={() => !saving && setSaveModalOpen(false)}
+        title={tr('Сохранить скан клонов и связей', 'Save Clones & Links Scan')}
+      >
+        <form onSubmit={(e) => void handleConfirmSimilaritySave(e)} style={{ display: 'grid', gap: 10 }}>
+          <label className="pots-field-col">
+            <span>{tr('Название', 'Title')}</span>
+            <input
+              className="pd-input"
+              data-testid="af-similarity-save-title-input"
+              required
+              autoFocus
+              value={saveTitle}
+              onChange={(e) => setSaveTitle(e.target.value)}
+            />
+          </label>
+          <label className="pots-field-col">
+            <span>{tr('Папка (через /)', 'Folder (use / for nested)')}</span>
+            <input
+              className="pd-input"
+              list="af-similarity-folders"
+              value={saveFolder}
+              onChange={(e) => setSaveFolder(e.target.value)}
+              placeholder={tr('Корень (без папки)', 'Root (no folder)')}
+            />
+            <datalist id="af-similarity-folders">
+              {runFolders.map((f) => (
+                <option key={f} value={f} />
+              ))}
+            </datalist>
+          </label>
+          <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 4 }}>
+            <button type="button" className="pd-btn" disabled={saving} onClick={() => setSaveModalOpen(false)}>
+              {tr('Отмена', 'Cancel')}
+            </button>
+            <button
+              type="submit"
+              className="pd-btn gold"
+              data-testid="af-similarity-save-confirm"
+              disabled={saving || !saveTitle.trim()}
+            >
+              {saving ? tr('Сохраняю…', 'Saving…') : tr('Сохранить', 'Save')}
+            </button>
+          </div>
+        </form>
+      </Modal>
     </div>
   );
 };

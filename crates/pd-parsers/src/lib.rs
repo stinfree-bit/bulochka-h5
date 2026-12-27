@@ -36,6 +36,13 @@ pub fn detect_room_hint(raw_hand: &str) -> &'static str {
     }
     for p in static_parsers() {
         if p.can_parse(trimmed) {
+            // The shared parser advertises PokerStars even when parsing a
+            // malformed native ClawPoker export fails before reading seats.
+            if p.room() == Room::PokerStars
+                && trimmed.trim_start_matches('\u{FEFF}').starts_with("ClawPoker Hand #")
+            {
+                return Room::ClawPoker.as_str();
+            }
             return p.room().as_str();
         }
     }
@@ -74,6 +81,7 @@ pub enum SourceFormatHint {
     Satellite = 5,
     MysteryBounty = 6,
     Pko = 7,
+    RocketDash = 8,
 }
 
 impl SourceFormatHint {
@@ -125,18 +133,17 @@ pub fn detect_source_format_hint(source_path: &str) -> SourceFormatHint {
     if fname.contains("battle royale") || fname.contains("battle_royale") {
         return SourceFormatHint::BattleRoyale;
     }
-    if fname.contains("satellite")
-        || fname.contains("mega to ")
-        || fname.contains("mega_to")
-        || fname.contains("sat to ")
-        || fname.contains("sat_to")
-        || tournament_meta::has_step_digit(&fname)
-        || fname_raw.contains("Сателлит")
-        || fname_raw.contains("сателлит")
-    {
+    if tournament_meta::has_satellite_marker(&fname, fname_raw) {
         return SourceFormatHint::Satellite;
     }
+    if fname.contains("rocket dash") || fname.contains("rocket_dash") {
+        return SourceFormatHint::RocketDash;
+    }
     if fname.contains("mystery")
+        || fname.contains("myster¥")
+        || fname.contains("myster￥")
+        || tournament_meta::has_word_ci(&fname, "enigma")
+        || tournament_meta::has_word_ci(&fname, "cryptic")
         || fname.contains("wonderbox")
         || fname.contains("golden vault")
         || fname.contains("golden_vault")
@@ -217,6 +224,11 @@ pub(crate) fn apply_source_hint_fields(
             }
         }
         SourceFormatHint::FlipoutFree => {
+            // A GG-native header with its own paid buy-in wins over the file name
+            // (H2N3-stripped files carry a fake header from another room and stay zeroed).
+            if room == Room::GGPoker && *buyin_known && *buyin_cents > 0 {
+                return;
+            }
             *format = GameFormat::Flipout;
             *buyin_cents = 0;
             *bounty_pool_cents = 0;
@@ -231,13 +243,15 @@ pub(crate) fn apply_source_hint_fields(
             }
         }
         SourceFormatHint::BattleRoyale => {
-            if matches!(
-                *format,
-                GameFormat::Mtt
-                    | GameFormat::Sng
-                    | GameFormat::Pko
-                    | GameFormat::MysteryBounty
-            ) {
+            if room == Room::GGPoker
+                && matches!(
+                    *format,
+                    GameFormat::Mtt
+                        | GameFormat::Sng
+                        | GameFormat::Pko
+                        | GameFormat::MysteryBounty
+                )
+            {
                 *format = GameFormat::BattleRoyale;
             }
         }
@@ -257,6 +271,14 @@ pub(crate) fn apply_source_hint_fields(
         SourceFormatHint::Pko => {
             if *format == GameFormat::Mtt {
                 *format = GameFormat::Pko;
+            }
+        }
+        SourceFormatHint::RocketDash => {
+            if matches!(
+                *format,
+                GameFormat::Mtt | GameFormat::Pko | GameFormat::MysteryBounty
+            ) {
+                *format = GameFormat::RocketDash;
             }
         }
     }
@@ -289,6 +311,11 @@ pub fn parse_hand_auto(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason
     if trimmed.is_empty() {
         return Err(QuarantineReason::ParseError("empty hand text".into()));
     }
+    if trimmed.contains("PD_ERR_TRUNCATED_HAND_EXCEEDS_512K") {
+        return Err(QuarantineReason::ParseError(
+            "hand block exceeded 512 KiB safety limit and was truncated".into(),
+        ));
+    }
     for p in static_parsers() {
         if p.can_parse(trimmed) {
             return p.parse_hand(trimmed);
@@ -303,6 +330,14 @@ pub fn parse_hand_auto(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason
 #[cfg(test)]
 mod hint_tests {
     use super::*;
+
+    #[test]
+    fn clawpoker_quarantine_keeps_the_native_room_even_without_seats() {
+        let hand = "\u{FEFF}ClawPoker Hand #123: Hold'em No Limit ($1/$2 USD)\nTable 'North' 6-max";
+        assert!(parse_hand_auto(hand).is_err());
+        assert_eq!(detect_room_hint(hand), "clawpoker");
+        assert_eq!(detect_room_hint(&hand.replace("ClawPoker", "PokerStars")), "pokerstars");
+    }
 
     #[test]
     fn detect_source_format_hint_ignores_ancestor_folders() {
@@ -326,5 +361,105 @@ mod hint_tests {
             detect_source_format_hint(r"C:\Temp\gg_field\Баунти_Турнир_15.txt"),
             SourceFormatHint::Pko
         );
+        assert_eq!(
+            detect_source_format_hint(r"E:\db\wpt\5.5-33$\NLH - T599093 - $11 Rocket Dash 10BB, Bounty.txt"),
+            SourceFormatHint::RocketDash
+        );
+        assert_eq!(
+            detect_source_format_hint(r"E:\db\wpt\5.5-33$\NLH - T596168 - ¥188 WPT® MYSTER¥ Millions Day 2.txt"),
+            SourceFormatHint::MysteryBounty
+        );
+    }
+
+    #[test]
+    fn v50122_wpt_rocket_dash_mystery_yen_and_bounty_elim_flag() {
+        assert_eq!(
+            tournament_meta::detect_tournament_format_canonical(
+                Room::WptGlobal,
+                "$11 Rocket Dash 10BB, Bounty Hold'em No Limit",
+                "",
+                true,
+                0,
+            ),
+            GameFormat::RocketDash
+        );
+        assert_eq!(
+            tournament_meta::detect_tournament_format_canonical(
+                Room::WptGlobal,
+                "¥188 MYSTER¥ Millions Day 2 Hold'em No Limit",
+                "",
+                false,
+                0,
+            ),
+            GameFormat::MysteryBounty
+        );
+        assert_eq!(
+            tournament_meta::detect_tournament_format_canonical(
+                Room::WptGlobal,
+                "￥188 MYSTER￥ Millions Day 1 Hold'em No Limit",
+                "",
+                false,
+                0,
+            ),
+            GameFormat::MysteryBounty
+        );
+        assert_eq!(
+            tournament_meta::detect_tournament_format_canonical(
+                Room::WptGlobal,
+                "$5.50 Hyper Dash Hold'em No Limit",
+                "",
+                false,
+                0,
+            ),
+            GameFormat::Mtt
+        );
+
+        let chat_only = "PokerStars Hand #1: Tournament #1, $11 Hold'em No Limit\nAlice said, \"bob wins the $100 bounty for eliminating charlie\"\n";
+        assert!(!pd_model::raw_text_has_bounty_elim_award(chat_only));
+        let real_elim = "PokerStars Hand #2: Tournament #596516, $110 Daily Crown Friday Main Event Hold'em No Limit\nbenjamin881 wins the $100.00 bounty for eliminating uniq\n";
+        assert!(pd_model::raw_text_has_bounty_elim_award(real_elim));
+
+        let existing = pd_model::HandRec {
+            hand_uid: 2,
+            dedup_key: 2,
+            timestamp_utc: 1_700_000_000,
+            sb_units: 100,
+            bb_units: 200,
+            ante_units: 0,
+            straddle_units: 0,
+            rake_units: 0,
+            splash_units: 0,
+            event_offset: 0,
+            upload_id: 2,
+            flags: pd_model::hand_flags::BUYIN_KNOWN,
+            buyin_cents: 11_000,
+            bounty_pool_cents: 0,
+            event_count: 0,
+            tournament_level: 1,
+            room_id: Room::WptGlobal as u8,
+            game_type: pd_model::GameType::Nlh as u8,
+            format: GameFormat::Mtt as u8,
+            currency: pd_model::Currency::Chips as u8,
+            table_max: 6,
+            n_players: 6,
+            button_seat: 1,
+            num_boards: 1,
+            board_lens: [0, 0, 0],
+            buyin_currency: pd_model::Currency::Usd as u8,
+            boards: [0xFF; 15],
+            board_texture_bits: 0,
+            raw_entry_idx: 0,
+            _pad1: 0,
+        };
+        let reclassified = tournament_meta::reclassify_raw_header_with_source(
+            Room::WptGlobal,
+            Some(r"E:\db\wpt"),
+            real_elim,
+            &existing,
+        )
+        .expect("reclassify must promote erased Mystery title with bounty elim line");
+        assert_eq!(reclassified.0, GameFormat::MysteryBounty as u8);
+        assert_ne!(reclassified.4 & pd_model::hand_flags::HAS_BOUNTY_ELIM, 0);
+        assert_ne!(reclassified.4 & pd_model::hand_flags::HAS_PKO, 0);
     }
 }

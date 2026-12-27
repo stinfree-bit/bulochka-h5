@@ -5,7 +5,9 @@ import {
   Cloud,
   Compass,
   FolderPlus,
+  MessageSquare,
   RefreshCw,
+  Search,
   Trash2,
 } from 'lucide-react';
 import { api } from '../../api/client';
@@ -18,7 +20,8 @@ import type {
   SubjectSpec,
 } from '../../api/types';
 import { useI18n } from '../../i18n';
-import { fmtDateCompact, fmtInt, fmtSignedBb } from '../../utils/format';
+import { fmtDateCompact, fmtInt, fmtSignedBb, formatPositionLabel } from '../../utils/format';
+import { formatBadgeShort } from '../../utils/handText';
 import { CardRow } from '../CardTile';
 import { Modal } from '../Modal';
 import { PdSelect } from '../PdSelect';
@@ -28,7 +31,10 @@ import {
   BulochkaHandPanel,
   buildHeroDecisionStepMap,
   bulochkaActionLabel,
+  bulochkaConsensusDisplay,
   bulochkaStreetLabel,
+  findDecisionForCard,
+  resolveEvalSeat,
   zoneCssClass,
 } from './BulochkaHandPanel';
 
@@ -100,7 +106,7 @@ export const BulochkaStudySpotsPane: React.FC<BulochkaStudySpotsPaneProps> = ({
   onNotify,
 }) => {
   const { lang, tr } = useI18n();
-  const stableDb = dbIdentity ?? (dbKey ? dbKey.replace(/:[^:]*$/, '') : '');
+  const stableDb = dbIdentity ?? (dbKey ? dbKey.replace(/:[^:/\\]*$/, '') : '');
   const [sets, setSets] = useState<BulochkaStudySetRecord[]>([]);
   const [folders, setFolders] = useState<string[]>([]);
   const [loadingSets, setLoadingSets] = useState(false);
@@ -117,6 +123,7 @@ export const BulochkaStudySpotsPane: React.FC<BulochkaStudySpotsPaneProps> = ({
     | { mode: 'rename'; oldPath: string; value: string }
   >(null);
   const [confirmDeleteFolder, setConfirmDeleteFolder] = useState<string | null>(null);
+  const [studySetSearch, setStudySetSearch] = useState<string>('');
 
   // Local instant filters inside active study set
   const [zoneFilter, setZoneFilter] = useState<'all' | 'ok' | '10-20%' | '<10%'>('all');
@@ -135,6 +142,7 @@ export const BulochkaStudySpotsPane: React.FC<BulochkaStudySpotsPaneProps> = ({
 
   const pollRef = useRef<number | null>(null);
   const heroPid = subject.kind === 'player' ? subject.player_id : null;
+  const aliasId = subject.kind === 'alias' ? subject.alias_id : null;
 
   const loadSets = useCallback(
     async (signal?: AbortSignal) => {
@@ -348,12 +356,15 @@ export const BulochkaStudySpotsPane: React.FC<BulochkaStudySpotsPaneProps> = ({
     setLoadingHand(true);
     const req = selectedItem.eval_key
       ? api.bulochkaStudyHand(selectedItem.eval_key, ac.signal)
-      : api.getHand(selectedItem.hand_uid, selectedItem.hero_player_id || heroPid, ac.signal);
+      : api.getHand(selectedItem.hand_uid, selectedItem.hero_player_id || heroPid, ac.signal, aliasId);
     req
       .then((h) => {
         if (ac.signal.aborted) return;
         setSelectedHand(h);
-        const stepMap = buildHeroDecisionStepMap(h);
+        const stepMap = buildHeroDecisionStepMap(
+          h,
+          resolveEvalSeat(h, selectedItem.eval?.hero ?? selectedItem.hero_name, null)
+        );
         const decIdx = selectedItem.focus_dec_index ?? 0;
         const targetIdx =
           decIdx < stepMap.length ? stepMap[decIdx] : Math.max(0, h.steps.length - 1);
@@ -371,8 +382,11 @@ export const BulochkaStudySpotsPane: React.FC<BulochkaStudySpotsPaneProps> = ({
     selectedItem?.eval_key,
     selectedItem?.hand_uid,
     selectedItem?.hero_player_id,
+    selectedItem?.hero_name,
+    selectedItem?.eval?.hero,
     selectedItem?.focus_dec_index,
     heroPid,
+    aliasId,
   ]);
 
   const handleCancelSet = async () => {
@@ -538,15 +552,16 @@ export const BulochkaStudySpotsPane: React.FC<BulochkaStudySpotsPaneProps> = ({
     }
   };
 
-  const studyTreeItems = useMemo(
-    () =>
-      sets.map((s) => ({
+  const studyTreeItems = useMemo(() => {
+    const q = studySetSearch.trim().toLowerCase();
+    return sets
+      .filter((s) => !q || s.name.toLowerCase().includes(q) || (s.folder ?? '').toLowerCase().includes(q))
+      .map((s) => ({
         ...s,
         id: s.set_id,
         folder: s.folder ?? '',
-      })),
-    [sets]
-  );
+      }));
+  }, [sets, studySetSearch]);
 
   const folderSelectOptions = useMemo(
     () => [
@@ -628,6 +643,19 @@ export const BulochkaStudySpotsPane: React.FC<BulochkaStudySpotsPaneProps> = ({
           </div>
         </div>
         <div className="bul-study-side-scroll">
+          {sets.length > 3 || studySetSearch.trim() ? (
+            <div style={{ position: 'relative', display: 'flex', alignItems: 'center', marginBottom: 6 }}>
+              <Search size={12} style={{ position: 'absolute', left: 8, color: 'var(--faint)', pointerEvents: 'none' }} />
+              <input
+                className="pd-input xs"
+                data-testid="study-sets-search"
+                style={{ width: '100%', paddingLeft: 24, height: 26 }}
+                value={studySetSearch}
+                onChange={(e) => setStudySetSearch(e.target.value)}
+                placeholder={tr('Поиск наборов…', 'Search sets…')}
+              />
+            </div>
+          ) : null}
           <button
             type="button"
             className={`bul-study-set-item ${selectedSetId === SINGLE_EVALS_ID ? 'active' : ''}`}
@@ -966,7 +994,7 @@ export const BulochkaStudySpotsPane: React.FC<BulochkaStudySpotsPaneProps> = ({
                       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
                         <div style={{ display: 'inline-flex', alignItems: 'center', gap: 5, minWidth: 0, flexWrap: 'wrap' }}>
                           <CardRow cards={it.hole_cards} width={20} flat tight emptyPlaceholder />
-                          <span className="pd-badge" style={{ fontSize: 10 }}>{it.position || '—'}</span>
+                          <span className="pd-badge" style={{ fontSize: 10 }}>{formatPositionLabel(it.position) || '—'}</span>
                           {distinctHeroes.length > 1 && it.hero_name ? (
                             <span className="pd-badge" style={{ fontSize: 10 }}>{it.hero_name}</span>
                           ) : null}
@@ -1008,7 +1036,17 @@ export const BulochkaStudySpotsPane: React.FC<BulochkaStudySpotsPaneProps> = ({
                             <b>{bulochkaActionLabel(it.focus_hero_action, lang)}</b>
                             <span className="faint"> → </span>
                             <b style={{ color: 'var(--accent)' }}>
-                              {bulochkaActionLabel(it.focus_models_consensus, lang)}
+                              {
+                                bulochkaConsensusDisplay(
+                                  findDecisionForCard(
+                                    it.eval,
+                                    it.focus_dec_index,
+                                    (it.focus_street_matched && curSet?.focus_street) || it.primary_street
+                                  ),
+                                  it.focus_models_consensus,
+                                  lang
+                                ).label
+                              }
                             </b>
                           </span>
                           <span
@@ -1046,6 +1084,19 @@ export const BulochkaStudySpotsPane: React.FC<BulochkaStudySpotsPaneProps> = ({
                         )}
                         <span className="faint" style={{ fontSize: 10.5, display: 'inline-flex', alignItems: 'center', gap: 5 }}>
                           <span className="num">{fmtDateCompact(it.timestamp_utc)}</span>
+                          {(it.format === 'cash' || it.format === 'cash_hu') ? (
+                            <span className="vy-fmt-tag" data-felt="cash">
+                              {`${formatBadgeShort(it.format, lang)}${it.stakes ? ` ${it.stakes}` : ''}`}
+                            </span>
+                          ) : null}
+                          {it.has_ask ? (
+                            <span
+                              className="bul-has-ask-pill"
+                              title={tr('Есть ответ Булочки', 'Has Bulochka answer')}
+                            >
+                              <MessageSquare size={10} />
+                            </span>
+                          ) : null}
                           {it.starred ? <span style={{ color: 'var(--accent)' }}>★</span> : null}
                           {it.reviewed ? <span style={{ color: 'var(--hero)' }}>✓</span> : null}
                         </span>
@@ -1085,8 +1136,10 @@ export const BulochkaStudySpotsPane: React.FC<BulochkaStudySpotsPaneProps> = ({
               {selectedHand ? (
                 <BulochkaHandPanel
                   hand={selectedHand}
+                  dbPath={stableDb || dbKey || null}
                   studyEvalKey={selectedItem?.eval_key ?? null}
                   targetPlayerId={selectedItem?.hero_player_id || heroPid}
+                  aliasId={aliasId}
                   currentStepIdx={stepIdx}
                   onSelectStep={setStepIdx}
                   bulochkaStatus={bulochkaStatus}
