@@ -452,6 +452,14 @@ pub struct LineStep {
     #[serde(default)]
     pub min_size_bp: Option<i64>,
     #[serde(default)]
+    pub min_players_left: Option<u8>,
+    #[serde(default)]
+    pub max_players_left: Option<u8>,
+    #[serde(default)]
+    pub min_own_stack_m: Option<f64>,
+    #[serde(default)]
+    pub max_own_stack_m: Option<f64>,
+    #[serde(default)]
     pub max_size_bp: Option<i64>,
     #[serde(default)]
     pub min_size_init_pot_bp: Option<i64>,
@@ -502,6 +510,10 @@ impl LineStep {
             position: None,
             position_mask: None,
             min_size_bp: None,
+            min_players_left: None,
+            max_players_left: None,
+            min_own_stack_m: None,
+            max_own_stack_m: None,
             max_size_bp: None,
             min_size_init_pot_bp: None,
             max_size_init_pot_bp: None,
@@ -697,7 +709,9 @@ pub(crate) struct LineToken {
     pub street: u8,
     pub action: u8,
     pub seat_nth: u8,
+    pub players_left: u8,
     pub flags: u16,
+    pub own_stack_m: f64,
     pub size_to_pot_bp: i32,
     pub size_to_init_pot_f32: f32,
     pub size_to_prev_bp: i32,
@@ -775,6 +789,12 @@ fn step_matches_token(
     seat_positions: &[u8; 16],
     bindings: &mut [u8; 16],
 ) -> bool {
+    if step.min_players_left.is_some_and(|lo| tok.players_left < lo)
+        || step.max_players_left.is_some_and(|hi| tok.players_left > hi)
+    { return false; }
+    if step.min_own_stack_m.is_some_and(|lo| !tok.own_stack_m.is_finite() || tok.own_stack_m < lo)
+        || step.max_own_stack_m.is_some_and(|hi| !tok.own_stack_m.is_finite() || tok.own_stack_m > hi)
+    { return false; }
     let st = Street::from_u8(tok.street);
     if let Some(req_st) = step.street {
         if req_st != st {
@@ -7932,7 +7952,12 @@ fn replay_events_core<S: ReplaySink>(
                 street: st_u8,
                 action: act as u8,
                 seat_nth: seat_nth[s],
+                players_left: ev.players_in_pot,
                 flags: tflags,
+                own_stack_m: {
+                    let bb = hand.bb_units.max(1) as f64;
+                    (ev.own_stack_before as f64 / bb) / ((hand.sb_units as f64 / bb + 1.0) + hand.n_players as f64 * (hand.ante_units as f64 / bb))
+                },
                 size_to_pot_bp: sz_bp,
                 size_to_init_pot_f32: sz_init_bp,
                 size_to_prev_bp: sz_prev_bp,
@@ -14766,5 +14791,25 @@ fn eval_ast(
                 eval_ast(else_branch, registry, results, cache, visiting, hit_missing)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod ps_action_player_count_tests {
+    use super::*;
+    #[test]
+    fn historical_count_matches_at_action_not_street_start() {
+        let mut step = LineStep::simple(LineActor::AnyOpp, LineAction::Bet);
+        step.min_players_left = Some(2);
+        step.max_players_left = Some(2);
+        let tok = LineToken { actor_seat: 1, street: Street::Flop as u8, action: ActionKind::Bet as u8, players_left: 2, ..Default::default() };
+        let mut bindings = [0xff; 16];
+        let seats = [0; 16];
+        assert!(step_matches_token(&step, tok, 0, 0, AllInMode::Strict, &seats, &mut bindings));
+        assert!(!step_matches_token(&step, LineToken { players_left: 3, ..tok }, 0, 0, AllInMode::Strict, &seats, &mut bindings));
+        assert!(!step_matches_token(&step, LineToken { players_left: 1, ..tok }, 0, 0, AllInMode::Strict, &seats, &mut bindings));
+        step.max_own_stack_m = Some(10.0);
+        assert!(step_matches_token(&step, LineToken { own_stack_m: 10.0, ..tok }, 0, 0, AllInMode::Strict, &seats, &mut bindings));
+        assert!(!step_matches_token(&step, LineToken { own_stack_m: 10.1, ..tok }, 0, 0, AllInMode::Strict, &seats, &mut bindings));
     }
 }

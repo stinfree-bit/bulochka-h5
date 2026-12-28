@@ -183,6 +183,16 @@ pub fn resolve_crash_log_path() -> PathBuf {
 }
 
 fn resolve_app_data_dir(exe_dir: &Path) -> PathBuf {
+    // Explicit portable testing profile; production defaults unchanged.
+    if let Some(path) = std::env::var_os("PS_BULOCHKA_TEST_DATA") {
+        let p = PathBuf::from(path);
+        if !p.is_absolute() {
+            panic!("PS_BULOCHKA_TEST_DATA must be an absolute path");
+        }
+        fs::create_dir_all(&p).expect("Cannot create isolated PS test-data directory");
+        return p;
+    }
+
     if let Some(local) = std::env::var_os("LOCALAPPDATA") {
         let p = PathBuf::from(local).join("Hand2Note 5");
         if fs::create_dir_all(&p).is_ok() {

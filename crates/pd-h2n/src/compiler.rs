@@ -702,6 +702,8 @@ fn compile_history_step(
             14 => step.max_size_prev_bp = Some((v * 10_000.0).round() as i64),
             20 => step.min_own_stack_bb_x100 = Some((v * 100.0).round() as i32),
             21 => step.max_own_stack_bb_x100 = Some((v * 100.0).round() as i32),
+            22 => step.min_own_stack_m = Some(v),
+            23 => step.max_own_stack_m = Some(v),
             24 => step.min_eff_stack_bb_x100 = Some((v * 100.0).round() as i32),
             25 => step.max_eff_stack_bb_x100 = Some((v * 100.0).round() as i32),
             34 => step.allin = Some(true),
@@ -711,6 +713,8 @@ fn compile_history_step(
             76 => step.min_bet_to_eff_bp = Some((v * 10_000.0).round() as i64),
             77 => step.max_bet_to_eff_bp = Some((v * 10_000.0).round() as i64),
             78 => step.first_raise_on_street = true,
+            86 if v.fract() == 0.0 && (0.0..=16.0).contains(&v) => { step.min_players_left = Some(step.min_players_left.unwrap_or(0).max(v as u8)); },
+            87 if v.fract() == 0.0 && (0.0..=16.0).contains(&v) => { step.max_players_left = Some(step.max_players_left.unwrap_or(16).min(v as u8)); },
             88 => step.posted_straddle = Some(true),
             89 => step.posted_straddle = Some(false),
             90 => step.is_limp = true,
@@ -2796,6 +2800,21 @@ pub fn popup_eval_context_from_results(
 mod tests_v5078 {
     use super::*;
     use crate::schema::{ActionInFilter, ActionRow, H2nActionType, H2nStreet, StreetFilter};
+
+    #[test]
+    fn ps_historical_action_player_count_is_not_discarded() {
+        let a: ActionInFilter = serde_json::from_value(serde_json::json!({
+            "action_type":"Check", "is_players_action":true,
+            "params":[{"id":86,"value":2.0},{"id":87,"value":2.0},{"id":23,"value":10.0}]
+        })).unwrap();
+        let mut notes = FilterCompileNotes::default();
+        let mut slots = HashMap::new();
+        let step = compile_history_step(&a, Street::Flop, true, &mut slots, None, &mut notes).unwrap();
+        assert_eq!(step.min_players_left, Some(2));
+        assert_eq!(step.max_players_left, Some(2));
+        assert_eq!(step.max_own_stack_m, Some(10.0));
+        assert!(notes.warnings.is_empty());
+    }
 
     #[test]
     fn v5078_k22_prior_combos_capped_emits_warning_with_dropped_count() {

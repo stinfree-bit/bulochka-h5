@@ -1,0 +1,118 @@
+name: PS MTT portable Windows test
+on:
+  push:
+    branches: ['test/ps-mtt-v99-windows']
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable-x86_64-pc-windows-gnu
+          targets: x86_64-pc-windows-gnu
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: h2n5-win-release-v1
+          save-if: 'false'
+          cache-workspace-crates: true
+          workspaces: |
+            crates/pd-desktop -> ../../target
+      - name: Ensure MinGW
+        shell: pwsh
+        run: |
+          if (-not (Get-Command windres -ErrorAction SilentlyContinue)) {
+            foreach ($dir in @("C:\ProgramData\mingw64\mingw64\bin","C:\msys64\mingw64\bin")) {
+              if (Test-Path (Join-Path $dir "windres.exe")) {
+                $dir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+                $env:PATH = "$dir;$env:PATH"
+                break
+              }
+            }
+          }
+          gcc --version
+          windres --version
+          dlltool --version
+      - name: Test statistics and compiler on Windows
+        shell: pwsh
+        run: |
+          cargo test --locked -j 4 -p pd-stats --lib ps_action_player_count_tests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -j 4 -p pd-h2n --lib ps_historical_action_player_count_is_not_discarded
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build UI
+        shell: pwsh
+        run: |
+          Push-Location ui
+          npm ci
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm run build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Pop-Location
+      - name: Build standalone Windows binaries
+        shell: pwsh
+        run: |
+          $env:CARGO_TARGET_DIR = Join-Path (Get-Location).Path "target"
+          cargo build --locked --release -j 4 -p pd-ffi -p pd-cli
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --locked --release -j 4 --manifest-path crates/pd-desktop/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $out = "PS-Bulochka-v5.0.124-MTT-Test"
+          New-Item -ItemType Directory -Force -Path $out,"$out/ui","$out/bindings","$out/docs" | Out-Null
+          Copy-Item target/release/pokerdesk.dll,target/release/pokerdesk.exe,target/release/Bulochka-h5.exe $out
+          $loader = Get-ChildItem target/release/build -Recurse -Filter WebView2Loader.dll | Where-Object { $_.FullName -match '\\out\\x64\\WebView2Loader\.dll$' } | Select-Object -First 1
+          if (-not $loader) { throw "WebView2Loader.dll not found" }
+          Copy-Item $loader.FullName $out
+          Copy-Item ui/dist "$out/ui/dist" -Recurse
+          Copy-Item bindings/python "$out/bindings/python" -Recurse
+          Copy-Item docs/AGENT-RESEARCH-AND-STATS-GUIDE.md "$out/docs/"
+          Copy-Item LICENSE,VERSION $out
+          Copy-Item scripts/PS-MTT-Test.cmd "$out/START-PS-TEST.cmd"
+          Copy-Item scripts/PS-MTT-Test-README.txt "$out/README.txt"
+          $ver = (Get-Content VERSION -Raw).Trim()
+          $info = (Get-Item "$out/Bulochka-h5.exe").VersionInfo
+          if ($info.ProductVersion -ne $ver -or $info.FileVersion -ne "$ver.0") { throw "Launcher version mismatch" }
+      - name: Smoke test patched Windows server
+        shell: pwsh
+        run: |
+          $out = (Resolve-Path "PS-Bulochka-v5.0.124-MTT-Test").Path
+          $cfg = Join-Path $env:RUNNER_TEMP "ps-mtt-smoke-config"
+          New-Item -ItemType Directory -Force $cfg | Out-Null
+          $env:H2N5_API_TOKEN = [guid]::NewGuid().ToString("N")
+          $headers = @{"X-H2N5-Token"=$env:H2N5_API_TOKEN}
+          $p = Start-Process "$out/pokerdesk.exe" -ArgumentList "serve --port 18787 --config-dir `"$cfg`" --ui-dir `"$out/ui/dist`" --dll `"$out/pokerdesk.dll`"" -PassThru
+          try {
+            $health = $null
+            for ($i=0; $i -lt 60; $i++) {
+              if ($p.HasExited) { throw "Patched Windows server exited" }
+              try { $health = Invoke-RestMethod "http://127.0.0.1:18787/api/health" -Headers $headers; break } catch { Start-Sleep -Seconds 1 }
+            }
+            if ($null -eq $health -or $health.ps_history_action_count -ne $true) { throw "Patched engine capability absent" }
+            if ($health.version -ne "5.0.124") { throw "Unexpected engine version" }
+            Write-Host "Windows engine health and capability passed."
+          } finally { if (-not $p.HasExited) { Stop-Process -Id $p.Id } }
+      - name: Generate checksums and archive
+        shell: pwsh
+        run: |
+          $out = (Resolve-Path "PS-Bulochka-v5.0.124-MTT-Test").Path
+          $hashes = Get-ChildItem $out -File -Recurse | Sort-Object FullName | ForEach-Object { "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant())  $($_.FullName.Substring($out.Length + 1).Replace('\','/'))" }
+          $hashes | Set-Content "$out/SHA256SUMS.txt" -Encoding ascii
+          Compress-Archive -Path "$out/*" -DestinationPath "PS-Bulochka-v5.0.124-MTT-Test-Windows-x64.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PS-Bulochka-v5.0.124-MTT-Test-Windows-x64
+          path: PS-Bulochka-v5.0.124-MTT-Test-Windows-x64.zip
+          retention-days: 14
+          if-no-files-found: error
