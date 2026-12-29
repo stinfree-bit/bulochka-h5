@@ -11,15 +11,19 @@
 //! - exact Cash rake deduction (`net_pot - collected`) while keeping strict 0-rake verification in MTT.
 
 use pd_model::{
-    parse_units, ActionKind, BoardSet, Currency, GameFormat, GameType, HoleCards, QuarantineReason,
-    RawEvent, RawParsedHand, RawSeat, Room, Street, Units,
+    parse_units, ActionKind, BoardSet, Card, Currency, GameFormat, GameType, HoleCards,
+    QuarantineReason, RawEvent, RawParsedHand, RawSeat, Room, Street, Units,
 };
 
 use crate::group_a::ps_common::{
-    detect_currency, detect_game_type, extract_max_seats, merge_hole_cards, parse_dmy_hms_utc,
-    StreetProgression,
+    build_exact_layers_and_collected, classify_collect_pot_bucket, contains_ascii_ci,
+    detect_currency, detect_game_type, extract_max_seats, is_summary_monetary_line,
+    merge_hole_cards_checked, parse_collect_board_idx, parse_dmy_hms_utc,
+    parse_summary_pot_line_strict, record_collect_bucket, strip_action_keyword_ws,
+    validate_collect_tail_after_amount, validate_reported_pot_and_buckets, CollectPotBucket,
+    StreetProgression, SummaryPotLine,
 };
-use crate::group_b::common::slice_has_currency_marker;
+use crate::group_b::common::{extract_summary_won_amount, slice_has_currency_marker};
 use crate::tournament_meta::{detect_tournament_format_canonical, parse_tournament_buyin};
 use crate::RoomParser;
 
@@ -31,9 +35,6 @@ impl RoomParser for P888Parser {
     }
 
     fn can_parse(&self, raw_hand: &str) -> bool {
-        if raw_hand.contains("Hand History For Game ") {
-            return false;
-        }
         let mut lines = raw_hand.lines().take(3);
         while let Some(l) = lines.next() {
             let t = l.trim_start_matches('\u{FEFF}').trim_start();
@@ -42,12 +43,17 @@ impl RoomParser for P888Parser {
                 || t.starts_with("***** Cassava")
                 || t.starts_with("***** 888.com")
             {
+                // Explicit 888 markers take precedence over the capitalization of "For".
                 return true;
             }
-            if t.starts_with("*****") && t.contains("Hand History for Game ") {
-                // Distinguish 888's short `***** Hand History for Game <id> *****` from any legacy
-                // lowercase PartyPoker exports (`Tourney ...` / `NL Texas` / `** Dealing down cards **`).
-                return !raw_hand.contains("** Dealing down cards **")
+            if t.starts_with("*****") && banner_game_id(t).is_some() {
+                // Both Party and 888 use "** Dealing down cards **". Only 888 follows
+                // its short banner with "<sb>/<bb> Blinds ... - *** <date>" (or dateless "- ***").
+                if lines.next().is_some_and(|s| s.contains(" Blinds ") && s.contains(" - ***")) {
+                    return true;
+                }
+                return !raw_hand.contains("Hand History For Game ")
+                    && !raw_hand.contains("** Dealing down cards **")
                     && !raw_hand.contains("Tourney Texas")
                     && !raw_hand.contains("NL Texas");
             }
@@ -58,6 +64,12 @@ impl RoomParser for P888Parser {
     fn parse_hand(&self, raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
         parse_888_hand(raw_hand)
     }
+}
+
+fn banner_game_id(line: &str) -> Option<&str> {
+    let (_, rest) = line.split_once("Hand History for Game ")
+        .or_else(|| line.split_once("Hand History For Game "))?;
+    rest.split_whitespace().next().filter(|id| !id.starts_with('*'))
 }
 
 fn parse_888_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
@@ -101,6 +113,10 @@ fn parse_888_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
     let mut total_put: Vec<Units> = Vec::new();
     let mut total_returned: Units = 0;
     let mut total_collected: Units = 0;
+    let mut raw_collect_claims: Vec<(u8, CollectPotBucket, u8, Units)> = Vec::new();
+    let mut summary_wins_claims: Vec<(u8, Units)> = Vec::new();
+    let mut did_not_collect_seats: Vec<u8> = Vec::new();
+    let mut summary_monetary_buf = String::new();
     let mut seat_active_in_hand: Vec<bool> = Vec::new();
     let mut seat_folded: Vec<bool> = Vec::new();
     let mut did_not_show: Vec<bool> = Vec::new();
@@ -131,9 +147,8 @@ fn parse_888_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
         }
         if line.starts_with("*****") {
             if room_hand_id.is_empty() {
-                if let Some(pos) = line.find("Hand History for Game ") {
-                    let after = &line[pos + "Hand History for Game ".len()..];
-                    room_hand_id = after.split_whitespace().next().unwrap_or("").to_owned();
+                if let Some(id) = banner_game_id(line) {
+                    room_hand_id = id.to_owned();
                 }
             }
             continue;
@@ -141,18 +156,21 @@ fn parse_888_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
 
         // 2. Summary section
         if in_summary {
-            if let Some((idx, cards_part)) = parse_888_shows_line(line, &seats) {
+            if let Some((idx, cards_part)) = parse_888_shows_line(line, &seats)? {
+                seat_active_in_hand[idx] = true;
                 let hc = HoleCards::parse_tokens(cards_part);
                 if !hc.is_empty() {
-                    merge_hole_cards(&mut seats[idx].hole_cards, hc);
-                    seat_active_in_hand[idx] = true;
+                    merge_hole_cards_checked(&mut seats[idx].hole_cards, hc, game_type)?;
                     summary_shows.push((idx, hc));
                 }
                 continue;
             }
-            if let Some((idx, amount)) = parse_888_collected_line(line, &seats) {
+            if let Some((idx, amount, bidx, bucket)) = parse_888_collected_line(line, &seats)? {
                 seat_active_in_hand[idx] = true;
-                total_collected += amount;
+                total_collected = total_collected
+                    .checked_add(amount)
+                    .ok_or_else(|| QuarantineReason::ParseError("monetary sum overflow".to_string()))?;
+                raw_collect_claims.push((bidx, bucket, seats[idx].seat_no, amount));
                 events.push(RawEvent::simple(
                     seats[idx].seat_no,
                     Street::Showdown,
@@ -161,15 +179,207 @@ fn parse_888_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
                 ));
                 continue;
             }
-            if let Some(idx) = parse_888_noshow_line(line, &seats) {
+            if let Some((idx, negated_win)) = parse_888_noshow_line(line, &seats)? {
                 did_not_show[idx] = true;
                 seat_active_in_hand[idx] = true;
+                if negated_win {
+                    did_not_collect_seats.push(seats[idx].seat_no);
+                }
                 continue;
             }
-            if let Some(idx) = parse_888_mucks_line(line, &seats) {
+            if let Some(idx) = parse_888_mucks_line(line, &seats)? {
                 seats[idx].mucked_hand = true;
                 seat_active_in_hand[idx] = true;
                 continue;
+            }
+            let line_t = line.trim();
+            let is_actor_status = split_888_actor_if(line_t, &seats, |t| {
+                is_888_safe_player_status_tail(&t.to_ascii_lowercase())
+            })
+            .is_some();
+            if !is_actor_status && is_canonical_888_summary_decl(line_t) {
+                if !summary_monetary_buf.is_empty() {
+                    summary_monetary_buf.push('\n');
+                }
+                summary_monetary_buf.push_str(line_t);
+                continue;
+            }
+            if let Some((idx, tail)) = split_888_actor(line_t, &seats) {
+                let tail_lo = tail.to_ascii_lowercase();
+                if let Some(after_dnc) = tail_lo.strip_prefix("did not collect") {
+                    if after_dnc.is_empty()
+                        || after_dnc.starts_with(|c: char| !c.is_ascii_alphabetic())
+                    {
+                        let raw_dnc = tail["did not collect".len()..].trim();
+                        let raw_trimmed = raw_dnc.trim_start_matches([':', '.', ',']).trim_start();
+                        let no_dot = raw_trimmed.trim_end_matches('.').trim();
+                        let safe_no_amt_dnc = (no_dot.is_empty()
+                            || no_dot.eq_ignore_ascii_case("anything"))
+                            && !has_888_monetary_or_pipe_tail(raw_dnc);
+                        if safe_no_amt_dnc {
+                            summary_wins_claims.push((seats[idx].seat_no, 0));
+                            did_not_collect_seats.push(seats[idx].seat_no);
+                            continue;
+                        }
+                        if let Some((amt, after_br)) = parse_bracket_amount_and_tail(raw_trimmed) {
+                            let after_clean = after_br.trim().trim_end_matches('.');
+                            if amt == 0 && after_clean.is_empty() {
+                                summary_wins_claims.push((seats[idx].seat_no, 0));
+                                did_not_collect_seats.push(seats[idx].seat_no);
+                                continue;
+                            }
+                        }
+                        if !no_dot.contains('|') {
+                            if let Some(amt) = parse_units(no_dot) {
+                                if amt == 0 {
+                                    summary_wins_claims.push((seats[idx].seat_no, 0));
+                                    did_not_collect_seats.push(seats[idx].seat_no);
+                                    continue;
+                                }
+                            }
+                        }
+                        return Err(QuarantineReason::ParseError(format!(
+                            "888: invalid `did not collect` clause in summary `{line_t}`"
+                        )));
+                    }
+                }
+                if let Some(dnw_len) = ["did not win", "didn't win"].iter().find_map(|kw| {
+                    tail_lo
+                        .strip_prefix(kw)
+                        .filter(|r| r.is_empty() || r.starts_with(|c: char| !c.is_ascii_alphabetic()))
+                        .map(|_| kw.len())
+                }) {
+                    let raw_dnw = tail[dnw_len..].trim();
+                    let raw_trimmed = raw_dnw.trim_start_matches([':', '.', ',']).trim_start();
+                    let no_dot = raw_trimmed.trim_end_matches('.').trim();
+                    if no_dot.is_empty() || no_dot.eq_ignore_ascii_case("anything") {
+                        summary_wins_claims.push((seats[idx].seat_no, 0));
+                        did_not_collect_seats.push(seats[idx].seat_no);
+                        continue;
+                    }
+                    if let Some((amt, after_br)) = parse_bracket_amount_and_tail(raw_trimmed) {
+                        if amt == 0 && after_br.trim().trim_end_matches('.').is_empty() {
+                            summary_wins_claims.push((seats[idx].seat_no, 0));
+                            did_not_collect_seats.push(seats[idx].seat_no);
+                            continue;
+                        }
+                    }
+                    if !no_dot.contains('|') && parse_units(no_dot) == Some(0) {
+                        summary_wins_claims.push((seats[idx].seat_no, 0));
+                        did_not_collect_seats.push(seats[idx].seat_no);
+                        continue;
+                    }
+                    return Err(QuarantineReason::ParseError(format!(
+                        "888: invalid `did not win` clause in summary `{line_t}`"
+                    )));
+                }
+                if let Some(win_kw_len) = ["wins", "won"].iter().find_map(|kw| {
+                    tail_lo
+                        .strip_prefix(kw)
+                        .filter(|r| r.starts_with(char::is_whitespace) || r.starts_with('['))
+                        .map(|_| kw.len())
+                }) {
+                    let after_kw = tail[win_kw_len..].trim_start();
+                    if let Some((amt, after_br)) = parse_bracket_amount_and_tail(after_kw) {
+                        let after_clean = after_br.trim().trim_end_matches('.');
+                        if amt >= 0 && after_clean.is_empty() {
+                            seat_active_in_hand[idx] = true;
+                            summary_wins_claims.push((seats[idx].seat_no, amt));
+                            continue;
+                        }
+                    } else if !after_kw.contains('|') {
+                        if let Some(amt) = parse_units(after_kw.trim_end_matches('.')) {
+                            if amt >= 0 {
+                                seat_active_in_hand[idx] = true;
+                                summary_wins_claims.push((seats[idx].seat_no, amt));
+                                continue;
+                            }
+                        }
+                    }
+                    return Err(QuarantineReason::ParseError(format!(
+                        "888: invalid summary wins claim `{line_t}`"
+                    )));
+                }
+                let is_safe_prose = !has_888_monetary_or_pipe_tail(tail)
+                    && (tail_lo.starts_with("did not ")
+                        || tail_lo.starts_with("didn't ")
+                        || tail_lo.starts_with("does not ")
+                        || tail_lo.starts_with("doesn't ")
+                        || tail_lo.starts_with("finished ")
+                        || tail_lo.starts_with("sits ")
+                        || tail_lo.starts_with("showed ")
+                        || tail_lo.starts_with("shows ")
+                        || tail_lo.starts_with("mucked ")
+                        || tail_lo == "mucks"
+                        || tail_lo.starts_with("mucks ")
+                        || tail_lo.starts_with("folded ")
+                        || tail_lo == "folds"
+                        || tail_lo.starts_with("folds ")
+                        || tail_lo.starts_with("checked ")
+                        || tail_lo == "checks"
+                        || tail_lo.starts_with("checks ")
+                        || tail_lo.starts_with("called ")
+                        || tail_lo.starts_with("calls ")
+                        || tail_lo.starts_with("bet ")
+                        || tail_lo.starts_with("bets ")
+                        || tail_lo.starts_with("raised ")
+                        || tail_lo.starts_with("raises ")
+                        || tail_lo.starts_with("posted ")
+                        || tail_lo.starts_with("posts ")
+                        || [
+                            "is sitting out",
+                            "is disconnected",
+                            "is connected",
+                            "is all-in",
+                            "is the button",
+                            "is back",
+                            "is away",
+                            "has reconnected",
+                            "has returned",
+                            "has left",
+                            "has joined",
+                            "has timed out",
+                            "has been ",
+                        ]
+                        .iter()
+                        .any(|p| tail_lo.starts_with(p)));
+                if is_safe_prose {
+                    continue;
+                }
+                if tail.contains('|')
+                    || extract_summary_won_amount(tail)?.is_some()
+                    || contains_ascii_ci(tail, b"wins ")
+                    || contains_ascii_ci(tail, b"won ")
+                    || contains_ascii_ci(tail, b"collects")
+                    || contains_ascii_ci(tail, b"collected")
+                    || contains_ascii_ci(tail, b"cashed out")
+                    || contains_ascii_ci(tail, b"cashout")
+                    || ((is_actor_status || !is_summary_monetary_line(line_t))
+                        && has_888_monetary_or_pipe_tail(tail))
+                {
+                    return Err(QuarantineReason::ParseError(format!(
+                        "888: unexpected monetary player claim in summary `{line_t}`"
+                    )));
+                }
+                if !is_actor_status && is_summary_monetary_line(line_t) {
+                    if !summary_monetary_buf.is_empty() {
+                        summary_monetary_buf.push('\n');
+                    }
+                    summary_monetary_buf.push_str(line_t);
+                }
+                continue;
+            }
+            if !is_actor_status && is_summary_monetary_line(line_t) {
+                if !summary_monetary_buf.is_empty() {
+                    summary_monetary_buf.push('\n');
+                }
+                summary_monetary_buf.push_str(line_t);
+            } else if extract_summary_won_amount(line_t)?.is_some()
+                || has_888_monetary_or_pipe_tail(line_t)
+            {
+                return Err(QuarantineReason::ParseError(format!(
+                    "888: unexpected summary winnings line `{line_t}`"
+                )));
             }
             continue;
         }
@@ -245,14 +455,11 @@ fn parse_888_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
                 is_cash = false;
                 currency = Currency::Chips;
                 title_for_format = line.to_owned();
-                let mut parts = rest.splitn(2, ' ');
-                if let Some(tid) = parts.next() {
-                    let clean_tid = tid.trim().trim_end_matches([',', ':']);
-                    if !clean_tid.is_empty() {
-                        tournament_id = Some(clean_tid.to_owned());
-                    }
+                let (tid, title) = crate::tournament_meta::split_tournament_header(rest);
+                if !tid.is_empty() {
+                    tournament_id = Some(tid.to_owned());
                 }
-                let pb = parse_tournament_buyin(rest);
+                let pb = parse_tournament_buyin(title);
                 buyin_cents = pb.buyin_cents;
                 bounty_pool_cents = pb.bounty_pool_cents;
                 buyin_currency = pb.currency;
@@ -393,7 +600,7 @@ fn parse_888_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
                 if let Some(idx) = find_seat_exact(&seats, name) {
                     let hc = HoleCards::parse_tokens(cards_part);
                     if !hc.is_empty() {
-                        merge_hole_cards(&mut seats[idx].hole_cards, hc);
+                        merge_hole_cards_checked(&mut seats[idx].hole_cards, hc, game_type)?;
                         seat_active_in_hand[idx] = true;
                         dealt_count += 1;
                         last_dealt_idx = Some(idx);
@@ -403,7 +610,9 @@ fn parse_888_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
             continue;
         }
 
-        if let Some((idx, action, amt, allin_marked)) = parse_888_action_line(line, &seats) {
+        if let Some((idx, action, amt, allin_marked)) =
+            parse_888_action_line(line, &seats, &rem_stacks)
+        {
             seat_active_in_hand[idx] = true;
             let seat_no = seats[idx].seat_no;
             match action {
@@ -415,6 +624,11 @@ fn parse_888_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
                     events.push(RawEvent::simple(seat_no, current_street, ActionKind::Check, 0));
                 }
                 ActionKind::Call | ActionKind::Bet | ActionKind::Raise | ActionKind::AllIn => {
+                    if action == ActionKind::AllIn && amt <= 0 {
+                        return Err(QuarantineReason::InvalidAction(format!(
+                            "888: invalid all-in amount at seat {seat_no}"
+                        )));
+                    }
                     let add = amt.min(rem_stacks[idx]);
                     rem_stacks[idx] -= add;
                     street_bet[idx] += add;
@@ -505,8 +719,11 @@ fn parse_888_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
             if let Some((sb_idx, sb_amt)) = sb_post {
                 let sb_stack = seats[sb_idx].starting_stack;
                 let sb_short = sb_stack <= sb_amt.saturating_add(max_ante_posted);
-                // Cash stakes are not always 1:2: a header BB above the short post is a real stake, keep it.
-                let header_bb_is_stake = is_cash && bb_units >= sb_units && bb_units > bb_amt;
+                // Cash stakes: preserve real header when above the short post OR already >= 2*sb
+                // (prevents `$0.10/$0.25` with an exact-BB all-in post `$0.25` from collapsing to `0.10/0.20`).
+                let header_bb_is_stake = is_cash
+                    && bb_units >= sb_units
+                    && (bb_units > bb_amt || bb_units >= sb_units.saturating_mul(2));
                 if !sb_short && sb_amt > 0 && !header_bb_is_stake {
                     let real_bb = sb_amt
                         .checked_mul(2)
@@ -574,9 +791,11 @@ fn parse_888_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
 
     // Filter out inactive sitting-out seats (never posted, acted, showed, or collected)
     let mut active_seats: Vec<RawSeat> = Vec::with_capacity(seats.len());
+    let mut active_put: Vec<Units> = Vec::with_capacity(active_seats.len());
     for (idx, s) in seats.into_iter().enumerate() {
         if seat_active_in_hand[idx] {
             active_seats.push(s);
+            active_put.push(total_put[idx]);
         }
     }
     if active_seats.len() < 2 {
@@ -650,45 +869,161 @@ fn parse_888_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
         table_max = active_seats.len().max(6) as u8;
     }
 
-    // Reconcile 888 PLO4 exports where BB walks include the uncalled blind inside `collected`
-    // (e.g., SB $0.50 + BB $1 -> `BB collected [$1.50]` while we also emitted `UncalledReturn($0.50)`).
+    let (reported_pot, reported_rake, summary_pot_strict) = if summary_monetary_buf.is_empty() {
+        (None, None, SummaryPotLine::default())
+    } else {
+        let strict = parse_summary_pot_line_strict(&summary_monetary_buf);
+        if let Some(err) = strict.first_error() {
+            return Err(QuarantineReason::ParseError(err));
+        }
+        if strict.main_pot.is_some()
+            || !strict.side_pots.is_empty()
+            || strict.splash_fee != 0
+            || strict.jackpot != 0
+        {
+            return Err(QuarantineReason::ParseError(
+                "888: unexpected extra pot or fee field in summary".into(),
+            ));
+        }
+        (
+            strict.total_pot.as_ref().and_then(|r| r.as_ref().ok().copied()),
+            strict.has_explicit_rake.then_some(strict.rake),
+            strict,
+        )
+    };
+
     let sum_put_in: Units = total_put
         .iter()
         .copied()
         .try_fold(0i64, i64::checked_add)
         .ok_or_else(|| QuarantineReason::ParseError("888: pot overflow".into()))?;
-    if total_returned > 0 && total_collected > sum_put_in - total_returned && total_collected <= sum_put_in {
-        let excess_in_collected = total_collected - (sum_put_in - total_returned);
-        if let Some(last_uncalled_seat) = events
+    let net_pot = sum_put_in - total_returned;
+    // 888 Cash omits rake (at most 10% or two cents on micro pots). Tournaments are rake-free.
+    let valid_rake = |fee: Units| {
+        fee == 0 || (!format.is_tournament()
+            && fee > 0
+            && ((fee as i128) * 10 <= net_pot as i128 || fee <= 200))
+    };
+    let mut gross_by_seat: std::collections::HashMap<u8, i128> = std::collections::HashMap::new();
+    for &(_, _, sno, amt) in &raw_collect_claims {
+        if amt > 0 {
+            *gross_by_seat.entry(sno).or_insert(0) += amt as i128;
+        }
+    }
+    // 888 sometimes includes the full uncalled bet in the winner's award (e.g. a BB walk).
+    // Subtracting only the excess over the pot would turn any rake into additional winnings.
+    if total_returned > 0
+        && total_collected > total_returned
+        && total_collected <= sum_put_in
+        // A small return can be less than rake. Require an explicit gross match then.
+        && (total_collected > net_pot || reported_rake == Some(sum_put_in - total_collected))
+        && valid_rake(sum_put_in - total_collected)
+    {
+        if let Some(owner) = events
             .iter()
-            .rev()
-            .find(|e| e.action == ActionKind::UncalledReturn)
+            .find(|e| e.action == ActionKind::UncalledReturn && e.amount == total_returned)
             .map(|e| e.actor_seat)
         {
-            if let Some(col_ev) = events
-                .iter_mut()
-                .rev()
-                .find(|e| e.action == ActionKind::Collect && e.actor_seat == last_uncalled_seat && e.amount >= excess_in_collected)
-            {
-                col_ev.amount -= excess_in_collected;
-                total_collected -= excess_in_collected;
+            let mut awards = events.iter_mut().filter(|e| e.action == ActionKind::Collect);
+            if let (Some(award), None) = (awards.next(), awards.next()) {
+                if award.actor_seat == owner {
+                    award.amount -= total_returned;
+                    total_collected -= total_returned;
+                    if raw_collect_claims.len() == 1 && raw_collect_claims[0].2 == owner {
+                        raw_collect_claims[0].3 -= total_returned;
+                    }
+                }
             }
         }
     }
 
-    // Rake calculation for 888 Cash (888 Cash omits rake line; MTT/BLAST/SNG have 0 rake)
-    let net_pot = sum_put_in - total_returned;
-    let rake_units = if !format.is_tournament() && net_pot > total_collected && total_collected > 0 {
-        let diff = net_pot - total_collected;
-        // Guard against corrupt hands: 888 Cash rake is at most 10% (or up to 2 cents on micro pots)
-        if (diff as i128) * 10 <= net_pot as i128 || diff <= 200 {
-            diff
-        } else {
-            0
-        }
+    let rake_units = if net_pot > total_collected
+        && total_collected > 0
+        && valid_rake(net_pot - total_collected)
+    {
+        net_pot - total_collected
     } else {
         0
     };
+    if reported_pot.is_some_and(|v| v != net_pot) || reported_rake.is_some_and(|v| v != rake_units) {
+        return Err(QuarantineReason::ParseError("888: pot or rake mismatches summary".into()));
+    }
+    if !summary_wins_claims.is_empty() || !did_not_collect_seats.is_empty() {
+        let mut wins_by_seat: std::collections::HashMap<u8, i128> = std::collections::HashMap::new();
+        for &(sno, amt) in &summary_wins_claims {
+            *wins_by_seat.entry(sno).or_insert(0) += amt as i128;
+        }
+        let mut net_by_seat: std::collections::HashMap<u8, i128> = std::collections::HashMap::new();
+        for ev in &events {
+            if ev.action == ActionKind::Collect && ev.amount > 0 {
+                *net_by_seat.entry(ev.actor_seat).or_insert(0) += ev.amount as i128;
+            }
+        }
+        for &sno in &did_not_collect_seats {
+            let n_amt = net_by_seat.get(&sno).copied().unwrap_or(0);
+            let g_amt = gross_by_seat.get(&sno).copied().unwrap_or(0);
+            let w_amt = wins_by_seat.get(&sno).copied().unwrap_or(0);
+            let contra = n_amt.max(g_amt).max(w_amt);
+            if contra > 0 {
+                return Err(QuarantineReason::ChipImbalance {
+                    imbalance_units: contra.clamp(1, i64::MAX as i128) as Units,
+                    bb_units,
+                });
+            }
+        }
+        if !net_by_seat.is_empty() || !gross_by_seat.is_empty() {
+            for (sno, win_amt) in wins_by_seat {
+                let n_amt = net_by_seat.get(&sno).copied().unwrap_or(0);
+                let g_amt = gross_by_seat.get(&sno).copied().unwrap_or(0);
+                let diff = (win_amt - n_amt).abs().min((win_amt - g_amt).abs());
+                if diff > 0 {
+                    return Err(QuarantineReason::ChipImbalance {
+                        imbalance_units: diff.clamp(1, i64::MAX as i128) as Units,
+                        bb_units,
+                    });
+                }
+            }
+        } else if wins_by_seat.values().any(|&v| v > 0) {
+            return Err(QuarantineReason::ParseError(
+                "888: summary wins without matching collected line".to_string(),
+            ));
+        }
+    }
+    if raw_collect_claims
+        .iter()
+        .any(|(_, bucket, _, _)| !matches!(bucket, CollectPotBucket::Untagged))
+    {
+        let mut collect_buckets: Vec<((u8, CollectPotBucket), Units, u32)> = Vec::new();
+        let mut seat_collects: Vec<(u8, CollectPotBucket, usize, Units)> = Vec::new();
+        for &(bidx, bucket, sno, amt) in &raw_collect_claims {
+            if amt > 0 || !matches!(bucket, CollectPotBucket::Untagged) {
+                if let Some(aidx) = active_seats.iter().position(|s| s.seat_no == sno) {
+                    record_collect_bucket(&mut collect_buckets, bidx, bucket, amt, aidx)?;
+                    seat_collects.push((bidx, bucket, aidx, amt));
+                }
+            }
+        }
+        let (exact_layers, collected_per_seat) =
+            build_exact_layers_and_collected(&active_seats, &events, &active_put)?;
+        validate_reported_pot_and_buckets(
+            &summary_pot_strict,
+            &exact_layers,
+            &collected_per_seat,
+            net_pot,
+            rake_units,
+            0,
+            0,
+            0,
+            false,
+            false,
+            format.chip_tolerance(bb_units),
+            bb_units,
+            &collect_buckets,
+            &seat_collects,
+            None,
+            false,
+        )?;
+    }
 
     Ok(RawParsedHand {
         room: Room::Poker888,
@@ -874,7 +1209,7 @@ enum Post888 {
 }
 
 fn parse_888_post_line(line: &str, seats: &[RawSeat]) -> Option<(usize, Post888, Units, Units)> {
-    let (idx, tail) = split_888_actor(line, seats)?;
+    let (idx, tail) = split_888_actor_if(line, seats, |t| t.starts_with("posts "))?;
     let rest = tail.strip_prefix("posts ")?;
     let open = rest.find('[')?;
     let close = rest[open + 1..].find(']')?;
@@ -899,8 +1234,19 @@ fn parse_888_post_line(line: &str, seats: &[RawSeat]) -> Option<(usize, Post888,
 fn parse_888_action_line(
     line: &str,
     seats: &[RawSeat],
+    rem_stacks: &[Units],
 ) -> Option<(usize, ActionKind, Units, bool)> {
-    let (idx, tail) = split_888_actor(line, seats)?;
+    let (idx, tail) = split_888_actor_if(line, seats, |t| {
+        let t = t.trim();
+        t == "folds"
+            || t.starts_with("folds ")
+            || t == "checks"
+            || t.starts_with("calls")
+            || t.starts_with("bets")
+            || t.starts_with("raises")
+            || t.starts_with("is all-In")
+            || t.starts_with("is all-in")
+    })?;
     let t = tail.trim();
     if t == "folds" || t.starts_with("folds ") {
         return Some((idx, ActionKind::Fold, 0, false));
@@ -924,7 +1270,11 @@ fn parse_888_action_line(
         .strip_prefix("is all-In")
         .or_else(|| t.strip_prefix("is all-in"))
     {
-        let amt = parse_bracket_amount(rest).unwrap_or(0);
+        // Match canonical all-in accounting before computing uncalled bets and cash rake.
+        let amt = match rest.trim() {
+            "" | "." => rem_stacks[idx],
+            _ => parse_bracket_amount(rest).unwrap_or(0),
+        };
         return Some((idx, ActionKind::AllIn, amt, true));
     }
     None
@@ -951,39 +1301,291 @@ fn parse_888_street_line(line: &str) -> Option<(Street, Vec<pd_model::Card>)> {
     Some((st, cards))
 }
 
-fn parse_888_shows_line<'a>(line: &'a str, seats: &[RawSeat]) -> Option<(usize, &'a str)> {
-    let (idx, tail) = split_888_actor(line, seats)?;
-    let rest = tail.strip_prefix("shows ")?;
-    if rest.starts_with('[') {
-        Some((idx, rest))
-    } else {
-        None
-    }
+fn is_888_safe_player_status_tail(tail_lo: &str) -> bool {
+    tail_lo.starts_with("did not ")
+        || tail_lo.starts_with("didn't ")
+        || tail_lo.starts_with("does not ")
+        || tail_lo.starts_with("doesn't ")
+        || tail_lo.starts_with("finished ")
+        || tail_lo.starts_with("sits ")
+        || tail_lo.starts_with("showed ")
+        || tail_lo.starts_with("shows ")
+        || tail_lo.starts_with("mucked ")
+        || tail_lo == "mucks"
+        || tail_lo.starts_with("mucks ")
+        || tail_lo.starts_with("folded ")
+        || tail_lo == "folds"
+        || tail_lo.starts_with("folds ")
+        || tail_lo.starts_with("checked ")
+        || tail_lo == "checks"
+        || tail_lo.starts_with("checks ")
+        || tail_lo.starts_with("called ")
+        || tail_lo.starts_with("calls ")
+        || tail_lo.starts_with("bet ")
+        || tail_lo.starts_with("bets ")
+        || tail_lo.starts_with("raised ")
+        || tail_lo.starts_with("raises ")
+        || tail_lo.starts_with("posted ")
+        || tail_lo.starts_with("posts ")
+        || tail_lo.starts_with("is ")
+        || tail_lo.starts_with("has ")
+        || tail_lo.starts_with("wins ")
+        || tail_lo.starts_with("wins[")
+        || tail_lo.starts_with("won ")
+        || tail_lo.starts_with("won[")
+        || tail_lo.starts_with("collected ")
+        || tail_lo.starts_with("collected[")
 }
 
-fn parse_888_collected_line(line: &str, seats: &[RawSeat]) -> Option<(usize, Units)> {
-    let (idx, tail) = split_888_actor(line, seats)?;
-    let rest = tail.strip_prefix("collected ")?;
-    let amt = parse_bracket_amount(rest)?;
-    Some((idx, amt))
+fn contains_ascii_word_ci(haystack: &str, word: &[u8]) -> bool {
+    if word.is_empty() || haystack.len() < word.len() {
+        return false;
+    }
+    let hb = haystack.as_bytes();
+    let is_word_byte = |b: u8| b.is_ascii_alphabetic() || b == b'_';
+    let mut start = 0usize;
+    while let Some(rel) = hb[start..].windows(word.len()).position(|w| {
+        w.iter()
+            .zip(word.iter())
+            .all(|(a, b)| a.to_ascii_lowercase() == b.to_ascii_lowercase())
+    }) {
+        let abs = start + rel;
+        let end = abs + word.len();
+        let left_ok = abs == 0 || !is_word_byte(hb[abs - 1]);
+        let right_ok = end == hb.len() || !is_word_byte(hb[end]);
+        if left_ok && right_ok {
+            return true;
+        }
+        start = abs + 1;
+    }
+    false
 }
 
-fn parse_888_noshow_line(line: &str, seats: &[RawSeat]) -> Option<usize> {
-    let (idx, tail) = split_888_actor(line, seats)?;
-    if tail.starts_with("did not show his hand") || tail.starts_with("did not show") {
-        Some(idx)
-    } else {
-        None
+fn is_canonical_888_summary_decl(line: &str) -> bool {
+    let norm = pd_model::pot_layers::normalize_summary_ws(line);
+    let l = norm.trim().trim_start_matches('|').trim();
+    let lo = l.to_ascii_lowercase();
+    if let Some(after) = lo.strip_prefix("no rake") {
+        if after.is_empty()
+            || after.starts_with(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        {
+            return true;
+        }
     }
+    for kw in [
+        "total pot",
+        "main pot",
+        "side pot",
+        "splash fee",
+        "rake",
+        "splash",
+        "jackpot",
+        "jp",
+        "bingo",
+        "fortune",
+        "tax",
+    ] {
+        if let Some(after) = lo.strip_prefix(kw) {
+            if after.is_empty()
+                || after.starts_with(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            {
+                let rem = after.trim_start().trim_start_matches(':').trim_start();
+                let side_pot_idx = kw == "side pot"
+                    && (rem.starts_with('-') || rem.starts_with('#') || rem.starts_with('('))
+                    && rem[1..]
+                        .trim_start()
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_ascii_digit());
+                if side_pot_idx
+                    || rem.starts_with(|c: char| {
+                        c.is_ascii_digit() || matches!(c, '$' | '€' | '£' | '¥' | '₮' | '₽' | '-')
+                    })
+                    || rem.to_ascii_lowercase().starts_with("us$")
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
-fn parse_888_mucks_line(line: &str, seats: &[RawSeat]) -> Option<usize> {
-    let (idx, tail) = split_888_actor(line, seats)?;
-    if tail.starts_with("mucks") {
-        Some(idx)
-    } else {
-        None
+fn has_888_monetary_or_pipe_tail(tail: &str) -> bool {
+    tail.contains('|')
+        || tail.chars().any(|c| matches!(c, '$' | '€' | '£' | '¥' | '₮' | '₽'))
+        || contains_ascii_ci(tail, b"total pot")
+        || contains_ascii_ci(tail, b"main pot")
+        || contains_ascii_ci(tail, b"side pot")
+        || contains_ascii_ci(tail, b"side-pot")
+        || contains_ascii_ci(tail, b"main-pot")
+        || contains_ascii_ci(tail, b"cashed out")
+        || [
+            b"rake".as_slice(),
+            b"splash",
+            b"jackpot",
+            b"jp",
+            b"tax",
+            b"bingo",
+            b"fortune",
+            b"cashout",
+            b"collected",
+            b"collects",
+            b"won",
+            b"wins",
+            b"win",
+            b"pot",
+            b"bounty",
+        ]
+        .iter()
+        .any(|kw| contains_ascii_word_ci(tail, kw))
+}
+
+fn parse_888_shows_line<'a>(
+    line: &'a str,
+    seats: &[RawSeat],
+) -> Result<Option<(usize, &'a str)>, QuarantineReason> {
+    let Some((idx, tail)) = split_888_actor_if(line, seats, |t| {
+        t.strip_prefix("shows ").is_some_and(|r| r.starts_with('['))
+    }) else {
+        return Ok(None);
+    };
+    let Some(rest) = tail.strip_prefix("shows ") else {
+        return Ok(None);
+    };
+    if !rest.starts_with('[') {
+        return Ok(None);
     }
+    let Some(close) = rest.find(']') else {
+        return Err(QuarantineReason::ParseError(format!(
+            "888: unclosed shows cards `{line}`"
+        )));
+    };
+    let inside = &rest[1..close];
+    if has_888_monetary_or_pipe_tail(inside) || has_888_monetary_or_pipe_tail(&rest[close + 1..]) {
+        return Err(QuarantineReason::ParseError(format!(
+            "888: unexpected monetary tail on shows line `{line}`"
+        )));
+    }
+    let mut card_count = 0usize;
+    for tok in inside
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|t| !t.is_empty())
+    {
+        if Card::parse(tok).is_none() {
+            return Err(QuarantineReason::ParseError(format!(
+                "888: invalid card token `{tok}` in shows line `{line}`"
+            )));
+        }
+        card_count += 1;
+    }
+    if card_count == 0 {
+        // Real 888 Cash outputs `shows [ ,  ]` when showdown cards are hidden.
+        if inside.contains(',') && inside.bytes().all(|b| b == b',' || b.is_ascii_whitespace()) {
+            return Ok(Some((idx, "")));
+        }
+        return Err(QuarantineReason::ParseError(format!(
+            "888: invalid shows card count ({card_count}) in `{line}`"
+        )));
+    }
+    if card_count > 6 {
+        return Err(QuarantineReason::ParseError(format!(
+            "888: invalid shows card count ({card_count}) in `{line}`"
+        )));
+    }
+    Ok(Some((idx, rest)))
+}
+
+fn parse_888_collected_line(
+    line: &str,
+    seats: &[RawSeat],
+) -> Result<Option<(usize, Units, u8, CollectPotBucket)>, QuarantineReason> {
+    let Some((idx, tail)) = split_888_actor_if(line, seats, |t| {
+        strip_action_keyword_ws(t, "collected").is_some()
+    }) else {
+        return Ok(None);
+    };
+    let Some(rest) = strip_action_keyword_ws(tail, "collected") else {
+        return Ok(None);
+    };
+    let Some((amt, after_bracket)) = parse_bracket_amount_and_tail(rest) else {
+        return Err(QuarantineReason::ParseError(format!(
+            "888: invalid collected amount `{}`",
+            rest.trim()
+        )));
+    };
+    if amt < 0 {
+        return Err(QuarantineReason::ParseError(format!(
+            "888: negative collected amount `{}`",
+            rest.trim()
+        )));
+    }
+    validate_collect_tail_after_amount(after_bracket)?;
+    let is_side_pot = pd_model::pot_layers::contains_side_pot_kw(after_bracket);
+    let bidx = parse_collect_board_idx(after_bracket, 0, false, is_side_pot, false)?;
+    if bidx > 0 {
+        return Err(QuarantineReason::ParseError(format!(
+            "888: collected references unsupported board {}",
+            bidx + 1
+        )));
+    }
+    let bucket = classify_collect_pot_bucket(after_bracket)?;
+    Ok(Some((idx, amt, bidx, bucket)))
+}
+
+fn parse_888_noshow_line(
+    line: &str,
+    seats: &[RawSeat],
+) -> Result<Option<(usize, bool)>, QuarantineReason> {
+    let Some((idx, tail)) = split_888_actor_if(line, seats, |t| {
+        t.starts_with("did not show his hand") || t.starts_with("did not show")
+    }) else {
+        return Ok(None);
+    };
+    let trimmed_end = tail.trim_end_matches('.').trim_end();
+    let trimmed_lo = trimmed_end.to_ascii_lowercase();
+    let (prefix_tail, negated_win) = [
+        " and did not win anything",
+        " and didn't win anything",
+        " and did not win",
+        " and didn't win",
+    ]
+    .iter()
+    .find_map(|sfx| {
+        trimmed_lo
+            .strip_suffix(sfx)
+            .map(|_| (&trimmed_end[..trimmed_end.len() - sfx.len()], true))
+    })
+    .unwrap_or((tail, false));
+    if has_888_monetary_or_pipe_tail(prefix_tail) {
+        return Err(QuarantineReason::ParseError(format!(
+            "888: unexpected monetary tail on noshow line `{line}`"
+        )));
+    }
+    Ok(Some((idx, negated_win)))
+}
+
+fn parse_888_mucks_line(line: &str, seats: &[RawSeat]) -> Result<Option<usize>, QuarantineReason> {
+    let Some((idx, tail)) = split_888_actor_if(line, seats, |t| t.starts_with("mucks")) else {
+        return Ok(None);
+    };
+    if has_888_monetary_or_pipe_tail(tail) {
+        return Err(QuarantineReason::ParseError(format!(
+            "888: unexpected monetary tail on mucks line `{line}`"
+        )));
+    }
+    Ok(Some(idx))
+}
+
+fn parse_bracket_amount_and_tail(s: &str) -> Option<(Units, &str)> {
+    let open = s.find('[')?;
+    let before = s[..open].trim();
+    if !before.is_empty() {
+        return None;
+    }
+    let close = s[open + 1..].find(']')?;
+    let amt = parse_units(s[open + 1..open + 1 + close].trim())?;
+    Some((amt, s[open + 1 + close + 1..].trim_start()))
 }
 
 fn parse_bracket_amount(s: &str) -> Option<Units> {
@@ -992,19 +1594,31 @@ fn parse_bracket_amount(s: &str) -> Option<Units> {
     parse_units(s[open + 1..open + 1 + close].trim())
 }
 
-fn split_888_actor<'a>(line: &'a str, seats: &[RawSeat]) -> Option<(usize, &'a str)> {
+fn split_888_actor_if<'a, F>(
+    line: &'a str,
+    seats: &[RawSeat],
+    mut pred: F,
+) -> Option<(usize, &'a str)>
+where
+    F: FnMut(&str) -> bool,
+{
     let mut best: Option<(usize, usize)> = None;
     for (idx, s) in seats.iter().enumerate() {
         let name = s.player_name.as_str();
         if let Some(rest) = line.strip_prefix(name) {
-            if rest.starts_with(' ') {
-                if best.is_none_or(|(_, blen)| name.len() > blen) {
-                    best = Some((idx, name.len()));
-                }
+            if rest.starts_with(char::is_whitespace)
+                && pred(rest.trim_start())
+                && best.is_none_or(|(_, blen)| name.len() > blen)
+            {
+                best = Some((idx, name.len()));
             }
         }
     }
-    best.map(|(idx, len)| (idx, &line[len + 1..]))
+    best.map(|(idx, len)| (idx, line[len..].trim_start()))
+}
+
+fn split_888_actor<'a>(line: &'a str, seats: &[RawSeat]) -> Option<(usize, &'a str)> {
+    split_888_actor_if(line, seats, |_| true)
 }
 
 fn find_seat_exact(seats: &[RawSeat], name: &str) -> Option<usize> {
@@ -1015,4 +1629,35 @@ fn find_seat_exact(seats: &[RawSeat], name: &str) -> Option<usize> {
             let t = name.trim();
             seats.iter().position(|s| s.player_name.trim() == t)
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::RoomParser;
+
+    #[test]
+    fn dateless_plo_short_banner_and_player_named_rake_parse_cleanly() {
+        let dateless_plo = "\
+*****  Hand History for Game 821390644 *****
+$0.50/$1 Blinds Pot Limit Omaha - ***
+Table Alpha 6 Max (Real Money)
+Seat 1 is the button
+Total number of players : 2
+Seat 1: Rake ($100)
+Seat 2: Villain ($100)
+Rake posts small blind [$0.50]
+Villain posts big blind [$1]
+** Dealing down cards **
+Rake raises [$2]
+Villain folds
+** Summary **
+Rake finished the tournament in 3rd place
+Rake collected [$2]
+";
+        let p = P888Parser;
+        assert!(p.can_parse(dateless_plo));
+        let parsed = p.parse_hand(dateless_plo).expect("should parse dateless 888 PLO4 + Rake player");
+        assert_eq!(parsed.game_type, GameType::Plo4);
+    }
 }

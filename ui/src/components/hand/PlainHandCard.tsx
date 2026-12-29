@@ -3,15 +3,16 @@ import { ArrowLeft, Check, Copy, FileText, Image as ImageIcon, Sparkles } from '
 import { api } from '../../api/client';
 import type { HandDetailResponse, PlainStreetItem } from '../../api/types';
 import { useI18n } from '../../i18n';
+import { IS_OFFLINE_BUILD, isOfflineEdition } from '../../config/edition';
 import {
   actionColor,
   actionLabelRu,
-  currencySymbol,
   fmtBb,
   fmtDate,
   fmtMoney,
   fmtPct,
   fmtSignedBb,
+  formatPositionLabel,
   gameTypeLabel,
   isTournamentFormatKey,
   preflopPositionRank,
@@ -22,8 +23,10 @@ import {
 import {
   buildHandContextMeta,
   copyHandRawToClipboard,
+  fmtKnockout,
   getHandIdentityKey,
   getHandRawSource,
+  knockoutHint,
 } from '../../utils/handText';
 import { CardRow } from '../CardTile';
 
@@ -83,7 +86,10 @@ export const PlainHandCard: React.FC<PlainHandCardProps> = ({
       } else if (hasTarget ? s.is_target : s.is_hero) {
         map.set(s.player_name, 'Hero');
       } else {
-        map.set(s.player_name, `${s.position || tr(`Игрок ${idx + 1}`, `Player ${idx + 1}`)}`);
+        map.set(
+          s.player_name,
+          `${formatPositionLabel(s.position) || tr(`Игрок ${idx + 1}`, `Player ${idx + 1}`)}`
+        );
       }
     });
     return map;
@@ -93,13 +99,6 @@ export const PlainHandCard: React.FC<PlainHandCardProps> = ({
 
   const isTournament = isTournamentFormatKey(hand.format);
   const chipCurrency = isTournament ? 'chips' : hand.currency;
-  const bountySym =
-    hand.currency && hand.currency !== 'chips'
-      ? hand.currency_symbol || currencySymbol(hand.currency) || '$'
-      : hand.currency_symbol && !/^(chips|t|)$/i.test(hand.currency_symbol.trim())
-        ? hand.currency_symbol
-        : '$';
-  const fmtBounty = (b: number) => `${bountySym}${b.toFixed(2)}`;
 
   const contextMeta = useMemo(() => buildHandContextMeta(hand, lang), [hand, lang]);
   const stakesHeader = `${hand.sb}/${hand.bb}${hand.ante > 0 ? ` (ante ${hand.ante})` : ''} ${gameTypeLabel(hand.game_type)}`;
@@ -205,9 +204,9 @@ export const PlainHandCard: React.FC<PlainHandCardProps> = ({
         s.live_stats && s.live_stats.vpip_pct != null && s.live_stats.pfr_pct != null
           ? ` · ${Math.round(s.live_stats.vpip_pct)}/${Math.round(s.live_stats.pfr_pct)}`
           : '';
-      const ko = s.bounty > 0 ? ` KO ${fmtBounty(s.bounty)}` : '';
+      const ko = s.bounty > 0 ? ` KO ${fmtKnockout(hand, s)}` : '';
       lines.push({
-        text: `${s.position.padEnd(5)} ${dispName(s.player_name).slice(0, 18).padEnd(19)} ${fmtMoney(
+        text: `${formatPositionLabel(s.position).padEnd(5)} ${dispName(s.player_name).slice(0, 18).padEnd(19)} ${fmtMoney(
           s.starting_stack,
           chipCurrency
         ).padStart(8)}  ${fmtBb(s.starting_stack_bb, 0).padStart(7)}${ko}${hud}`,
@@ -423,7 +422,7 @@ export const PlainHandCard: React.FC<PlainHandCardProps> = ({
                 className={`h2n-seat-row ${isFocusSeat(s) ? 'target' : ''}`}
                 title={seatTooltip}
               >
-                <span className="h2n-seat-pos">{s.position}</span>
+                <span className="h2n-seat-pos">{formatPositionLabel(s.position)}</span>
                 <span className="h2n-seat-nick">
                   {dispName(s.player_name)}
                   {s.hole_cards.length > 0 && isFocusSeat(s) ? (
@@ -436,6 +435,7 @@ export const PlainHandCard: React.FC<PlainHandCardProps> = ({
                   {fmtMoney(s.starting_stack, chipCurrency)}
                   {s.bounty > 0 ? (
                     <span
+                      title={knockoutHint(hand, s, tr)}
                       style={{
                         marginLeft: 5,
                         fontSize: 11,
@@ -443,7 +443,7 @@ export const PlainHandCard: React.FC<PlainHandCardProps> = ({
                         color: 'var(--accent)',
                       }}
                     >
-                      {fmtBounty(s.bounty)}
+                      {fmtKnockout(hand, s)}
                     </span>
                   ) : null}
                 </span>
@@ -539,7 +539,7 @@ export const PlainHandCard: React.FC<PlainHandCardProps> = ({
                         <span className="h2n-act-verb" style={actTint ? { color: actTint } : undefined}>
                           {formatPlainActionRu(item)}
                         </span>
-                        {decDotCls ? (
+                        {!IS_OFFLINE_BUILD && !isOfflineEdition() && decDotCls ? (
                           <span
                             className={`h2n-dec-dot ${decDotCls}`}
                             title={`Bulochka.gg: ${decZone}`}
@@ -564,7 +564,7 @@ export const PlainHandCard: React.FC<PlainHandCardProps> = ({
                 {w.hole_cards.length > 0 ? (
                   <CardRow cards={w.hole_cards} width={24} flat />
                 ) : (
-                  <span className="pd-badge">{w.position}</span>
+                  <span className="pd-badge">{formatPositionLabel(w.position)}</span>
                 )}
                 <div className="h2n-result-info">
                   <span className="h2n-result-name">
@@ -598,21 +598,21 @@ export const PlainHandCard: React.FC<PlainHandCardProps> = ({
               </div>
             ))}
 
-          {(hand.flags.has_allin_equity || hand.plain_view.result.allin_ev.length > 0) && (
+          {!hand.ev_pending && (hand.flags.has_allin_equity || hand.plain_view.result.allin_ev.length > 0) && (
             <div className="h2n-ev-strip">
               <span>All-in EV:</span>
               {hand.plain_view.result.allin_ev.length > 0
                 ? hand.plain_view.result.allin_ev.map((ev, i) => (
                     <span key={i}>
                       {dispName(ev.player_name)}{' '}
-                      <b style={{ color: ev.ev_net_bb >= 0 ? 'var(--hero)' : 'var(--a-allin)' }}>
+                      <b style={{ color: ev.ev_net_bb != null ? (ev.ev_net_bb >= 0 ? 'var(--hero)' : 'var(--a-allin)') : 'var(--faint)' }}>
                         {fmtSignedBb(ev.ev_net_bb, 2)}
                       </b>{' '}
                       <span className="faint">(Δ {fmtSignedBb(ev.ev_diff_bb, 2)})</span>
                     </span>
                   ))
                 : orderedSeats
-                    .filter((s) => s.is_target || Math.abs(s.ev_diff_bb) > 0.01)
+                    .filter((s) => s.is_target || (s.ev_diff_bb != null && Math.abs(s.ev_diff_bb) > 0.01))
                     .map((s) => (
                       <span key={s.seat_no}>
                         {dispName(s.player_name)}{' '}
@@ -674,7 +674,7 @@ export const PlainHandCard: React.FC<PlainHandCardProps> = ({
           {copiedKey === 'png' ? <Check size={13} /> : <ImageIcon size={13} />}
           PNG
         </button>
-        {showBulochkaPromoBtn && onOpenBulochka ? (
+        {!IS_OFFLINE_BUILD && !isOfflineEdition() && showBulochkaPromoBtn && onOpenBulochka ? (
           <button
             type="button"
             className="pd-btn sm"

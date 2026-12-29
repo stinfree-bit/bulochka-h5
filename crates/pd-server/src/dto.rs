@@ -1,6 +1,8 @@
 use crate::error::{ApiError, ApiResult};
 use pd_equity::classify::PostflopCategory;
-use pd_model::{units_from_f64, Currency, GameFormat, GameType, Position, Room, Street};
+use pd_model::{
+    units_from_f64, BattleRoyaleStage, Currency, GameFormat, GameType, Position, Room, Street,
+};
 use pd_stats::{
     parse_combo_169_label, AllInMode, HandSet, QueryFilter, SizingBasis, StackBasis, StackFilter,
     StatResult, Subject,
@@ -54,6 +56,14 @@ pub struct FilterSpec {
     #[serde(default)]
     pub game_formats: Vec<String>,
     #[serde(default)]
+    pub battle_royale_stages: Vec<String>,
+    #[serde(default)]
+    pub min_stage_x: Option<f64>,
+    #[serde(default)]
+    pub max_stage_x: Option<f64>,
+    #[serde(default)]
+    pub mystery_bounty_phase: Option<String>,
+    #[serde(default)]
     pub min_bb: Option<f64>,
     #[serde(default)]
     pub max_bb: Option<f64>,
@@ -67,6 +77,8 @@ pub struct FilterSpec {
     pub max_buyin_cents: Option<i32>,
     #[serde(default)]
     pub only_unknown_buyin: bool,
+    #[serde(default)]
+    pub buyin_currencies: Vec<String>,
     #[serde(default)]
     pub min_timestamp_utc: Option<i64>,
     #[serde(default)]
@@ -96,23 +108,8 @@ pub struct FilterSpec {
 // ============================================================================
 
 pub fn parse_room(s: &str) -> ApiResult<Room> {
-    match s.trim().to_ascii_lowercase().as_str() {
-        "888" | "888poker" | "pacific" | "poker888" => Ok(Room::Poker888),
-        "coinpoker" | "coin" => Ok(Room::CoinPoker),
-        "pokerstars" | "ps" | "stars" => Ok(Room::PokerStars),
-        "ggpoker" | "gg" | "ggnet" => Ok(Room::GGPoker),
-        "wpn" | "winningpokernetwork" | "acr" => Ok(Room::Wpn),
-        "winamax" | "wmx" => Ok(Room::Winamax),
-        "ipoker" => Ok(Room::IPoker),
-        "wpt" | "wptglobal" | "wpt_global" => Ok(Room::WptGlobal),
-        "chico" | "chiconetwork" | "betonline" | "tigergaming" | "sportsbetting" => Ok(Room::Chico),
-        "clubgg" => Ok(Room::ClubGG),
-        "suprema" | "supremapoker" => Ok(Room::Suprema),
-        "clawpoker" | "claw" => Ok(Room::ClawPoker),
-        "party" | "partypoker" | "partypoker.com" | "bwin" => Ok(Room::PartyPoker),
-        "unknown" => Ok(Room::Unknown),
-        other => Err(ApiError::bad_request(format!("unknown room '{other}'"))),
-    }
+    pd_storage::parse_room_str(s)
+        .ok_or_else(|| ApiError::bad_request(format!("unknown room '{}'", s.trim().to_ascii_lowercase())))
 }
 
 pub fn h2n_room_id_to_room(h2n_room_id: i32) -> Room {
@@ -125,7 +122,11 @@ pub fn h2n_room_id_to_room(h2n_room_id: i32) -> Room {
         15 | 62 => Room::Wpn,
         16 => Room::GGPoker,
         21 | 39 | 40 | 80 => Room::Chico,
+        33 => Room::Pokerdom,
+        46 => Room::VBet,
+        60 => Room::PPPoker,
         89 => Room::Suprema,
+        90 => Room::XPoker,
         91 => Room::ClubGG,
         96 => Room::CoinPoker,
         101 => Room::WptGlobal,
@@ -177,6 +178,7 @@ pub fn game_format_str(f: GameFormat) -> &'static str {
         GameFormat::Satellite => "satellite",
         GameFormat::Flipout => "flipout",
         GameFormat::BattleRoyale => "battle_royale",
+        GameFormat::RocketDash => "rocket_dash",
     }
 }
 
@@ -193,8 +195,69 @@ pub fn parse_game_format(s: &str) -> ApiResult<GameFormat> {
         "satellite" | "sat" => Ok(GameFormat::Satellite),
         "flipout" => Ok(GameFormat::Flipout),
         "battle_royale" | "battleroyale" | "br" => Ok(GameFormat::BattleRoyale),
+        "rocket_dash" | "rocketdash" | "rocket_dash_10bb" => Ok(GameFormat::RocketDash),
         other => Err(ApiError::bad_request(format!("unknown game_format '{other}'"))),
     }
+}
+
+pub fn parse_mystery_bounty_phase(s: &str) -> ApiResult<pd_model::MysteryBountyPhase> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "pre_bounty" | "pre" | "before_bounty" => Ok(pd_model::MysteryBountyPhase::PreBounty),
+        "active" | "bounty_active" | "in_bounty" | "bounty" => {
+            Ok(pd_model::MysteryBountyPhase::Active)
+        }
+        other => Err(ApiError::bad_request(format!(
+            "unknown mystery_bounty_phase '{other}' (expected 'pre_bounty' or 'active')"
+        ))),
+    }
+}
+
+pub fn validate_stage_x_bounds(
+    min_stage_x: Option<f64>,
+    max_stage_x: Option<f64>,
+) -> ApiResult<()> {
+    if let Some(lo) = min_stage_x {
+        if !lo.is_finite() || lo < 0.0 {
+            return Err(ApiError::bad_request(
+                "min_stage_x must be a finite number >= 0",
+            ));
+        }
+    }
+    if let Some(hi) = max_stage_x {
+        if !hi.is_finite() || hi < 0.0 {
+            return Err(ApiError::bad_request(
+                "max_stage_x must be a finite number >= 0",
+            ));
+        }
+    }
+    if let (Some(lo), Some(hi)) = (min_stage_x, max_stage_x) {
+        if lo > hi {
+            return Err(ApiError::bad_request(
+                "min_stage_x must be <= max_stage_x",
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub fn parse_battle_royale_stage(s: &str) -> ApiResult<BattleRoyaleStage> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "rush" => Ok(BattleRoyaleStage::Rush),
+        "flipout" | "shootout" => Ok(BattleRoyaleStage::Flipout),
+        "mystery_ft" | "mystery" | "ft" | "final_table" => Ok(BattleRoyaleStage::MysteryFt),
+        other => Err(ApiError::bad_request(format!(
+            "unknown battle_royale_stage '{other}'"
+        ))),
+    }
+}
+
+pub fn parse_currency(s: &str) -> ApiResult<Currency> {
+    Currency::from_str_ci(s).ok_or_else(|| {
+        ApiError::bad_request(format!(
+            "unknown currency '{}' (expected usd, cny, eur, gbp, usdt, cad, brl, rub, chips, or other)",
+            s.trim().to_ascii_lowercase()
+        ))
+    })
 }
 
 pub fn currency_str(c: Currency) -> &'static str {
@@ -230,11 +293,12 @@ pub fn parse_position(s: &str) -> ApiResult<Position> {
     match s.trim().to_ascii_uppercase().as_str() {
         "SB" => Ok(Position::Sb),
         "BB" => Ok(Position::Bb),
-        "UTG" | "EP" => Ok(Position::Utg),
-        "UTG+1" | "UTG1" | "EP1" => Ok(Position::Utg1),
-        "UTG+2" | "UTG2" | "EP2" => Ok(Position::Utg2),
-        "LJ" | "MP" => Ok(Position::Lj),
-        "HJ" | "MP1" => Ok(Position::Hj),
+        "EP" => Ok(Position::Ep),
+        "EP1" | "UTG" => Ok(Position::Utg),
+        "EP2" | "UTG+1" | "UTG1" => Ok(Position::Utg1),
+        "MP" | "UTG+2" | "UTG2" => Ok(Position::Utg2),
+        "LJ" | "MP1" => Ok(Position::Lj),
+        "HJ" | "MP2" => Ok(Position::Hj),
         "CO" => Ok(Position::Co),
         "BTN" | "BU" => Ok(Position::Btn),
         "UNK" | "UNKNOWN" => Ok(Position::Unknown),
@@ -427,6 +491,18 @@ pub fn build_query_filter(spec: Option<&FilterSpec>) -> ApiResult<QueryFilter> {
     for fm in &f.game_formats {
         q = q.with_game_format(parse_game_format(fm)?);
     }
+    for st in &f.battle_royale_stages {
+        q = q.with_battle_royale_stage(parse_battle_royale_stage(st)?);
+    }
+    validate_stage_x_bounds(f.min_stage_x, f.max_stage_x)?;
+    q.min_stage_x = f.min_stage_x;
+    q.max_stage_x = f.max_stage_x;
+    if let Some(ref ph) = f.mystery_bounty_phase {
+        let trimmed = ph.trim();
+        if !trimmed.is_empty() {
+            q.mystery_bounty_phase = Some(parse_mystery_bounty_phase(trimmed)?);
+        }
+    }
     q.min_bb_units = f.min_bb.map(units_from_f64);
     q.max_bb_units = f.max_bb.map(units_from_f64);
     q.min_tournament_level = f.min_level;
@@ -434,6 +510,9 @@ pub fn build_query_filter(spec: Option<&FilterSpec>) -> ApiResult<QueryFilter> {
     q.min_buyin_cents = f.min_buyin_cents;
     q.max_buyin_cents = f.max_buyin_cents;
     q.only_unknown_buyin = f.only_unknown_buyin;
+    for c in &f.buyin_currencies {
+        q = q.with_buyin_currency(parse_currency(c)?);
+    }
     q.min_timestamp_utc = f.min_timestamp_utc;
     q.max_timestamp_utc = f.max_timestamp_utc;
     q.min_table_max = f.min_table_max;
@@ -547,8 +626,8 @@ pub struct StatSummaryDto {
     pub display: String,
     pub no_data: bool,
     pub net_bb_total: f64,
-    pub ev_net_bb_total: f64,
-    pub ev_from_node_bb_total: f64,
+    pub ev_net_bb_total: Option<f64>,
+    pub ev_from_node_bb_total: Option<f64>,
     pub ev_from_node_bb_per_action: Option<f64>,
     pub net_from_node_bb_total: f64,
     pub net_from_node_bb_per_action: Option<f64>,
@@ -557,6 +636,8 @@ pub struct StatSummaryDto {
     pub won_any_pot: u64,
     pub went_to_sd: u64,
     pub won_at_sd: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ev_pending: bool,
 }
 
 impl StatSummaryDto {
@@ -582,7 +663,7 @@ impl StatSummaryDto {
             "--".to_string()
         };
 
-        let ev_from_node_bb_per_action = if r.actions > 0 {
+        let ev_from_node_bb_per_action = if !r.ev_pending && r.actions > 0 {
             Some(r.ev_from_node_bb_total / (r.actions as f64))
         } else {
             None
@@ -597,7 +678,7 @@ impl StatSummaryDto {
         } else {
             None
         };
-        let ev_bb_per_100 = if r.actions > 0 {
+        let ev_bb_per_100 = if !r.ev_pending && r.actions > 0 {
             Some((r.ev_net_bb_total / (r.actions as f64)) * 100.0)
         } else {
             None
@@ -612,8 +693,8 @@ impl StatSummaryDto {
             display,
             no_data,
             net_bb_total: r.net_bb_total,
-            ev_net_bb_total: r.ev_net_bb_total,
-            ev_from_node_bb_total: r.ev_from_node_bb_total,
+            ev_net_bb_total: (!r.ev_pending).then_some(r.ev_net_bb_total),
+            ev_from_node_bb_total: (!r.ev_pending).then_some(r.ev_from_node_bb_total),
             ev_from_node_bb_per_action,
             net_from_node_bb_total: r.net_from_node_bb_total,
             net_from_node_bb_per_action,
@@ -622,6 +703,7 @@ impl StatSummaryDto {
             won_any_pot: r.won_any_pot_cases,
             went_to_sd: r.went_to_sd_cases,
             won_at_sd: r.won_at_sd_cases,
+            ev_pending: r.ev_pending,
         }
     }
 }
@@ -681,4 +763,25 @@ pub fn db_display_name(path: &Path) -> String {
         .and_then(|n| n.to_str())
         .map(String::from)
         .unwrap_or_else(|| strip_windows_unc_prefix_str(&cleaned.display().to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn additional_rooms_have_canonical_api_and_h2n_identities() {
+        for (slug, alias, h2n_id, room) in [
+            ("pppoker", "ppp", 60, Room::PPPoker),
+            ("pokerdom", "pdom", 33, Room::Pokerdom),
+            ("xpoker", "xpk", 90, Room::XPoker),
+            ("vbet", "vbet", 46, Room::VBet),
+        ] {
+            assert!(matches!(parse_room(slug), Ok(found) if found == room));
+            assert!(matches!(parse_room(alias), Ok(found) if found == room));
+            assert_eq!(h2n_room_id_to_room(h2n_id), room);
+            assert_eq!(Room::from_u8(room as u8), room);
+            assert_eq!(room.as_str(), slug);
+        }
+    }
 }

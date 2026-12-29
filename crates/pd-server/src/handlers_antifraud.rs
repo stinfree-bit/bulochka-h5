@@ -5,16 +5,17 @@ use crate::state::{AppState, CancelOnDrop};
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::Json;
 use pd_antifraud::{
-    build_spin_blast_profile_cancellable, compare_players, compile_profile,
+    antifraud_registry, build_spin_blast_profile_cancellable, compare_players, compile_profile,
     detect_chipdump_softplay_cancellable, detect_coseat_cancellable,
     evaluate_player_portrait_with_pack_cancellable, extract_fingerprints_batch_cancellable,
-    run_profile_cancellable, AntiFraudProfile, ChipdumpSoftplayConfig, CompiledProfile,
-    CoseatConfig, HonestSummary, LayerOp, LayerRule, RunProfileOptions, SimilarityConfig,
-    SpinBlastConfig, SpinBlastProfileReport,
+    run_profile_cancellable, validate_profile_against_registry, AntiFraudProfile,
+    ChipdumpSoftplayConfig, CompiledProfile, CoseatConfig, HonestSummary, LayerOp, LayerRule,
+    RunProfileOptions, SimilarityConfig, SpinBlastConfig, SpinBlastProfileReport,
 };
 use pd_model::Room;
-use pd_storage::PlayerSummaryQuery;
+use pd_storage::{normalize_folder_path, PlayerSummaryQuery};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -624,9 +625,19 @@ pub struct RunAntiFraudRequest {
     pub filter: Option<FilterSpec>,
     #[serde(default)]
     pub custom_profile_json: Option<serde_json::Value>,
+    #[serde(default)]
+    pub save: bool,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub folder: Option<String>,
 }
 
-#[derive(Serialize)]
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
+}
+
+#[derive(Clone, Serialize)]
 pub struct PoolSummaryDto {
     pub n_players: u64,
     pub mean_hands: Option<f64>,
@@ -635,7 +646,7 @@ pub struct PoolSummaryDto {
     pub sigma_hands: Option<f64>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub struct ReasonItemDto {
     pub layer: &'static str,
     pub rule_id: String,
@@ -647,12 +658,14 @@ pub struct ReasonItemDto {
     pub status: &'static str,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub struct AntiFraudRosterRowDto {
     pub player_id: u64,
     pub room: String,
     pub player_name: String,
     pub hands: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_db_hands: Option<u64>,
     pub vpip_pct: Option<f64>,
     pub pfr_pct: Option<f64>,
     pub bb_per_100: Option<f64>,
@@ -669,20 +682,108 @@ pub struct AntiFraudRosterRowDto {
     pub values: BTreeMap<String, Option<f64>>,
     pub reasons: Vec<ReasonItemDto>,
     pub evidence_hand_uids: Vec<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_stat: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_hand_set: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_note: Option<String>,
     pub mark: Option<String>,
     pub note: String,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub struct RunAntiFraudResponse {
     pub profile_id: String,
     pub profile_name: String,
+    pub effective_rooms: Vec<String>,
+    pub profile_room_tag: Option<String>,
+    pub profile_sha256: String,
+    pub profile_json: serde_json::Value,
     pub run_ms: f64,
     pub evaluated_players: usize,
     pub flagged_for_review: usize,
     pub needs_review: usize,
     pub pool_summary: PoolSummaryDto,
     pub roster: Vec<AntiFraudRosterRowDto>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub saved_run_id: Option<i64>,
+    #[serde(default)]
+    pub db_uuid: String,
+    pub db_snapshot_sig: String,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub roster_truncated_clear: usize,
+}
+
+pub const MAX_SAVED_ANTIFRAUD_CLEAR_ROWS: usize = 2_000;
+
+/// Keep 100% of `review`/`watch`/`vetoed` and analyst-marked rows while capping large `clear`
+/// tails so persisted SQLite reports remain fast and compact without losing summary totals.
+pub(crate) fn cap_antifraud_roster_for_storage(
+    mut resp: RunAntiFraudResponse,
+    max_clear_rows: usize,
+) -> RunAntiFraudResponse {
+    let mut kept = Vec::with_capacity(resp.roster.len().min(max_clear_rows.saturating_add(256)));
+    let mut clear_kept = 0usize;
+    let mut clear_omitted = 0usize;
+    for row in resp.roster.drain(..) {
+        let priority = row.verdict != "clear" || row.mark.as_deref().is_some_and(|m| !m.is_empty());
+        if priority || clear_kept < max_clear_rows {
+            if !priority {
+                clear_kept += 1;
+            }
+            kept.push(row);
+        } else {
+            clear_omitted += 1;
+        }
+    }
+    resp.roster = kept;
+    resp.roster_truncated_clear = resp.roster_truncated_clear.saturating_add(clear_omitted);
+    resp
+}
+
+pub(crate) fn trim_antifraud_payload_value_for_storage(
+    mut val: serde_json::Value,
+    max_clear_rows: usize,
+) -> serde_json::Value {
+    let Some(obj) = val.as_object_mut() else {
+        return val;
+    };
+    let Some(arr) = obj.get_mut("roster").and_then(|v| v.as_array_mut()) else {
+        return val;
+    };
+    let mut kept = Vec::with_capacity(arr.len().min(max_clear_rows.saturating_add(256)));
+    let mut clear_kept = 0usize;
+    let mut clear_omitted = 0usize;
+    for row in arr.drain(..) {
+        let verdict = row.get("verdict").and_then(|v| v.as_str()).unwrap_or("clear");
+        let has_mark = row
+            .get("mark")
+            .and_then(|v| v.as_str())
+            .is_some_and(|m| !m.is_empty());
+        let priority = verdict != "clear" || has_mark;
+        if priority || clear_kept < max_clear_rows {
+            if !priority {
+                clear_kept += 1;
+            }
+            kept.push(row);
+        } else {
+            clear_omitted += 1;
+        }
+    }
+    *arr = kept;
+    let prev_omitted = obj
+        .get("roster_truncated_clear")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0) as usize;
+    let total_omitted = prev_omitted.saturating_add(clear_omitted);
+    if total_omitted > 0 {
+        obj.insert(
+            "roster_truncated_clear".to_string(),
+            serde_json::json!(total_omitted),
+        );
+    }
+    val
 }
 
 fn resolve_requested_profile(
@@ -765,8 +866,11 @@ pub async fn run_antifraud(
         }
         let t0 = Instant::now();
         let profile = resolve_requested_profile(&req, &extra_dirs)?;
-        let compiled = compile_profile(&profile)?;
+        let reg = antifraud_registry();
+        let compiled = validate_profile_against_registry(&profile, &reg)?;
         let qf = build_query_filter(req.filter.as_ref())?;
+        let effective_rooms: Vec<String> = qf.rooms.iter().map(|r| r.as_str().to_string()).collect();
+        let is_unfiltered = qf.is_unfiltered_for_summary();
         let opts = RunProfileOptions {
             min_hands: req.min_hands,
             query: qf,
@@ -780,14 +884,33 @@ pub async fn run_antifraud(
             return Err(ApiError::cancelled("antifraud scan cancelled by client"));
         }
         let is_cancelled = || client_cancelled.load(Ordering::Relaxed);
-        let report = run_profile_cancellable(&db, &profile, None, &opts, &is_cancelled)?;
+        let report = run_profile_cancellable(&db, &profile, Some(&reg), &opts, &is_cancelled)?;
+        let effective_min_hands = report.min_hands;
 
         let hand_counts_f: Vec<f64> = report.rows.iter().map(|r| r.hands as f64).collect();
         let hand_sum = HonestSummary::from_slice(&hand_counts_f);
 
-        let use_point_lookup =
-            report.rows.len() <= 2_000 && db.count_player_summaries().unwrap_or(0) > 0;
-        let quick_map = if use_point_lookup {
+        let filtered_qs_map = if !is_unfiltered && !report.rows.is_empty() {
+            let row_ids: HashSet<u64> = report.rows.iter().map(|r| r.player_id).collect();
+            Some(pd_stats::StatEngine::compute_per_player_cancellable(
+                &db,
+                &reg,
+                &opts.query,
+                &["VPIP", "PFR", "BB_PER_100", "EV_BB_PER_100"],
+                0,
+                Some(&row_ids),
+                &is_cancelled,
+            )?)
+        } else {
+            None
+        };
+
+        let ev_backfill_pending = db.has_ev_overlay_backfill_pending();
+        let use_point_lookup = filtered_qs_map.is_none()
+            && !db.is_summary_dirty()
+            && report.rows.len() <= 2_000
+            && db.count_player_summaries()? > 0;
+        let quick_map = if filtered_qs_map.is_some() || use_point_lookup {
             None
         } else {
             Some(aggregate_all_player_quick_stats_cancellable(
@@ -799,15 +922,34 @@ pub async fn run_antifraud(
         let mut roster = Vec::with_capacity(report.rows.len());
 
         for row in report.rows {
-            let qs = if let Some(ref quick) = quick_map {
-                quick.get(&row.player_id).copied().unwrap_or_default()
-            } else {
-                db.get_player_summary(row.player_id)
-                    .ok()
-                    .flatten()
-                    .map(PlayerQuickStats::from)
-                    .unwrap_or_default()
-            };
+            let (vpip_pct, pfr_pct, bb_per_100, ev_bb_per_100) =
+                if let Some(ref fqs) = filtered_qs_map {
+                    let s = fqs.get(&row.player_id);
+                    (
+                        s.and_then(|m| m.get("VPIP")).and_then(|r| r.pct),
+                        s.and_then(|m| m.get("PFR")).and_then(|r| r.pct),
+                        s.and_then(|m| m.get("BB_PER_100")).and_then(|r| r.value),
+                        (!ev_backfill_pending)
+                            .then(|| s.and_then(|m| m.get("EV_BB_PER_100")).and_then(|r| r.value))
+                            .flatten(),
+                    )
+                } else {
+                    let qs = if let Some(ref quick) = quick_map {
+                        quick.get(&row.player_id).copied().unwrap_or_default()
+                    } else {
+                        db.get_player_summary(row.player_id)?
+                            .map(PlayerQuickStats::from)
+                            .unwrap_or_default()
+                    };
+                    (
+                        qs.vpip_pct(),
+                        qs.pfr_pct(),
+                        qs.bb_per_100(),
+                        (!ev_backfill_pending)
+                            .then(|| qs.ev_bb_per_100())
+                            .flatten(),
+                    )
+                };
             let veto_triggered = !row.veto.is_empty();
             let needs_review = row.passed_all_layers;
             let verdict = if needs_review {
@@ -838,10 +980,11 @@ pub async fn run_antifraud(
                 room: row.room,
                 player_name: row.player_name,
                 hands: row.hands,
-                vpip_pct: qs.vpip_pct(),
-                pfr_pct: qs.pfr_pct(),
-                bb_per_100: qs.bb_per_100(),
-                ev_bb_per_100: qs.ev_bb_per_100(),
+                total_db_hands: row.total_db_hands,
+                vpip_pct,
+                pfr_pct,
+                bb_per_100,
+                ev_bb_per_100,
                 verdict,
                 needs_review,
                 reduce_passed: row.reduce,
@@ -852,19 +995,32 @@ pub async fn run_antifraud(
                 values: row.values,
                 reasons,
                 evidence_hand_uids: row.evidence_hand_uids,
+                evidence_stat: row.evidence_stat,
+                evidence_hand_set: row.evidence_hand_set,
+                evidence_note: row.evidence_note,
                 mark: row.human_mark,
                 note: row.human_note.unwrap_or_default(),
             });
         }
 
+        let db_uuid = db.db_uuid().to_string();
+        let db_sig = db.db_snapshot_sig();
         let evaluated_players = roster.len();
         let flagged_for_review = roster.iter().filter(|r| r.needs_review).count();
         let profile_name = friendly_profile_name(&report.profile_id, &report.profile_label);
+        let profile_canonical_json = serde_json::to_string(&profile).unwrap_or_default();
+        let profile_sha256 = format!("{:x}", Sha256::digest(profile_canonical_json.as_bytes()));
+        let profile_json = serde_json::to_value(&profile).unwrap_or(serde_json::Value::Null);
+        let run_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
-        Ok(RunAntiFraudResponse {
+        let mut resp = RunAntiFraudResponse {
             profile_id: report.profile_id,
             profile_name,
-            run_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            effective_rooms: effective_rooms.clone(),
+            profile_room_tag: profile.room.clone(),
+            profile_sha256: profile_sha256.clone(),
+            profile_json: profile_json.clone(),
+            run_ms,
             evaluated_players,
             flagged_for_review,
             needs_review: flagged_for_review,
@@ -876,7 +1032,62 @@ pub async fn run_antifraud(
                 sigma_hands: hand_sum.std_dev,
             },
             roster,
-        })
+            saved_run_id: None,
+            db_uuid: db_uuid.clone(),
+            db_snapshot_sig: db_sig.clone(),
+            roster_truncated_clear: 0,
+        };
+
+        if req.save {
+            let run_title = req
+                .title
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    format!(
+                        "Скрининг · {} (≥{} рук)",
+                        resp.profile_name, effective_min_hands
+                    )
+                });
+            let target_folder = normalize_folder_path(req.folder.as_deref().unwrap_or(""));
+            let params_val = serde_json::json!({
+                "profile_id": resp.profile_id,
+                "profile_name": resp.profile_name,
+                "profile_path": req.profile_path,
+                "min_hands": effective_min_hands,
+                "requested_min_hands": req.min_hands,
+                "effective_rooms": effective_rooms,
+                "profile_room_tag": profile.room,
+                "profile_sha256": profile_sha256,
+                "profile_json": profile_json,
+                "filter": req.filter,
+                "evaluated_players": resp.evaluated_players,
+                "flagged_for_review": resp.flagged_for_review,
+                "run_ms": resp.run_ms,
+                "db_uuid": db_uuid,
+                "db_snapshot_sig": db_sig,
+            });
+            let params_json = serde_json::to_string(&params_val)?;
+            let storage_resp = cap_antifraud_roster_for_storage(
+                resp.clone(),
+                MAX_SAVED_ANTIFRAUD_CLEAR_ROWS,
+            );
+            let payload_json = serde_json::to_string(&storage_resp)?;
+            let rec = db.create_research_run_in_folder(
+                &run_title,
+                "antifraud_run",
+                "",
+                "native_rust",
+                &params_json,
+                &payload_json,
+                &target_folder,
+            )?;
+            resp.saved_run_id = Some(rec.run_id);
+        }
+
+        Ok(resp)
     })
     .await
     .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
@@ -1045,13 +1256,23 @@ pub struct SimilarityRequest {
     pub include_detectors: bool,
     #[serde(default)]
     pub filter: Option<FilterSpec>,
+    #[serde(default)]
+    pub save: bool,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub folder: Option<String>,
+    #[serde(default)]
+    pub scan_limit: Option<usize>,
+    #[serde(default)]
+    pub focus_player_id: Option<u64>,
 }
 
 fn default_true() -> bool {
     true
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub struct SimilarityComponentsDto {
     pub pre_stats: Option<f64>,
     pub pre_ranges: Option<f64>,
@@ -1061,7 +1282,7 @@ pub struct SimilarityComponentsDto {
     pub post_by_hand: Option<f64>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub struct SimilarityPairDto {
     pub player_a_id: u64,
     pub player_a_name: String,
@@ -1072,18 +1293,37 @@ pub struct SimilarityPairDto {
     pub chi2_stat: Option<f64>,
     pub chi2_p_value: Option<f64>,
     pub thinning_null_z: Option<f64>,
-    pub shared_tables: u64,
+    pub shared_tables: Option<u64>,
     pub temporal_overlap_pct: Option<f64>,
-    pub h2h_hands: u64,
-    pub h2h_net_a_to_b_bb: f64,
+    pub h2h_hands: Option<u64>,
+    pub h2h_net_a_to_b_bb: Option<f64>,
+    pub h2h_transfer_std_dev_bb: Option<f64>,
+    pub h2h_z_score: Option<f64>,
+    pub h2h_p_value: Option<f64>,
+    pub h2h_constant_transfer: bool,
     pub flags: Vec<String>,
 }
 
-#[derive(Serialize)]
+struct H2hPairStats {
+    hands: u64,
+    net_k0_to_k1_bb: f64,
+    std_dev_bb: Option<f64>,
+    z_score: Option<f64>,
+    p_value: Option<f64>,
+    chipdump_flag: bool,
+    constant_transfer: bool,
+}
+
+#[derive(Clone, Serialize)]
 pub struct SimilarityResponse {
     pub run_ms: f64,
     pub players_compared: usize,
     pub pairs: Vec<SimilarityPairDto>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub saved_run_id: Option<i64>,
+    #[serde(default)]
+    pub db_uuid: String,
+    pub db_snapshot_sig: String,
 }
 
 fn compute_temporal_overlap_pct(
@@ -1139,53 +1379,73 @@ pub async fn compute_similarity(
             .read()
             .map_err(|_| ApiError::internal("db lock poisoned"))?;
 
+        let focus_id = req.focus_player_id.filter(|&id| id > 0);
         // Choose target players: explicit player_ids or top 40 active players via O(1) indexed `player_summary` query
         let target_ids: Vec<u64> = if !req.player_ids.is_empty() {
             let mut ids = req.player_ids;
+            if let Some(fid) = focus_id {
+                ids.push(fid);
+            }
             ids.sort_unstable();
             ids.dedup();
             ids
         } else {
-            let indexed_ids: Vec<u64> = db
-                .query_player_summaries(&PlayerSummaryQuery {
-                    room_id: None,
-                    name_contains: None,
-                    min_hands: Some(min_hands),
-                    sort_by: "hands",
-                    limit: 40,
-                    offset: 0,
-                })
-                .map(|p| p.rows.into_iter().map(|r| r.player_id).collect())
-                .unwrap_or_default();
-            if !indexed_ids.is_empty() || db.count_player_summaries().unwrap_or(0) > 0 {
-                indexed_ids
-            } else {
-                let quick = aggregate_all_player_quick_stats_cancellable(&db, &client_cancelled)?;
-                let mut eligible: Vec<(u64, u64)> = quick
+            let mut indexed_ids: Vec<u64> =
+                if !db.is_summary_dirty() && db.count_player_summaries()? > 0 {
+                    db.query_player_summaries(&PlayerSummaryQuery {
+                        room_id: None,
+                        name_contains: None,
+                        min_hands: Some(min_hands),
+                        sort_by: "hands",
+                        limit: 40,
+                        offset: 0,
+                    })?
+                    .rows
                     .into_iter()
-                    .filter(|(_, st)| st.hands >= min_hands)
-                    .map(|(pid, st)| (pid, st.hands))
-                    .collect();
-                eligible.sort_by(|a, b| b.1.cmp(&a.1));
-                eligible.into_iter().take(40).map(|(pid, _)| pid).collect()
+                    .map(|r| r.player_id)
+                    .collect()
+                } else {
+                    let quick = aggregate_all_player_quick_stats_cancellable(&db, &client_cancelled)?;
+                    let mut eligible: Vec<(u64, u64)> = quick
+                        .into_iter()
+                        .filter(|(_, st)| st.hands >= min_hands)
+                        .map(|(pid, st)| (pid, st.hands))
+                        .collect();
+                    eligible.sort_by(|a, b| b.1.cmp(&a.1));
+                    eligible.into_iter().take(40).map(|(pid, _)| pid).collect()
+                };
+            if let Some(fid) = focus_id {
+                indexed_ids.push(fid);
+                indexed_ids.sort_unstable();
+                indexed_ids.dedup();
             }
+            indexed_ids
         };
 
         let is_cancelled = || client_cancelled.load(Ordering::Relaxed);
-        let fps = extract_fingerprints_batch_cancellable(&db, &target_ids, &qf, &is_cancelled)?;
+        let mut fps = extract_fingerprints_batch_cancellable(&db, &target_ids, &qf, &is_cancelled)?;
+        if min_hands > 0 {
+            fps.retain(|fp| fp.hands >= min_hands);
+        }
+        let evaluated_player_ids: Vec<u64> = fps.iter().map(|fp| fp.player_id).collect();
         let players_compared = fps.len();
+        let focus_present = focus_id.filter(|fid| evaluated_player_ids.contains(fid));
 
         // Optional behavioral detectors for shared tables + H2H transfer enrichment
-        // Strictly focused on `target_ids` (0 OnceLock RAM retention, O(focus hands) speed!).
+        // Strictly focused on surviving `evaluated_player_ids` (0 OnceLock RAM retention, O(focus hands) speed!).
         let mut coseat_map: HashMap<(u64, u64), (u64, Option<f64>)> = HashMap::new();
-        let mut h2h_map: HashMap<(u64, u64), (u64, f64, bool)> = HashMap::new();
-        if req.include_detectors && players_compared >= 2 {
+        let mut h2h_map: HashMap<(u64, u64), H2hPairStats> = HashMap::new();
+        let detectors_ran = req.include_detectors
+            && players_compared >= 2
+            && (focus_id.is_none() || focus_present.is_some());
+        if detectors_ran {
             match detect_coseat_cancellable(
                 &db,
                 &CoseatConfig {
                     min_shared_hands: 1,
                     min_ratio: 0.0,
-                    focus_player_ids: Some(target_ids.clone()),
+                    focus_player_ids: Some(evaluated_player_ids.clone()),
+                    target_player_id: focus_present,
                     query: qf.clone(),
                     ..Default::default()
                 },
@@ -1205,7 +1465,11 @@ pub async fn compute_similarity(
                 ) => {
                     return Err(ApiError::cancelled("similarity scan cancelled by client"));
                 }
-                Err(_) => {}
+                Err(e) => {
+                    return Err(ApiError::internal(format!(
+                        "coseat detector failed: {e}"
+                    )));
+                }
             }
             match detect_chipdump_softplay_cancellable(
                 &db,
@@ -1213,8 +1477,10 @@ pub async fn compute_similarity(
                     min_shared_hands: 1,
                     min_h2h_pots: 1,
                     min_chipdump_z: 0.0,
-                    focus_player_ids: Some(target_ids.clone()),
+                    focus_player_ids: Some(evaluated_player_ids.clone()),
+                    target_player_id: focus_present,
                     query: qf.clone(),
+                    include_all_h2h_pairs: true,
                     ..Default::default()
                 },
                 &is_cancelled,
@@ -1222,13 +1488,26 @@ pub async fn compute_similarity(
                 Ok(cd) => {
                     for cand in cd.chipdump_candidates {
                         let key = ordered_pair(cand.donor_player_id, cand.receiver_player_id);
+                        // Positive `net_k0_to_k1_bb` means `key.0` donated to `key.1` (`donor -> receiver`).
                         let signed = if cand.donor_player_id == key.0 {
-                            -cand.net_transfer_bb
-                        } else {
                             cand.net_transfer_bb
+                        } else {
+                            -cand.net_transfer_bb
                         };
-                        let flagged = cand.z_score.is_some_and(|z| z.abs() >= 2.5);
-                        h2h_map.insert(key, (cand.h2h_pots, signed, flagged));
+                        let flagged =
+                            cand.z_score.is_some_and(|z| z.abs() >= 2.5) || cand.constant_transfer;
+                        h2h_map.insert(
+                            key,
+                            H2hPairStats {
+                                hands: cand.h2h_pots,
+                                net_k0_to_k1_bb: signed,
+                                std_dev_bb: cand.transfer_std_dev_bb,
+                                z_score: cand.z_score,
+                                p_value: cand.p_value_two_sided,
+                                chipdump_flag: flagged,
+                                constant_transfer: cand.constant_transfer,
+                            },
+                        );
                     }
                 }
                 Err(
@@ -1237,7 +1516,11 @@ pub async fn compute_similarity(
                 ) => {
                     return Err(ApiError::cancelled("similarity scan cancelled by client"));
                 }
-                Err(_) => {}
+                Err(e) => {
+                    return Err(ApiError::internal(format!(
+                        "chipdump detector failed: {e}"
+                    )));
+                }
             }
         }
 
@@ -1253,6 +1536,11 @@ pub async fn compute_similarity(
             for j in (i + 1)..fps.len() {
                 let a = &fps[i];
                 let b = &fps[j];
+                if let Some(fid) = focus_id {
+                    if a.player_id != fid && b.player_id != fid {
+                        continue;
+                    }
+                }
                 let rep = compare_players(a, b, &sim_cfg);
 
                 let comp_val = |name: &str| -> Option<f64> {
@@ -1276,14 +1564,40 @@ pub async fn compute_similarity(
                 }
 
                 let key = ordered_pair(a.player_id, b.player_id);
-                let (shared_tables, coseat_ratio) =
-                    coseat_map.get(&key).copied().unwrap_or((0, None));
-                let (h2h_hands, h2h_signed, chipdump_flag) =
-                    h2h_map.get(&key).copied().unwrap_or((0, 0.0, false));
-                let h2h_net_a_to_b_bb = if a.player_id == key.0 {
-                    h2h_signed
+                let (
+                    shared_tables,
+                    coseat_ratio,
+                    h2h_hands,
+                    h2h_net_a_to_b_bb,
+                    h2h_transfer_std_dev_bb,
+                    h2h_z_score,
+                    h2h_p_value,
+                    chipdump_flag,
+                    constant_transfer_flag,
+                ) = if req.include_detectors {
+                    let (st_cnt, ratio) = coseat_map.get(&key).copied().unwrap_or((0, None));
+                    if let Some(h2h) = h2h_map.get(&key) {
+                        let net_a_to_b = if a.player_id == key.0 {
+                            h2h.net_k0_to_k1_bb
+                        } else {
+                            -h2h.net_k0_to_k1_bb
+                        };
+                        (
+                            Some(st_cnt),
+                            ratio,
+                            Some(h2h.hands),
+                            Some(net_a_to_b),
+                            h2h.std_dev_bb,
+                            h2h.z_score,
+                            h2h.p_value,
+                            h2h.chipdump_flag,
+                            h2h.constant_transfer,
+                        )
+                    } else {
+                        (Some(st_cnt), ratio, Some(0), None, None, None, None, false, false)
+                    }
                 } else {
-                    -h2h_signed
+                    (None, None, None, None, None, None, None, false, false)
                 };
                 let overlap = compute_temporal_overlap_pct(
                     a.first_timestamp_utc,
@@ -1296,7 +1610,7 @@ pub async fn compute_similarity(
                 if rep.composite_similarity.is_some_and(|s| s >= 0.85) {
                     flags.push("high_similarity".to_string());
                 }
-                if coseat_ratio.is_some_and(|r| r >= 2.0) && shared_tables >= 15 {
+                if coseat_ratio.is_some_and(|r| r >= 2.0) && shared_tables.unwrap_or(0) >= 15 {
                     flags.push("elevated_coseat".to_string());
                 }
                 if overlap.is_some_and(|o| o <= 5.0)
@@ -1306,6 +1620,9 @@ pub async fn compute_similarity(
                 }
                 if chipdump_flag {
                     flags.push("h2h_transfer_anomaly".to_string());
+                }
+                if constant_transfer_flag {
+                    flags.push("h2h_constant_transfer".to_string());
                 }
 
                 pairs.push(SimilarityPairDto {
@@ -1329,6 +1646,10 @@ pub async fn compute_similarity(
                     temporal_overlap_pct: overlap,
                     h2h_hands,
                     h2h_net_a_to_b_bb,
+                    h2h_transfer_std_dev_bb,
+                    h2h_z_score,
+                    h2h_p_value,
+                    h2h_constant_transfer: constant_transfer_flag,
                     flags,
                 });
             }
@@ -1338,15 +1659,64 @@ pub async fn compute_similarity(
             let sa = a.overall_similarity.unwrap_or(-1.0);
             let sb = b.overall_similarity.unwrap_or(-1.0);
             sb.total_cmp(&sa)
-                .then_with(|| b.shared_tables.cmp(&a.shared_tables))
+                .then_with(|| b.shared_tables.unwrap_or(0).cmp(&a.shared_tables.unwrap_or(0)))
         });
         pairs.truncate(top_pairs);
 
-        Ok(SimilarityResponse {
+        let db_uuid = db.db_uuid().to_string();
+        let db_sig = db.db_snapshot_sig();
+        let mut resp = SimilarityResponse {
             run_ms: t0.elapsed().as_secs_f64() * 1000.0,
             players_compared,
             pairs,
-        })
+            saved_run_id: None,
+            db_uuid: db_uuid.clone(),
+            db_snapshot_sig: db_sig.clone(),
+        };
+
+        if req.save {
+            let run_title = req
+                .title
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    format!(
+                        "Клоны и связи · {} игроков ({} пар)",
+                        resp.players_compared,
+                        resp.pairs.len()
+                    )
+                });
+            let target_folder = normalize_folder_path(req.folder.as_deref().unwrap_or(""));
+            let params_val = serde_json::json!({
+                "min_hands": min_hands,
+                "top_pairs": top_pairs,
+                "scan_limit": req.scan_limit,
+                "focus_player_id": req.focus_player_id,
+                "player_ids": evaluated_player_ids,
+                "players_compared": resp.players_compared,
+                "include_detectors": req.include_detectors,
+                "filter": req.filter,
+                "run_ms": resp.run_ms,
+                "db_uuid": db_uuid,
+                "db_snapshot_sig": db_sig,
+            });
+            let params_json = serde_json::to_string(&params_val)?;
+            let payload_json = serde_json::to_string(&resp)?;
+            let rec = db.create_research_run_in_folder(
+                &run_title,
+                "antifraud_similarity",
+                "",
+                "native_rust",
+                &params_json,
+                &payload_json,
+                &target_folder,
+            )?;
+            resp.saved_run_id = Some(rec.run_id);
+        }
+
+        Ok(resp)
     })
     .await
     .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
@@ -1419,6 +1789,7 @@ pub struct PlayerMarkDto {
     pub mark: String,
     pub note: String,
     pub updated_at: i64,
+    pub allow_ci_fallback: bool,
 }
 
 #[derive(Serialize)]
@@ -1440,18 +1811,36 @@ pub async fn list_marks(
         let db = db_arc
             .read()
             .map_err(|_| ApiError::internal("db lock poisoned"))?;
-        Ok(db
-            .list_player_marks(room_opt)?
-            .into_iter()
-            .map(|m| PlayerMarkDto {
+        let raw_marks = db.list_player_marks(room_opt)?;
+        let mut mark_ci_counts: HashMap<(u8, String), usize> = HashMap::with_capacity(raw_marks.len());
+        for m in &raw_marks {
+            if m.player_name.is_ascii() {
+                let k = (m.room_id, m.player_name.to_ascii_lowercase());
+                *mark_ci_counts.entry(k).or_insert(0) += 1;
+            }
+        }
+        let mut out = Vec::with_capacity(raw_marks.len());
+        for m in raw_marks {
+            let allow_ci_fallback = if m.player_name.is_ascii() {
+                let mark_cnt = mark_ci_counts
+                    .get(&(m.room_id, m.player_name.to_ascii_lowercase()))
+                    .copied()
+                    .unwrap_or(0);
+                mark_cnt <= 1 && db.player_mark_ci_fallback_allowed(m.room_id, &m.player_name)?
+            } else {
+                false
+            };
+            out.push(PlayerMarkDto {
                 room: Room::from_u8(m.room_id).as_str().to_string(),
                 room_id: m.room_id,
                 player_name: m.player_name,
                 mark: m.mark,
                 note: m.note,
                 updated_at: m.updated_at,
-            })
-            .collect())
+                allow_ci_fallback,
+            });
+        }
+        Ok(out)
     })
     .await
     .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
@@ -1499,6 +1888,17 @@ pub async fn upsert_mark(
             }))
         } else {
             let rec = db.upsert_player_mark(room, &player_name, &mark, &note)?;
+            let allow_ci_fallback = if rec.player_name.is_ascii() {
+                let target_lower = rec.player_name.to_ascii_lowercase();
+                let mark_cnt = db
+                    .list_player_marks(Some(room))?
+                    .into_iter()
+                    .filter(|m| m.player_name.is_ascii() && m.player_name.to_ascii_lowercase() == target_lower)
+                    .count();
+                mark_cnt <= 1 && db.player_mark_ci_fallback_allowed(rec.room_id, &rec.player_name)?
+            } else {
+                false
+            };
             Ok(serde_json::to_value(PlayerMarkDto {
                 room: Room::from_u8(rec.room_id).as_str().to_string(),
                 room_id: rec.room_id,
@@ -1506,6 +1906,7 @@ pub async fn upsert_mark(
                 mark: rec.mark,
                 note: rec.note,
                 updated_at: rec.updated_at,
+                allow_ci_fallback,
             })?)
         }
     })

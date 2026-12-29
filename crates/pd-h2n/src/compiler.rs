@@ -138,16 +138,16 @@ pub fn h2n_pos_mask_to_pd_mask(h2n_mask: u32) -> u16 {
         out |= pos_bit(Position::Lj);
     }
     if (h2n_mask & 64) != 0 {
-        // H2N MP (seat 7 from BB) -> Utg2 in 9-max canonical seat order (disjoint from EP!)
+        // H2N MP (seat 7 from BB) -> Utg2 (MP) in canonical cut-from-left order (disjoint from EP1/EP2!)
         out |= pos_bit(Position::Utg2);
     }
     if (h2n_mask & (128 | 256)) != 0 {
-        // H2N UTG2 / UTG1 (seat 8 from BB) -> Utg1 in 9-max canonical seat order
+        // H2N UTG2 / UTG1 (seat 8 from BB) -> Utg1 (EP2)
         out |= pos_bit(Position::Utg1);
     }
     if (h2n_mask & 512) != 0 {
-        // H2N UTG (seat 9 from BB) -> Utg
-        out |= pos_bit(Position::Utg);
+        // H2N UTG (seat 9+ from BB) -> Utg (EP1) and 10-max EP
+        out |= pos_bit(Position::Ep) | pos_bit(Position::Utg);
     }
     if (h2n_mask & 1024) != 0 {
         // H2N Straddle (bit 10) -> orthogonal straddle position bit
@@ -1447,6 +1447,8 @@ fn build_prior_combos(
     notes: &mut FilterCompileNotes,
 ) -> Vec<(Vec<LineStep>, Vec<Pred>)> {
     let mut prior_combos: Vec<(Vec<LineStep>, Vec<Pred>)> = vec![(Vec::new(), Vec::new())];
+    // Total combinations before the 64-branch cap (product of non-empty branches per street).
+    let mut total = 1usize;
     for ps in prior_streets {
         let Some(st) = h2n_street_to_pd(ps.street) else {
             continue;
@@ -1480,8 +1482,16 @@ fn build_prior_combos(
             }
         }
         if !next_combos.is_empty() {
+            let usable = ps.branches.iter().filter(|br| !br.actions.is_empty()).count();
+            total = total.saturating_mul(usable);
             prior_combos = next_combos;
         }
+    }
+    let dropped = total.saturating_sub(prior_combos.len());
+    if dropped > 0 {
+        notes
+            .warnings
+            .push(format!("prior_combos_capped:max=64,dropped={dropped}"));
     }
     prior_combos
 }
@@ -2047,6 +2057,67 @@ fn compile_single_street_branch(
     (simplify_and(opp_parts), simplify_and(act_parts))
 }
 
+/// Detects the canonical H2N3 "All folded to BB" walk idiom:
+/// `Hero = BB` (strictly BB in `hand_options` `p17`) + single preflop branch with a single
+/// opponent `Fold` from `SB` (`p0: IsFirstNonFoldActionOnStreet`, optional `p3`/`p4`, no
+/// sizing/stack/straddle/slot/stat_range constraints) and no prior or trailing streets.
+/// Compiling its action predicate to `Pred::Walk` (`pf_flags::BB_WALK`):
+/// - matches dead-SB walks (where PokerDesk keeps `BTN` as `BTN` and no seat has `Position::Sb`),
+/// - rejects straddle pots where HJ..SB fold and BB still faces the straddle,
+/// - rejects cash live extra-blind posters / incomplete HHs where >=2 seats remain non-folded,
+/// - avoids enabling fold-token emission (`opts.line_mask |= 1<<6`) for the entire EVA popup.
+fn is_h2n_bb_walk_filter(
+    filter: &FilterEntity,
+    prior_blocks: &[&StreetFilter],
+    trailing_detail_blocks: &[&StreetFilter],
+    target_block: &StreetFilter,
+    target_street: Street,
+) -> bool {
+    if target_street != Street::Preflop
+        || !prior_blocks.is_empty()
+        || !trailing_detail_blocks.is_empty()
+    {
+        return false;
+    }
+    let mut hero_pos_mask: Option<u16> = None;
+    for opt in &filter.hand_options {
+        if opt.id == 17 && opt.value.is_finite() && opt.value >= 0.0 {
+            let pd_mask = h2n_pos_mask_to_pd_mask(opt.value as u32);
+            hero_pos_mask = Some(match hero_pos_mask {
+                Some(prev) => prev & pd_mask,
+                None => pd_mask,
+            });
+        }
+    }
+    if hero_pos_mask != Some(pos_bit(Position::Bb)) {
+        return false;
+    }
+    let mut non_empty = target_block.branches.iter().filter(|b| !b.actions.is_empty());
+    let Some(br) = non_empty.next() else {
+        return false;
+    };
+    if non_empty.next().is_some() || br.actions.len() != 1 {
+        return false;
+    }
+    let a = &br.actions[0];
+    if a.is_players_action
+        || a.action_type != H2nActionType::Fold
+        || a.player_id.is_some_and(|id| id > 0)
+        || !a.stat_ranges.is_empty()
+    {
+        return false;
+    }
+    if a.positions_mask.map(h2n_pos_mask_to_pd_mask) != Some(pos_bit(Position::Sb)) {
+        return false;
+    }
+    let has_p0 = a.params.iter().any(|p| p.id == 0 && p.value.is_finite());
+    let only_walk_params = a
+        .params
+        .iter()
+        .all(|p| matches!(p.id, 0 | 3 | 4) && p.value.is_finite());
+    has_p0 && only_walk_params
+}
+
 /// Compiles a decoded H2N3 `FilterEntity` into an executable `pd_stats::PlainStatDef`.
 pub fn compile_h2n_filter(filter: &FilterEntity) -> CompiledH2nFilter {
     let stat_id = h2n_filter_stat_id(filter.header.id);
@@ -2297,6 +2368,15 @@ pub fn compile_h2n_filter(filter: &FilterEntity) -> CompiledH2nFilter {
         };
         (opp_or, act_or)
     };
+    if is_h2n_bb_walk_filter(
+        filter,
+        prior_blocks,
+        trailing_detail_blocks,
+        target_block,
+        target_street,
+    ) {
+        combined_act = Pred::Walk;
+    }
     if !trailing_preds.is_empty() {
         let mut full_act = vec![combined_act];
         full_act.extend(trailing_preds);
@@ -2563,7 +2643,8 @@ pub fn compile_h2n_popup(popup: &ImportedPopup) -> CompiledPopupBundle {
             Pred::False,
             format!("Missing H2N3 filter {missing_fid}"),
         )
-        .with_group("h2n3_missing");
+        .with_group("h2n3_missing")
+        .with_missing_stub(true);
         registry.register_plain(stub);
     }
 
@@ -2601,7 +2682,8 @@ pub fn compile_h2n_popup(popup: &ImportedPopup) -> CompiledPopupBundle {
                             Pred::False,
                             format!("Unresolved H2N3 ref {r}"),
                         )
-                        .with_group("h2n3_missing"),
+                        .with_group("h2n3_missing")
+                        .with_missing_stub(true),
                     );
                 }
             }
@@ -2708,4 +2790,41 @@ pub fn popup_eval_context_from_results(
     }
 
     ctx
+}
+
+#[cfg(test)]
+mod tests_v5078 {
+    use super::*;
+    use crate::schema::{ActionInFilter, ActionRow, H2nActionType, H2nStreet, StreetFilter};
+
+    #[test]
+    fn v5078_k22_prior_combos_capped_emits_warning_with_dropped_count() {
+        let mk_branch = |player_id: i32| ActionRow {
+            actions: vec![ActionInFilter {
+                action_type: H2nActionType::Call,
+                is_players_action: false,
+                player_id: Some(player_id),
+                ..Default::default()
+            }],
+        };
+        let pre = StreetFilter {
+            street: H2nStreet::Pre,
+            details: None,
+            branches: (1..=9).map(mk_branch).collect(),
+        };
+        let flop = StreetFilter {
+            street: H2nStreet::Flop,
+            details: None,
+            branches: (1..=9).map(mk_branch).collect(),
+        };
+        let mut slots = HashMap::new();
+        let mut notes = FilterCompileNotes::default();
+        let combos = build_prior_combos(&[&pre, &flop], &mut slots, &mut notes);
+        assert_eq!(combos.len(), 64);
+        assert!(
+            notes.warnings.iter().any(|w| w == "prior_combos_capped:max=64,dropped=17"),
+            "expected dropped=17 warning, got {:?}",
+            notes.warnings
+        );
+    }
 }
