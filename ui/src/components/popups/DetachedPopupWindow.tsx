@@ -9,7 +9,8 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import { api } from '../../api/client';
+import { ApiError, api } from '../../api/client';
+import { IS_OFFLINE_BUILD, getAppBrandName, isOfflineEdition, setRuntimeOfflineEdition } from '../../config/edition';
 import type {
   AliasDto,
   BulochkaStatusDto,
@@ -26,6 +27,7 @@ import type {
 import { useI18n } from '../../i18n';
 import { cleanPath, fileBasename, fmtInt } from '../../utils/format';
 import { initAppZoom } from '../../utils/appZoom';
+import { notifyBookmarksChanged, subscribeBookmarksChanged } from '../../utils/bookmarkSync';
 import { hydrateUiPrefsFromServer } from '../../utils/uiPrefs';
 import { ToastStack, type ToastMessage } from '../Modal';
 import { SubjectPickerModal, type ActiveSubjectInfo } from '../SubjectPickerModal';
@@ -55,6 +57,10 @@ function hasUserFilterCriteria(f: FilterSpec | null): boolean {
     f.max_table_max != null ||
     f.min_players != null ||
     f.max_players != null ||
+    (f.battle_royale_stages && f.battle_royale_stages.length > 0) ||
+    f.min_stage_x != null ||
+    f.max_stage_x != null ||
+    f.mystery_bounty_phase != null ||
     (f.positions && f.positions.length > 0) ||
     (f.stack_filters && f.stack_filters.length > 0) ||
     (f.allin_mode && f.allin_mode !== 'strict') ||
@@ -96,7 +102,7 @@ export async function detachPopupToWindow(opts: {
       db_path: opts.dbPath ?? null,
       zoom: typeof opts.zoom === 'number' ? opts.zoom : null,
       zoom_mode: opts.zoom === 'fit' || opts.zoom === 'fit-width' ? opts.zoom : null,
-      title: `Bulochka-h5 · ${titleLabel}`,
+      title: `${getAppBrandName()} · ${titleLabel}`,
     });
     if (!res.native) {
       const url = `${window.location.origin}/?${res.query}`;
@@ -247,13 +253,18 @@ export const DetachedPopupWindow: React.FC = () => {
   const [pickerOpen, setPickerOpen] = useState<boolean>(false);
 
   const [healthDbPath, setHealthDbPath] = useState<string | null>(initial.dbPath);
+  const [healthDbUuid, setHealthDbUuid] = useState<string | null>(null);
+  const [anchorDbUuid, setAnchorDbUuid] = useState<string | null>(null);
+  const anchorDbUuidRef = useRef<string | null>(null);
   const [healthHands, setHealthHands] = useState<number>(0);
   const [healthSig, setHealthSig] = useState<string>('0');
   const [bootstrapDone, setBootstrapDone] = useState<boolean>(false);
   const [serverOffline, setServerOffline] = useState<boolean>(false);
 
   const [aliases, setAliases] = useState<AliasDto[]>([]);
+  const [aliasFolders, setAliasFolders] = useState<string[]>([]);
   const [cohorts, setCohorts] = useState<CohortDto[]>([]);
+  const [cohortFolders, setCohortFolders] = useState<string[]>([]);
   const [subjectsRev, setSubjectsRev] = useState<number>(0);
   const [catalog, setCatalog] = useState<StatCatalogItem[]>([]);
   const [numericFields, setNumericFields] = useState<string[]>([]);
@@ -298,7 +309,9 @@ export const DetachedPopupWindow: React.FC = () => {
     try {
       const [aRes, cRes] = await Promise.all([api.listAliases(), api.listCohorts()]);
       setAliases(aRes.aliases);
+      setAliasFolders(aRes.folders ?? []);
       setCohorts(cRes.cohorts);
+      setCohortFolders(cRes.folders ?? []);
       setSubjectsRev((r) => r + 1);
     } catch {
       // keep existing aliases/cohorts on transient error
@@ -306,6 +319,7 @@ export const DetachedPopupWindow: React.FC = () => {
   }, []);
 
   const refreshBulochka = useCallback(async (force = false) => {
+    if (IS_OFFLINE_BUILD || isOfflineEdition()) return;
     try {
       const st = await api.bulochkaStatus(force);
       setBulochkaStatus(st);
@@ -317,7 +331,7 @@ export const DetachedPopupWindow: React.FC = () => {
   useEffect(() => {
     const subjectLabelText =
       subjectInfo.spec.kind === 'all' ? tr('Вся база', 'All Hands') : subjectInfo.label;
-    document.title = `Bulochka-h5 · ${subjectLabelText}`;
+    document.title = `${getAppBrandName()} · ${subjectLabelText}`;
   }, [subjectInfo, tr]);
 
   useEffect(() => {
@@ -370,26 +384,49 @@ export const DetachedPopupWindow: React.FC = () => {
   }, [activePopupId, activePageId, subjectInfo, filter]);
 
   // Initial load + periodic server health check (detects DB switch in main window)
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const pollHealth = useCallback(async () => {
+    try {
+      const h = await api.health();
+      if (!mountedRef.current) return null;
+      setRuntimeOfflineEdition(IS_OFFLINE_BUILD || Boolean(h.offline_edition));
+      setServerOffline(false);
+      setHealthDbPath(h.active_db_path);
+      const nextUuid = h.active_db_uuid ?? null;
+      setHealthDbUuid(nextUuid);
+      if (!anchorDbUuidRef.current && nextUuid) {
+        const orig = normalizeDbPath(initial.dbPath);
+        const cur = normalizeDbPath(h.active_db_path);
+        if (!orig || !cur || orig === cur) {
+          anchorDbUuidRef.current = nextUuid;
+          setAnchorDbUuid(nextUuid);
+        }
+      }
+      setHealthHands(h.active_db_hands ?? 0);
+      setHealthSig(h.active_db_snapshot_sig ?? '0');
+      return h;
+    } catch {
+      if (!mountedRef.current) return null;
+      setServerOffline(true);
+      return null;
+    }
+  }, [initial.dbPath]);
+
   useEffect(() => {
     let alive = true;
-    const pollHealth = async () => {
-      try {
-        const h = await api.health();
-        if (!alive) return;
-        setServerOffline(false);
-        setHealthDbPath(h.active_db_path);
-        setHealthHands(h.active_db_hands ?? 0);
-        setHealthSig(h.active_db_snapshot_sig ?? '0');
-      } catch {
-        if (!alive) return;
-        setServerOffline(true);
-      }
-    };
-
     void Promise.allSettled([pollHealth(), refreshSubjects()]).finally(() => {
       if (alive) setBootstrapDone(true);
+      if (!IS_OFFLINE_BUILD && !isOfflineEdition()) {
+        void refreshBulochka(false);
+      }
     });
-    void refreshBulochka(false);
     void api
       .getStatsCatalog()
       .then((res) => {
@@ -417,13 +454,27 @@ export const DetachedPopupWindow: React.FC = () => {
       alive = false;
       window.clearInterval(timer);
     };
-  }, [refreshSubjects, refreshBulochka]);
+  }, [pollHealth, refreshSubjects, refreshBulochka]);
 
   const dbMismatch = useMemo(() => {
     const orig = normalizeDbPath(initial.dbPath);
     const cur = normalizeDbPath(healthDbPath);
-    return Boolean(orig && cur && orig !== cur);
-  }, [initial.dbPath, healthDbPath]);
+    if (orig && cur && orig !== cur) return true;
+    if (anchorDbUuidRef.current && healthDbUuid && anchorDbUuidRef.current !== healthDbUuid) {
+      return true;
+    }
+    return false;
+  }, [initial.dbPath, healthDbPath, healthDbUuid]);
+  const dbMismatchRef = useRef(dbMismatch);
+  dbMismatchRef.current = dbMismatch;
+
+  useEffect(() => {
+    if (!dbMismatch) return;
+    viewerSessionRef.current += 1;
+    viewerLoadLockRef.current = false;
+    setLoadingMoreViewerHands(false);
+    setViewerHand(null);
+  }, [dbMismatch]);
 
   const togglePin = useCallback(() => {
     if (initial.windowId == null) return;
@@ -442,6 +493,16 @@ export const DetachedPopupWindow: React.FC = () => {
 
   const openHand: OpenHandFn = useCallback(
     (handUid, handList, previews, overrideTargetPlayerId, pager, overrideAliasId) => {
+      if (dbMismatchRef.current) {
+        notify(
+          'bad',
+          trRef.current(
+            'Основное окно переключилось на другую базу — откройте раздачу заново из активной базы',
+            'Main window switched databases — open this hand from the active database'
+          )
+        );
+        return;
+      }
       viewerSessionRef.current += 1;
       viewerLoadLockRef.current = false;
       setLoadingMoreViewerHands(false);
@@ -513,9 +574,20 @@ export const DetachedPopupWindow: React.FC = () => {
                 : finalPage.totalCount;
             const nextIsLowerBound =
               prev.pager.totalIsLowerBound === false ? false : Boolean(finalPage.totalIsLowerBound);
+            const nextUid = navigateToFirstNew && firstNewUid != null ? firstNewUid : prev.uid;
+            const nextPreview =
+              navigateToFirstNew && firstNewUid != null
+                ? mergedPreviews.find((p) => p.hand_uid === nextUid)
+                : undefined;
             return {
               ...prev,
-              uid: navigateToFirstNew && firstNewUid != null ? firstNewUid : prev.uid,
+              uid: nextUid,
+              ...(nextPreview && nextPreview.target_player_id !== undefined
+                ? { targetPlayerId: nextPreview.target_player_id ?? null }
+                : {}),
+              ...(nextPreview && nextPreview.alias_id !== undefined
+                ? { aliasId: nextPreview.alias_id ?? null }
+                : {}),
               list: [...prev.list, ...uniqueNew],
               previews: mergedPreviews.length > 0 ? mergedPreviews : prev.previews,
               pager: {
@@ -581,9 +653,60 @@ export const DetachedPopupWindow: React.FC = () => {
     void refreshStarredIds();
   }, [refreshStarredIds, dbIdentity]);
 
+  useEffect(
+    () =>
+      subscribeBookmarksChanged(() => {
+        void pollHealth().then((h) => {
+          const orig = normalizeDbPath(initial.dbPath);
+          const cur = normalizeDbPath(h?.active_db_path);
+          const pathChanged = Boolean(orig && cur && orig !== cur);
+          const uuidChanged = Boolean(
+            anchorDbUuidRef.current && h?.active_db_uuid && anchorDbUuidRef.current !== h.active_db_uuid
+          );
+          if (!pathChanged && !uuidChanged && !dbMismatchRef.current) {
+            void refreshStarredIds();
+          }
+        });
+      }),
+    [initial.dbPath, pollHealth, refreshStarredIds]
+  );
+
+  const rejectCrossDbBookmark = useCallback(
+    (overrideDbUuid?: string | null) => {
+      if (dbMismatchRef.current) {
+        notify(
+          'bad',
+          trRef.current(
+            'Основное окно переключилось на другую базу — обновите окно перед изменением избранного',
+            'Main window switched databases — reopen window before bookmarking'
+          )
+        );
+        return true;
+      }
+      if (
+        overrideDbUuid &&
+        anchorDbUuidRef.current &&
+        overrideDbUuid !== anchorDbUuidRef.current
+      ) {
+        notify(
+          'bad',
+          trRef.current(
+            'Раздача загружена из другой базы — закройте окно и откройте раздачу заново',
+            'Hand belongs to another database — reopen window before bookmarking'
+          )
+        );
+        void pollHealth();
+        return true;
+      }
+      return false;
+    },
+    [notify, pollHealth]
+  );
+
   const handleToggleStar = useCallback(
-    async (handUid: number, targetPid?: number | null) => {
-      if (!healthDbPath) return;
+    async (handUid: number, targetPid?: number | null, overrideDbUuid?: string | null) => {
+      if (!healthDbPath || rejectCrossDbBookmark(overrideDbUuid)) return;
+      const expectedDbUuid = overrideDbUuid ?? anchorDbUuidRef.current ?? healthDbUuid ?? null;
       const existing = starredMapRef.current.get(handUid);
       if (existing) {
         setStarredMap((prev) => {
@@ -592,7 +715,8 @@ export const DetachedPopupWindow: React.FC = () => {
           return next;
         });
         try {
-          const res = await api.deleteStarredHand(handUid);
+          const res = await api.deleteStarredHand(handUid, expectedDbUuid);
+          notifyBookmarksChanged(healthDbPath);
           void refreshStarredIds();
           notify(
             'info',
@@ -607,6 +731,9 @@ export const DetachedPopupWindow: React.FC = () => {
             next.set(handUid, existing);
             return next;
           });
+          if (err instanceof ApiError && err.status === 409) {
+            void pollHealth();
+          }
           notify(
             'bad',
             err instanceof Error
@@ -634,12 +761,14 @@ export const DetachedPopupWindow: React.FC = () => {
       try {
         const res = await api.upsertStarredHand(handUid, {
           target_player_id: targetPid ?? null,
+          expected_db_uuid: expectedDbUuid,
         });
         setStarredMap((prev) => {
           const next = new Map(prev);
           next.set(handUid, res.bookmark);
           return next;
         });
+        notifyBookmarksChanged(healthDbPath);
         void refreshStarredIds();
         notify(
           'good',
@@ -654,6 +783,9 @@ export const DetachedPopupWindow: React.FC = () => {
           next.delete(handUid);
           return next;
         });
+        if (err instanceof ApiError && err.status === 409) {
+          void pollHealth();
+        }
         notify(
           'bad',
           err instanceof Error
@@ -662,23 +794,26 @@ export const DetachedPopupWindow: React.FC = () => {
         );
       }
     },
-    [healthDbPath, notify, refreshStarredIds]
+    [healthDbPath, healthDbUuid, notify, pollHealth, refreshStarredIds, rejectCrossDbBookmark]
   );
 
   const handleUpdateStarNote = useCallback(
-    async (handUid: number, note: string) => {
-      if (!healthDbPath) return;
+    async (handUid: number, note: string, overrideDbUuid?: string | null) => {
+      if (!healthDbPath || rejectCrossDbBookmark(overrideDbUuid)) return;
+      const expectedDbUuid = overrideDbUuid ?? anchorDbUuidRef.current ?? healthDbUuid ?? null;
       const existing = starredMapRef.current.get(handUid);
       try {
         const res = await api.upsertStarredHand(handUid, {
           target_player_id: existing?.target_player_id ?? null,
           note,
+          expected_db_uuid: expectedDbUuid,
         });
         setStarredMap((prev) => {
           const next = new Map(prev);
           next.set(handUid, res.bookmark);
           return next;
         });
+        notifyBookmarksChanged(healthDbPath);
         notify(
           'good',
           trRef.current(
@@ -687,6 +822,9 @@ export const DetachedPopupWindow: React.FC = () => {
           )
         );
       } catch (err: unknown) {
+        if (err instanceof ApiError && err.status === 409) {
+          void pollHealth();
+        }
         notify(
           'bad',
           err instanceof Error
@@ -695,23 +833,31 @@ export const DetachedPopupWindow: React.FC = () => {
         );
       }
     },
-    [healthDbPath, notify]
+    [healthDbPath, healthDbUuid, notify, pollHealth, rejectCrossDbBookmark]
   );
 
   const handleAssignStarFolder = useCallback(
-    async (handUid: number, folderId: number | null) => {
-      if (!healthDbPath) return;
+    async (
+      handUid: number,
+      folderId: number | null,
+      targetPid?: number | null,
+      overrideDbUuid?: string | null
+    ) => {
+      if (!healthDbPath || rejectCrossDbBookmark(overrideDbUuid)) return;
+      const expectedDbUuid = overrideDbUuid ?? anchorDbUuidRef.current ?? healthDbUuid ?? null;
       const existing = starredMapRef.current.get(handUid);
       try {
         const res = await api.upsertStarredHand(handUid, {
-          target_player_id: existing?.target_player_id ?? null,
+          target_player_id: existing?.target_player_id ?? targetPid ?? null,
           folder_id: folderId,
+          expected_db_uuid: expectedDbUuid,
         });
         setStarredMap((prev) => {
           const next = new Map(prev);
           next.set(handUid, res.bookmark);
           return next;
         });
+        notifyBookmarksChanged(healthDbPath);
         void refreshStarredIds();
         const folderLabel =
           folderId == null
@@ -727,6 +873,9 @@ export const DetachedPopupWindow: React.FC = () => {
           )
         );
       } catch (err: unknown) {
+        if (err instanceof ApiError && err.status === 409) {
+          void pollHealth();
+        }
         notify(
           'bad',
           err instanceof Error
@@ -735,22 +884,28 @@ export const DetachedPopupWindow: React.FC = () => {
         );
       }
     },
-    [healthDbPath, notify, refreshStarredIds]
+    [healthDbPath, healthDbUuid, notify, pollHealth, refreshStarredIds, rejectCrossDbBookmark]
   );
 
   const handleCreateStarFolder = useCallback(
-    async (name: string, assignHandUid?: number | null): Promise<HandBookmarkFolderDto | null> => {
-      if (!healthDbPath) return null;
+    async (
+      name: string,
+      assignHandUid?: number | null,
+      overrideDbUuid?: string | null
+    ): Promise<HandBookmarkFolderDto | null> => {
+      if (!healthDbPath || rejectCrossDbBookmark(overrideDbUuid)) return null;
+      const expectedDbUuid = overrideDbUuid ?? anchorDbUuidRef.current ?? healthDbUuid ?? null;
       const trimmed = name.trim();
       if (!trimmed) return null;
       try {
-        const createdRes = await api.createStarredFolder(trimmed);
+        const createdRes = await api.createStarredFolder(trimmed, undefined, expectedDbUuid);
         setStarredFolders(createdRes.folders);
         if (assignHandUid != null) {
           const existing = starredMapRef.current.get(assignHandUid);
           const up = await api.upsertStarredHand(assignHandUid, {
             target_player_id: existing?.target_player_id ?? null,
             folder_id: createdRes.folder.folder_id,
+            expected_db_uuid: expectedDbUuid,
           });
           setStarredMap((prev) => {
             const next = new Map(prev);
@@ -758,6 +913,7 @@ export const DetachedPopupWindow: React.FC = () => {
             return next;
           });
         }
+        notifyBookmarksChanged(healthDbPath);
         void refreshStarredIds();
         notify(
           'good',
@@ -773,6 +929,9 @@ export const DetachedPopupWindow: React.FC = () => {
         );
         return createdRes.folder;
       } catch (err: unknown) {
+        if (err instanceof ApiError && err.status === 409) {
+          void pollHealth();
+        }
         notify(
           'bad',
           err instanceof Error
@@ -782,7 +941,7 @@ export const DetachedPopupWindow: React.FC = () => {
         return null;
       }
     },
-    [healthDbPath, notify, refreshStarredIds]
+    [healthDbPath, healthDbUuid, notify, pollHealth, refreshStarredIds, rejectCrossDbBookmark]
   );
   const subjectLabelDisplay =
     subjectInfo.spec.kind === 'all' ? tr('Вся база', 'All Hands') : subjectInfo.label;
@@ -913,6 +1072,10 @@ export const DetachedPopupWindow: React.FC = () => {
               .catch(() => {});
           }}
           onOpenHand={openHand}
+          starredMap={starredMap}
+          starredFolders={starredFolders}
+          onToggleStar={handleToggleStar}
+          onAssignStarFolder={handleAssignStarFolder}
           onActivePopupChanged={setActivePopupId}
           onActivePageChanged={setActivePageId}
           onNotify={notify}
@@ -927,7 +1090,9 @@ export const DetachedPopupWindow: React.FC = () => {
         h2nConfigPath={h2nConfigPath}
         onChangeH2nConfigPath={setH2nConfigPath}
         aliases={aliases}
+        aliasFolders={aliasFolders}
         cohorts={cohorts}
+        cohortFolders={cohortFolders}
         onSelect={setSubjectInfo}
         onSubjectsChanged={refreshSubjects}
         onNotify={notify}
@@ -946,6 +1111,7 @@ export const DetachedPopupWindow: React.FC = () => {
                 : null
         }
         activeDbPath={healthDbPath}
+        expectedDbUuid={anchorDbUuid}
         starredMap={starredMap}
         starredFolders={starredFolders}
         starredCount={starredMap.size}
@@ -965,9 +1131,18 @@ export const DetachedPopupWindow: React.FC = () => {
         bulochkaStatus={bulochkaStatus}
         onBulochkaChanged={() => void refreshBulochka(true)}
         onNavigateHand={(uid) =>
-          setViewerHand((prev) =>
-            prev ? { ...prev, uid } : { uid, list: [uid], targetPlayerId: null }
-          )
+          setViewerHand((prev) => {
+            if (!prev) return { uid, list: [uid], targetPlayerId: null };
+            const hit = prev.previews?.find((p) => p.hand_uid === uid);
+            return {
+              ...prev,
+              uid,
+              ...(hit && hit.target_player_id !== undefined
+                ? { targetPlayerId: hit.target_player_id }
+                : {}),
+              ...(hit && hit.alias_id !== undefined ? { aliasId: hit.alias_id } : {}),
+            };
+          })
         }
         onClose={() => {
           viewerSessionRef.current += 1;

@@ -1,21 +1,18 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Check,
   Download,
-  ExternalLink,
   FolderOpen,
-  Gift,
-  KeyRound,
-  RefreshCw,
   RotateCcw,
   Save,
-  ShieldCheck,
+  Search,
   Sparkles,
   Trash2,
   Unplug,
   Upload,
 } from 'lucide-react';
 import { api } from '../api/client';
+import { IS_OFFLINE_BUILD, getAppBrandName, isOfflineEdition } from '../config/edition';
 import type {
   AliasDto,
   BulochkaStatusDto,
@@ -28,7 +25,7 @@ import type {
 } from '../api/types';
 import { useI18n } from '../i18n';
 import { useTheme, type UiTheme } from '../theme';
-import { cleanPath, cleanText, fileBasename, fmtBytes, fmtInt } from '../utils/format';
+import { cleanPath, cleanText, fileBasename, fmtBytes } from '../utils/format';
 import { buildBulochkaPackFilename } from '../utils/packFilename';
 import { getUiPref, setUiPref, subscribeUiPrefs } from '../utils/uiPrefs';
 import {
@@ -47,13 +44,7 @@ import {
 import { Modal } from './Modal';
 import { PdSelect } from './PdSelect';
 import { PopupConflictModal } from './popups/PopupConflictModal';
-import {
-  DEFAULT_BULOCHKA_MODELS,
-  RETIRED_BULOCHKA_MODELS,
-  getBulochkaModelButtonLabel,
-  getBulochkaModelTooltip,
-  normalizeBulochkaAskModel,
-} from './bulochka/bulochkaModels';
+import { SettingsCloudSections } from './bulochka/SettingsCloudSections';
 
 const DEFAULT_POSTFLOP_EDGES = [25, 40, 60, 90, 110, 175];
 const DEFAULT_PREFLOP_BB_EDGES = [2, 2.5, 3, 4, 5, 7];
@@ -140,10 +131,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   const [popups, setPopups] = useState<PopupSummaryDto[]>([]);
   const [selectedPopupIds, setSelectedPopupIds] = useState<Set<number>>(new Set());
+  const [popupSearch, setPopupSearch] = useState('');
   const [presets, setPresets] = useState<ResearchPresetDto[]>([]);
   const [selectedPresetIds, setSelectedPresetIds] = useState<Set<number>>(new Set());
+  const [presetSearch, setPresetSearch] = useState('');
   const [aliases, setAliases] = useState<AliasDto[]>([]);
   const [customStats, setCustomStats] = useState<CustomStatDto[]>([]);
+  const [customStatSearch, setCustomStatSearch] = useState('');
+  const [deleteModeSection, setDeleteModeSection] = useState<'popups' | 'presets' | 'custom_stats' | null>(null);
+  const [deletePopupIds, setDeletePopupIds] = useState<Set<number>>(new Set());
+  const [deletePresetIds, setDeletePresetIds] = useState<Set<number>>(new Set());
+  const [deleteCustomStatIds, setDeleteCustomStatIds] = useState<Set<string>>(new Set());
   const [incCustomStats, setIncCustomStats] = useState(true);
   const [incResearchPresets, setIncResearchPresets] = useState(true);
   const [incAliases, setIncAliases] = useState(true);
@@ -155,6 +153,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     | { kind: 'popup'; item: PopupSummaryDto }
     | { kind: 'preset'; item: ResearchPresetDto }
     | { kind: 'custom_stat'; item: CustomStatDto }
+    | { kind: 'popups_batch'; ids: number[] }
+    | { kind: 'presets_batch'; ids: number[] }
+    | { kind: 'custom_stats_batch'; ids: string[] }
     | null
   >(null);
   const [deletingItem, setDeletingItem] = useState(false);
@@ -177,239 +178,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [h2nDraft, setH2nDraft] = useState(h2nConfigPath);
   const [h2nConnected, setH2nConnected] = useState(Boolean(h2nConfigPath.trim()));
 
-  // Bulochka.gg integration state
-  const [bulLocal, setBulLocal] = useState<BulochkaStatusDto | null>(bulochkaStatus ?? null);
-  const [bulKeyDraft, setBulKeyDraft] = useState('');
-  const [bulBusy, setBulBusy] = useState(false);
-  const bulPollTimerRef = useRef<number | null>(null);
-
-  const clearBulPollTimer = useCallback(() => {
-    if (bulPollTimerRef.current != null) {
-      window.clearInterval(bulPollTimerRef.current);
-      bulPollTimerRef.current = null;
-    }
-  }, []);
-
-  useEffect(() => {
-    if (!open) {
-      clearBulPollTimer();
-    }
-  }, [open, clearBulPollTimer]);
-
-  useEffect(() => {
-    return () => {
-      clearBulPollTimer();
-    };
-  }, [clearBulPollTimer]);
-
-  // Verified updates state
-  const [updLocal, setUpdLocal] = useState<UpdateStatusDto | null>(updateStatus ?? null);
-  const [updBusy, setUpdBusy] = useState<'check' | 'download' | 'launch' | 'prefs' | null>(null);
-
-  useEffect(() => {
-    if (bulochkaStatus !== undefined) setBulLocal(bulochkaStatus);
-  }, [bulochkaStatus]);
-
-  useEffect(() => {
-    if (updateStatus !== undefined) setUpdLocal(updateStatus);
-  }, [updateStatus]);
-
-  const refreshUpdateStatus = async () => {
-    try {
-      const st = await api.getUpdateStatus();
-      setUpdLocal(st);
-      onUpdateStatusChanged?.(st);
-    } catch {
-      // ignore transient error
-    }
-  };
-
-  const handleCheckUpdates = async () => {
-    setUpdBusy('check');
-    try {
-      const st = await api.checkForUpdates();
-      setUpdLocal(st);
-      onUpdateStatusChanged?.(st);
-      if (st.status === 'not_configured') {
-        onNotify(
-          'info',
-          tr(
-            'Ключ подписи Ed25519 ещё не привязан к этой сборке — автопроверка отключена.',
-            'Ed25519 signing key is not embedded in this build yet.'
-          )
-        );
-      } else if (st.status === 'update_available') {
-        onNotify(
-          'good',
-          tr(`Доступна проверенная версия v${st.latest_version}`, `Verified update v${st.latest_version} available`)
-        );
-      } else if (st.status === 'up_to_date') {
-        onNotify('good', tr('Установлена актуальная версия', 'You are on the latest version'));
-      } else if (st.status === 'error' && st.error) {
-        onNotify('bad', st.error);
-      }
-    } catch (err: unknown) {
-      onNotify('bad', err instanceof Error ? err.message : tr('Ошибка проверки обновлений', 'Update check failed'));
-    } finally {
-      setUpdBusy(null);
-    }
-  };
-
-  const handleToggleAutoCheckUpdates = async (checked: boolean) => {
-    setUpdBusy('prefs');
-    try {
-      const st = await api.setUpdatePreferences(checked);
-      setUpdLocal(st);
-      onUpdateStatusChanged?.(st);
-    } catch (err: unknown) {
-      onNotify('bad', err instanceof Error ? err.message : tr('Не удалось сохранить настройку', 'Failed to save update setting'));
-    } finally {
-      setUpdBusy(null);
-    }
-  };
-
-  const handleDownloadUpdate = async () => {
-    setUpdBusy('download');
-    try {
-      const st = await api.downloadUpdate();
-      setUpdLocal(st);
-      onUpdateStatusChanged?.(st);
-      onNotify(
-        'good',
-        tr('Файл .msi скачан и прошёл проверку SHA-256', 'Installer .msi downloaded and verified via SHA-256')
-      );
-    } catch (err: unknown) {
-      onNotify('bad', err instanceof Error ? err.message : tr('Ошибка загрузки обновления', 'Update download failed'));
-    } finally {
-      setUpdBusy(null);
-    }
-  };
-
-  const handleLaunchUpdateInstaller = async () => {
-    setUpdBusy('launch');
-    try {
-      const st = await api.launchUpdateInstaller();
-      setUpdLocal(st);
-      onUpdateStatusChanged?.(st);
-      onNotify(
-        'info',
-        tr('Запущен установщик .msi. Закройте Bulochka-h5 во время установки, если мастер попросит.', 'Launched .msi installer wizard.')
-      );
-    } catch (err: unknown) {
-      onNotify('bad', err instanceof Error ? err.message : tr('Не удалось запустить установщик', 'Failed to launch installer'));
-    } finally {
-      setUpdBusy(null);
-    }
-  };
-
-  const handleOpenUpdatesFolder = async () => {
-    try {
-      await api.openUpdatesFolder();
-    } catch (err: unknown) {
-      onNotify('bad', err instanceof Error ? err.message : tr('Не удалось открыть папку', 'Failed to open updates folder'));
-    }
-  };
-
-  const refreshBulochka = async (forceRefresh = false) => {
-    try {
-      const st = await api.bulochkaStatus(forceRefresh);
-      setBulLocal(st);
-      if (forceRefresh) onBulochkaChanged?.();
-    } catch {
-      // ignore transient error
-    }
-  };
-
-  const handleBulConnect = async () => {
-    const k = bulKeyDraft.trim();
-    if (!k) return;
-    setBulBusy(true);
-    try {
-      const st = await api.bulochkaConnect({ api_key: k });
-      setBulLocal(st);
-      setBulKeyDraft('');
-      onBulochkaChanged?.();
-      onNotify('good', tr('API-ключ Bulochka.gg подключён', 'Bulochka.gg API key connected'));
-    } catch (err: unknown) {
-      onNotify('bad', err instanceof Error ? err.message : tr('Не удалось подключить ключ', 'Failed to connect key'));
-    } finally {
-      setBulBusy(false);
-    }
-  };
-
-  const handleBulBrowserConnect = async () => {
-    setBulBusy(true);
-    try {
-      const res = await api.bulochkaStartBrowserConnect();
-      const url = res.auth_url || res.open_url;
-      if (url) window.open(url, '_blank', 'noopener');
-      onNotify(
-        'info',
-        tr(
-          'Открыли bulochka.gg — войдите по коду на почту, и ключ привяжется автоматически.',
-          'Opened bulochka.gg — sign in via email code and your key links automatically.'
-        )
-      );
-      let tries = 0;
-      let pollBusy = false;
-      clearBulPollTimer();
-      const timer = window.setInterval(async () => {
-        if (pollBusy) return;
-        pollBusy = true;
-        try {
-          tries += 1;
-          if (tries > 45) {
-            clearBulPollTimer();
-            return;
-          }
-          try {
-            const st = await api.bulochkaStatus(true);
-            if (st.connected) {
-              clearBulPollTimer();
-              setBulLocal(st);
-              onBulochkaChanged?.();
-              onNotify('good', tr('Bulochka.gg подключена!', 'Bulochka.gg connected!'));
-            }
-          } catch {
-            // ignore
-          }
-        } finally {
-          pollBusy = false;
-        }
-      }, 2500);
-      bulPollTimerRef.current = timer;
-    } catch (err: unknown) {
-      onNotify('bad', err instanceof Error ? err.message : tr('Ошибка запуска входа', 'Failed to start browser link'));
-    } finally {
-      setBulBusy(false);
-    }
-  };
-
-  const handleBulDisconnect = async () => {
-    setBulBusy(true);
-    try {
-      const st = await api.bulochkaDisconnect();
-      setBulLocal(st);
-      onBulochkaChanged?.();
-      onNotify('info', tr('Ключ Bulochka.gg отключён (локальный кэш сохранён)', 'Bulochka.gg key disconnected (local cache kept)'));
-    } catch (err: unknown) {
-      onNotify('bad', err instanceof Error ? err.message : tr('Ошибка отключения', 'Disconnect failed'));
-    } finally {
-      setBulBusy(false);
-    }
-  };
-
-  const handleBulPrefs = async (patch: { ask_model?: string; show_promo_without_key?: boolean }) => {
-    try {
-      const st = await api.bulochkaPreferences(patch);
-      setBulLocal(st);
-      onBulochkaChanged?.();
-    } catch (err: unknown) {
-      onNotify('bad', err instanceof Error ? err.message : tr('Ошибка сохранения настроек Bulochka.gg', 'Failed to save Bulochka.gg prefs'));
-    }
-  };
-
-  const refreshData = async () => {
+  const refreshData = async (preserveSelection = false) => {
     try {
       const [pRes, sRes, prRes, csRes, alRes] = await Promise.all([
         api.listPopups(),
@@ -418,11 +187,49 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         api.listCustomStats().catch(() => ({ stats: [] as CustomStatDto[] })),
         api.listAliases().catch(() => ({ aliases: [] as AliasDto[] })),
       ]);
+      const validPopupIds = new Set(pRes.popups.map((p) => p.popup_id));
+      const validPresetIds = new Set(prRes.presets.map((p) => p.preset_id));
+      const validStatIds = new Set(csRes.stats.map((s) => s.stat_id));
       setPopups(pRes.popups);
-      setSelectedPopupIds(new Set(pRes.popups.map((p) => p.popup_id)));
+      setSelectedPopupIds((prev) => {
+        if (!preserveSelection) return new Set(validPopupIds);
+        const next = new Set<number>();
+        prev.forEach((id) => {
+          if (validPopupIds.has(id)) next.add(id);
+        });
+        return next;
+      });
+      setDeletePopupIds((prev) => {
+        const next = new Set<number>();
+        prev.forEach((id) => {
+          if (validPopupIds.has(id)) next.add(id);
+        });
+        return next;
+      });
       setPresets(prRes.presets);
-      setSelectedPresetIds(new Set(prRes.presets.map((p) => p.preset_id)));
+      setSelectedPresetIds((prev) => {
+        if (!preserveSelection) return new Set(validPresetIds);
+        const next = new Set<number>();
+        prev.forEach((id) => {
+          if (validPresetIds.has(id)) next.add(id);
+        });
+        return next;
+      });
+      setDeletePresetIds((prev) => {
+        const next = new Set<number>();
+        prev.forEach((id) => {
+          if (validPresetIds.has(id)) next.add(id);
+        });
+        return next;
+      });
       setCustomStats(csRes.stats);
+      setDeleteCustomStatIds((prev) => {
+        const next = new Set<string>();
+        prev.forEach((id) => {
+          if (validStatIds.has(id)) next.add(id);
+        });
+        return next;
+      });
       setAliases(alRes.aliases);
       const dir = (sRes.h2n_config_dir ?? '').trim();
       setH2nDraft(dir);
@@ -438,18 +245,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   useEffect(() => {
     if (open) {
+      setDeleteModeSection(null);
+      setDeletePopupIds(new Set());
+      setDeletePresetIds(new Set());
+      setDeleteCustomStatIds(new Set());
       void refreshData();
-      void refreshBulochka(false);
-      void refreshUpdateStatus();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
-
-  const updDisplay = updLocal ?? updateStatus ?? null;
-  const updNotes = updDisplay
-    ? (lang === 'ru' ? updDisplay.notes_ru || updDisplay.notes_en : updDisplay.notes_en || updDisplay.notes_ru)
-    : null;
-  const updRepoUrl = `https://github.com/${updDisplay?.repo || 'Atatapupu/bulochka-h5'}`;
 
   const parsedPostflop = useMemo(() => parseNumericEdges(postflopDraft, true), [postflopDraft]);
   const parsedPreflop = useMemo(() => parseNumericEdges(preflopDraft, false), [preflopDraft]);
@@ -775,6 +578,91 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     });
   };
 
+  const toggleDeletePopupSel = (pid: number) => {
+    setDeletePopupIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(pid)) next.delete(pid);
+      else next.add(pid);
+      return next;
+    });
+  };
+
+  const toggleDeletePresetSel = (pid: number) => {
+    setDeletePresetIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(pid)) next.delete(pid);
+      else next.add(pid);
+      return next;
+    });
+  };
+
+  const toggleDeleteCustomStatSel = (sid: string) => {
+    setDeleteCustomStatIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(sid)) next.delete(sid);
+      else next.add(sid);
+      return next;
+    });
+  };
+
+  const filteredPopupsList = useMemo(() => {
+    const q = popupSearch.trim().toLowerCase();
+    if (!q) return popups;
+    return popups.filter((p) => {
+      const nm = cleanText(p.name).toLowerCase();
+      return nm.includes(q) || String(p.popup_id).includes(q) || (p.source || '').toLowerCase().includes(q);
+    });
+  }, [popups, popupSearch]);
+
+  const filteredPresetsList = useMemo(() => {
+    const q = presetSearch.trim().toLowerCase();
+    if (!q) return presets;
+    return presets.filter((pr) =>
+      `${pr.name} ${pr.kind} ${pr.description || ''} ${pr.script_path || ''}`.toLowerCase().includes(q)
+    );
+  }, [presets, presetSearch]);
+
+  const filteredCustomStatsList = useMemo(() => {
+    const q = customStatSearch.trim().toLowerCase();
+    if (!q) return customStats;
+    return customStats.filter((st) =>
+      `${st.stat_id} ${st.name || ''} ${st.group || ''} ${st.kind}`.toLowerCase().includes(q)
+    );
+  }, [customStats, customStatSearch]);
+
+  const visibleDeletePopupIds = useMemo(
+    () => filteredPopupsList.filter((p) => deletePopupIds.has(p.popup_id)).map((p) => p.popup_id),
+    [filteredPopupsList, deletePopupIds]
+  );
+
+  const visibleDeletePresetIds = useMemo(
+    () => filteredPresetsList.filter((pr) => deletePresetIds.has(pr.preset_id)).map((pr) => pr.preset_id),
+    [filteredPresetsList, deletePresetIds]
+  );
+
+  const visibleDeleteCustomStatIds = useMemo(
+    () => filteredCustomStatsList.filter((st) => deleteCustomStatIds.has(st.stat_id)).map((st) => st.stat_id),
+    [filteredCustomStatsList, deleteCustomStatIds]
+  );
+
+  const enterDeleteMode = (section: 'popups' | 'presets' | 'custom_stats') => {
+    setDeletePopupIds(new Set());
+    setDeletePresetIds(new Set());
+    setDeleteCustomStatIds(new Set());
+    setDeleteModeSection((prev) => (prev === section ? null : section));
+  };
+
+  const clearCachedPopupIdIfDeleted = (deletedIds: number[]) => {
+    try {
+      const cur = Number(window.localStorage.getItem('h2n5:last-popup-id') ?? '');
+      if (Number.isFinite(cur) && deletedIds.includes(cur)) {
+        window.localStorage.removeItem('h2n5:last-popup-id');
+      }
+    } catch {
+      // ignore storage errors
+    }
+  };
+
   const handleDeletePreset = (pr: ResearchPresetDto) => {
     setPendingDelete({ kind: 'preset', item: pr });
   };
@@ -790,7 +678,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     try {
       if (target.kind === 'popup') {
         await api.deletePopup(target.item.popup_id);
-        await refreshData();
+        clearCachedPopupIdIfDeleted([target.item.popup_id]);
+        setSelectedPopupIds((prev) => {
+          const next = new Set(prev);
+          next.delete(target.item.popup_id);
+          return next;
+        });
+        await refreshData(true);
         onPopupsChanged?.();
         onNotify(
           'info',
@@ -798,21 +692,102 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         );
       } else if (target.kind === 'preset') {
         await api.deleteResearchPreset(target.item.preset_id);
-        await refreshData();
+        setSelectedPresetIds((prev) => {
+          const next = new Set(prev);
+          next.delete(target.item.preset_id);
+          return next;
+        });
+        await refreshData(true);
         onPresetsChanged?.();
         onNotify('info', tr(`Шаблон «${target.item.name}» удалён`, `Deleted template "${target.item.name}"`));
-      } else {
+      } else if (target.kind === 'custom_stat') {
         await api.deleteCustomStat(target.item.stat_id);
-        await refreshData();
+        setDeleteCustomStatIds((prev) => {
+          const next = new Set(prev);
+          next.delete(target.item.stat_id);
+          return next;
+        });
+        await refreshData(true);
         onCatalogChanged?.();
         onNotify('info', tr(`Стат «${target.item.stat_id}» удалён`, `Deleted stat "${target.item.stat_id}"`));
+      } else if (target.kind === 'popups_batch') {
+        const deletedIds: number[] = [];
+        try {
+          for (const id of target.ids) {
+            await api.deletePopup(id);
+            deletedIds.push(id);
+          }
+          onNotify('info', tr(`Удалено попапов: ${deletedIds.length}`, `Deleted ${deletedIds.length} popups`));
+          setDeleteModeSection(null);
+        } finally {
+          if (deletedIds.length > 0) {
+            clearCachedPopupIdIfDeleted(deletedIds);
+            setSelectedPopupIds((prev) => {
+              const next = new Set(prev);
+              deletedIds.forEach((id) => next.delete(id));
+              return next;
+            });
+            setDeletePopupIds((prev) => {
+              const next = new Set(prev);
+              deletedIds.forEach((id) => next.delete(id));
+              return next;
+            });
+            await refreshData(true);
+            onPopupsChanged?.();
+          }
+        }
+      } else if (target.kind === 'presets_batch') {
+        const deletedIds: number[] = [];
+        try {
+          for (const id of target.ids) {
+            await api.deleteResearchPreset(id);
+            deletedIds.push(id);
+          }
+          onNotify('info', tr(`Удалено шаблонов: ${deletedIds.length}`, `Deleted ${deletedIds.length} templates`));
+          setDeleteModeSection(null);
+        } finally {
+          if (deletedIds.length > 0) {
+            setSelectedPresetIds((prev) => {
+              const next = new Set(prev);
+              deletedIds.forEach((id) => next.delete(id));
+              return next;
+            });
+            setDeletePresetIds((prev) => {
+              const next = new Set(prev);
+              deletedIds.forEach((id) => next.delete(id));
+              return next;
+            });
+            await refreshData(true);
+            onPresetsChanged?.();
+          }
+        }
+      } else {
+        const deletedIds: string[] = [];
+        try {
+          for (const id of target.ids) {
+            await api.deleteCustomStat(id);
+            deletedIds.push(id);
+          }
+          onNotify('info', tr(`Удалено статов: ${deletedIds.length}`, `Deleted ${deletedIds.length} custom stats`));
+          setDeleteModeSection(null);
+        } finally {
+          if (deletedIds.length > 0) {
+            setDeleteCustomStatIds((prev) => {
+              const next = new Set(prev);
+              deletedIds.forEach((id) => next.delete(id));
+              return next;
+            });
+            await refreshData(true);
+            onCatalogChanged?.();
+          }
+        }
       }
       setPendingDelete(null);
     } catch (err: unknown) {
       const fallback =
-        target.kind === 'popup'
+        target.kind === 'popup' || target.kind === 'popups_batch'
           ? tr('Ошибка удаления попапа', 'Failed to delete popup')
-          : target.kind === 'preset'
+          : target.kind === 'preset' || target.kind === 'presets_batch'
             ? tr('Ошибка удаления шаблона', 'Failed to delete template')
             : tr('Ошибка удаления стата', 'Failed to delete stat');
       onNotify('bad', err instanceof Error ? err.message : fallback);
@@ -830,7 +805,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       footer={
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', width: '100%', gap: 10 }}>
           <span className="faint mono" style={{ fontSize: 11.5 }}>
-            {appVersion ? `Bulochka-h5 · v${appVersion}` : 'Bulochka-h5'}
+            {appVersion ? `${getAppBrandName()} · v${appVersion}` : getAppBrandName()}
           </span>
           <button type="button" className="pd-btn sm gold" onClick={onClose}>
             {tr('Готово', 'Done')}
@@ -1117,396 +1092,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           </div>
         </section>
 
-        {/* 1a. Verified Signed Updates & Security */}
-        <section className="sb-street-card" style={{ gap: 10 }}>
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
-            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', minWidth: 0 }}>
-              <b style={{ fontSize: 13.5, display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                <ShieldCheck size={14} style={{ color: 'var(--accent)' }} />
-                {tr('Обновления и безопасность', 'Updates & Security')}
-              </b>
-              <span className="pd-badge mono" style={{ fontSize: 10.5 }}>
-                v{updDisplay?.current_version || appVersion || '—'}
-              </span>
-              {updDisplay?.status === 'update_available' ? (
-                <span className="pd-badge gold" style={{ fontSize: 10.5 }}>
-                  {tr(`Доступна v${updDisplay.latest_version} · Ed25519 ✓`, `Update v${updDisplay.latest_version} · Ed25519 ✓`)}
-                </span>
-              ) : updDisplay?.status === 'up_to_date' ? (
-                <span className="pd-badge green" style={{ fontSize: 10.5 }}>
-                  {tr('Актуальная версия', 'Up to date')}
-                </span>
-              ) : updDisplay?.status === 'error' ? (
-                updDisplay.error?.startsWith('rollback rejected:') ? (
-                  <span className="pd-badge" style={{ fontSize: 10.5 }}>
-                    {tr('Локальная сборка новее релиза', 'Local build newer than release')}
-                  </span>
-                ) : (
-                  <span className="pd-badge" style={{ fontSize: 10.5, color: 'var(--bad, #f87171)' }}>
-                    {tr('Ошибка проверки', 'Check failed')}
-                  </span>
-                )
-              ) : !updDisplay || !updDisplay.key_configured || updDisplay.status === 'not_configured' ? (
-                <span className="pd-badge" style={{ fontSize: 10.5 }}>
-                  {tr('Ключ подписи не привязан', 'Signing key not configured')}
-                </span>
-              ) : (
-                <span className="pd-badge" style={{ fontSize: 10.5 }}>
-                  {tr('Ожидание проверки', 'Not checked')}
-                </span>
-              )}
-            </div>
-
-            <button
-              type="button"
-              className="pd-btn xs"
-              disabled={updBusy !== null}
-              onClick={() => void handleCheckUpdates()}
-            >
-              <RefreshCw size={12} />
-              {updBusy === 'check'
-                ? tr('Проверка…', 'Checking…')
-                : tr('Проверить обновления', 'Check for Updates')}
-            </button>
-          </div>
-
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
-            <a
-              href={updRepoUrl}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="pd-btn xs ghost"
-              style={{ textDecoration: 'none' }}
-            >
-              <ExternalLink size={12} />
-              <span>{updDisplay?.repo || 'Atatapupu/bulochka-h5'}</span>
-            </a>
-
-            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12, cursor: 'pointer' }}>
-              <input
-                type="checkbox"
-                checked={updDisplay?.auto_check_updates ?? true}
-                disabled={updBusy === 'prefs'}
-                onChange={(e) => void handleToggleAutoCheckUpdates(e.target.checked)}
-              />
-              <span>
-                {tr(
-                  'Проверять обновления при запуске',
-                  'Check for updates on startup'
-                )}
-              </span>
-            </label>
-          </div>
-
-          {updDisplay?.status === 'update_available' ? (
-            <div
-              style={{
-                display: 'grid',
-                gap: 8,
-                padding: '10px 12px',
-                borderRadius: 8,
-                background: 'var(--surface-2, rgba(255,255,255,0.03))',
-                border: '1px solid var(--accent-border, rgba(232,184,115,0.3))',
-              }}
-            >
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
-                <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                  <b className="mono" style={{ fontSize: 13 }}>
-                    v{updDisplay.latest_version}
-                  </b>
-                  {updDisplay.commit ? (
-                    <span className="faint mono" style={{ fontSize: 11.5 }}>
-                      commit {updDisplay.commit.slice(0, 10)}
-                    </span>
-                  ) : null}
-                  {updDisplay.msi_size_bytes ? (
-                    <span className="faint mono" style={{ fontSize: 11.5 }}>
-                      {fmtBytes(updDisplay.msi_size_bytes, lang)}
-                    </span>
-                  ) : null}
-                </div>
-                {updDisplay.release_url ? (
-                  <a
-                    href={updDisplay.release_url}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="pd-btn xs ghost"
-                    style={{ textDecoration: 'none' }}
-                  >
-                    <ExternalLink size={12} />
-                    <span>GitHub Release</span>
-                  </a>
-                ) : null}
-              </div>
-
-              {updNotes ? (
-                <div style={{ fontSize: 12.5, lineHeight: 1.45 }}>{updNotes}</div>
-              ) : null}
-
-              {updDisplay.msi_sha256 ? (
-                <div className="faint mono" style={{ fontSize: 11, wordBreak: 'break-all', overflowWrap: 'anywhere' }}>
-                  SHA-256: {updDisplay.msi_sha256}
-                </div>
-              ) : null}
-
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                {!updDisplay.downloaded_verified ? (
-                  <button
-                    type="button"
-                    className="pd-btn sm gold"
-                    disabled={updBusy !== null}
-                    onClick={() => void handleDownloadUpdate()}
-                  >
-                    <Download size={13} />
-                    {updBusy === 'download'
-                      ? tr('Скачивание и проверка…', 'Downloading & verifying…')
-                      : tr('Скачать и проверить SHA-256', 'Download & Verify SHA-256')}
-                  </button>
-                ) : (
-                  <>
-                    <span className="pd-badge green" style={{ fontSize: 11 }}>
-                      {tr('SHA-256 подтверждён', 'SHA-256 verified')}
-                    </span>
-                    <button
-                      type="button"
-                      className="pd-btn sm gold"
-                      disabled={updBusy !== null}
-                      onClick={() => void handleLaunchUpdateInstaller()}
-                    >
-                      <Check size={13} />
-                      {updBusy === 'launch'
-                        ? tr('Запуск…', 'Launching…')
-                        : tr('Запустить установщик (.msi)', 'Run Installer (.msi)')}
-                    </button>
-                    <button
-                      type="button"
-                      className="pd-btn sm"
-                      onClick={() => void handleOpenUpdatesFolder()}
-                    >
-                      <FolderOpen size={13} />
-                      {tr('Открыть папку', 'Open Folder')}
-                    </button>
-                  </>
-                )}
-              </div>
-            </div>
-          ) : null}
-
-          {updDisplay?.status === 'error' && updDisplay.error ? (
-            updDisplay.error.startsWith('rollback rejected:') ? (
-              <div className="dim" style={{ fontSize: 12, overflowWrap: 'anywhere' }}>
-                {(() => {
-                  const m = updDisplay.error?.match(/manifest\s+(\S+)\s+<\s+running\s+(\S+)/i);
-                  return m
-                    ? tr(
-                        `Установлена более свежая локальная сборка (v${m[2]} > релиз v${m[1]}) — это штатно, обновление не требуется.`,
-                        `Running a newer local build (v${m[2]} > release v${m[1]}) — no update needed.`
-                      )
-                    : tr(
-                        'Установлена более свежая локальная сборка — обновление не требуется.',
-                        'Running a newer local build than the latest published release.'
-                      );
-                })()}
-              </div>
-            ) : (
-              <div style={{ fontSize: 12, color: 'var(--bad, #f87171)', overflowWrap: 'anywhere' }}>
-                {updDisplay.error}
-              </div>
-            )
-          ) : null}
-
-          <div className="faint" style={{ fontSize: 11.5, lineHeight: 1.45 }}>
-            {tr(
-              'Установка только вручную, каждый .msi проверяется подписью Ed25519.',
-              'Manual install only; every .msi is verified with Ed25519.'
-            )}
-          </div>
-        </section>
-
-        {/* 1b. Bulochka.gg Integration (MTT Vychitka, 3 Models & Ask Bulochka) */}
-        <section className="sb-street-card" style={{ gap: 10 }}>
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
-            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-              <b style={{ fontSize: 13.5, display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                <Sparkles size={14} style={{ color: 'var(--accent)' }} />
-                {tr('Интеграция Bulochka.gg (Вычитка и разбор раздач)', 'Bulochka.gg Integration (Hand Review & AI Analysis)')}
-              </b>
-              <span className={`pd-badge ${bulLocal?.connected ? 'green' : ''}`} style={{ fontSize: 10.5 }}>
-                {bulLocal?.connected
-                  ? `${tr('Подключено', 'Connected')}${bulLocal.key_last4 ? ` · ••••${bulLocal.key_last4}` : ''}`
-                  : tr('Не подключено', 'Not connected')}
-              </span>
-            </div>
-            {bulLocal?.connected ? (
-              <div style={{ display: 'inline-flex', gap: 6 }}>
-                <button
-                  type="button"
-                  className="pd-btn xs ghost"
-                  disabled={bulBusy}
-                  onClick={() => void refreshBulochka(true)}
-                  title={tr('Обновить баланс с bulochka.gg', 'Refresh balance from bulochka.gg')}
-                >
-                  <RefreshCw size={12} />
-                  {tr('Обновить', 'Refresh')}
-                </button>
-                <button
-                  type="button"
-                  className="pd-btn xs ghost-danger"
-                  disabled={bulBusy}
-                  onClick={() => void handleBulDisconnect()}
-                >
-                  <Unplug size={12} />
-                  {tr('Отключить', 'Disconnect')}
-                </button>
-              </div>
-            ) : null}
-          </div>
-
-          <div className="faint" style={{ fontSize: 12, lineHeight: 1.45 }}>
-            {tr(
-              'Вычитка турнирных раздач и разбор с Булочкой.',
-              'Tournament leak review and Bulochka AI analysis.'
-            )}
-          </div>
-
-          {bulLocal?.connected ? (
-            <>
-              <div className="bul-settings-balances">
-                <div className="bul-settings-stat">
-                  <small>{tr('Вычитка (раздачи)', 'Hand Review hands')}</small>
-                  <b>{bulLocal.account?.hands_left != null ? fmtInt(bulLocal.account.hands_left) : '--'}</b>
-                </div>
-                <div className="bul-settings-stat">
-                  <small>{tr('Полные разборы', 'Full hand evals')}</small>
-                  <b>
-                    {bulLocal.account?.eval_left != null
-                      ? fmtInt(bulLocal.account.eval_left)
-                      : tr('по 20 разд.', '20 hands ea.')}
-                  </b>
-                </div>
-                <div className="bul-settings-stat">
-                  <small>{tr('Кредиты Булочки', 'Bulochka credits')}</small>
-                  <b>{bulLocal.account?.credits_balance != null ? fmtInt(bulLocal.account.credits_balance) : '--'}</b>
-                </div>
-              </div>
-
-              {bulLocal.account?.trial?.active && bulLocal.account.trial.neon_reward_status === 'locked_need_hands' ? (
-                <div className="bul-reward-box">
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
-                    <span style={{ fontWeight: 700, color: 'var(--accent)', display: 'inline-flex', alignItems: 'center', gap: 5 }}>
-                      <Gift size={13} />
-                      {tr(
-                        `Награда триала: +${bulLocal.account.trial.neon_reward_credits ?? 5} кредитов Булочки (любые модели)`,
-                        `Trial reward: +${bulLocal.account.trial.neon_reward_credits ?? 5} Bulochka credits (any model)`
-                      )}
-                    </span>
-                    <span className="mono dim">
-                      {fmtInt(bulLocal.account.trial.neon_reward_hands_done ?? 0)} / {fmtInt(bulLocal.account.trial.neon_reward_hands_need ?? 5000)}
-                    </span>
-                  </div>
-                  <div className="bul-progress-track">
-                    <div
-                      className="bul-progress-fill"
-                      style={{
-                        width: `${Math.min(
-                          100,
-                          Math.round(
-                            ((bulLocal.account.trial.neon_reward_hands_done ?? 0) /
-                              Math.max(1, bulLocal.account.trial.neon_reward_hands_need ?? 5000)) *
-                              100
-                          )
-                        )}%`,
-                      }}
-                    />
-                  </div>
-                </div>
-              ) : null}
-
-              <div style={{ display: 'grid', gap: 6 }}>
-                <span className="dim" style={{ fontSize: 12 }}>
-                  {tr('Модель Булочки по умолчанию:', 'Default Bulochka model:')}
-                </span>
-                <div className="bul-model-pills">
-                  {((bulLocal.account?.ask_models?.length
-                    ? bulLocal.account.ask_models
-                    : DEFAULT_BULOCHKA_MODELS
-                  ).filter((m) => !RETIRED_BULOCHKA_MODELS.has(m.id.toLowerCase()))).map((m) => (
-                    <button
-                      key={m.id}
-                      type="button"
-                      className={`bul-dec-chip bul-model-pill ${normalizeBulochkaAskModel(bulLocal.ask_model) === m.id ? 'active' : ''}`}
-                      onClick={() => void handleBulPrefs({ ask_model: m.id })}
-                      title={getBulochkaModelTooltip(m, lang)}
-                    >
-                      <span>{getBulochkaModelButtonLabel(m, lang)}</span>
-                      <span className="faint" style={{ fontSize: 10 }}>
-                        {m.credits} {tr('кр.', 'cr.')}
-                      </span>
-                    </button>
-                  ))}
-                </div>
-                {bulLocal.remote_error ? (
-                  <span style={{ fontSize: 11.5, color: 'var(--warn)' }}>{bulLocal.remote_error}</span>
-                ) : null}
-              </div>
-            </>
-          ) : (
-            <div style={{ display: 'grid', gap: 8 }}>
-              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                <button
-                  type="button"
-                  className="pd-btn sm gold"
-                  disabled={bulBusy}
-                  onClick={() => void handleBulBrowserConnect()}
-                >
-                  <ExternalLink size={13} />
-                  {tr('Подключить через bulochka.gg (1 клик)', 'Connect via bulochka.gg (1 click)')}
-                </button>
-                <input
-                  type="password"
-                  className="pd-input mono"
-                  style={{ flex: '1 1 200px', minWidth: 0, fontSize: 12.5 }}
-                  value={bulKeyDraft}
-                  onChange={(e) => setBulKeyDraft(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' && bulKeyDraft.trim()) void handleBulConnect();
-                  }}
-                  placeholder={tr('Или вставьте API-ключ vyk_…', 'Or paste API key vyk_…')}
-                />
-                <button
-                  type="button"
-                  className="pd-btn sm"
-                  disabled={bulBusy || !bulKeyDraft.trim()}
-                  onClick={() => void handleBulConnect()}
-                >
-                  <KeyRound size={13} />
-                  {tr('Подключить', 'Connect')}
-                </button>
-              </div>
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap', fontSize: 12 }}>
-                <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, color: 'var(--dim)', cursor: 'pointer' }}>
-                  <input
-                    type="checkbox"
-                    checked={bulLocal?.show_promo_without_key ?? true}
-                    onChange={(e) => void handleBulPrefs({ show_promo_without_key: e.target.checked })}
-                  />
-                  {tr(
-                    'Показывать кнопку Bulochka.gg на турнирных раздачах без ключа',
-                    'Show Bulochka.gg button on tournament hands before connecting'
-                  )}
-                </label>
-                <a
-                  href={bulLocal?.keys_url || 'https://bulochka.gg/account#keys'}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="pd-ext-link"
-                >
-                  {tr('Получить ключ на bulochka.gg →', 'Get key at bulochka.gg →')}
-                </a>
-              </div>
-            </div>
-          )}
-        </section>
+        {!IS_OFFLINE_BUILD && !isOfflineEdition() ? (
+          <SettingsCloudSections
+            open={open}
+            appVersion={appVersion}
+            bulochkaStatus={bulochkaStatus}
+            onBulochkaChanged={onBulochkaChanged}
+            updateStatus={updateStatus}
+            onUpdateStatusChanged={onUpdateStatusChanged}
+            onNotify={onNotify}
+          />
+        ) : null}
 
         {/* 2. Portable Config Pack Export / Import */}
         <section className="sb-street-card" style={{ gap: 10 }}>
@@ -1624,100 +1220,199 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <span className="dim" style={{ fontSize: 12, fontWeight: 650 }}>
                 {tr(`Установленные попапы (${popups.length})`, `Installed Popups (${popups.length})`)}
               </span>
-              <button
-                type="button"
-                className="pd-btn xs"
-                disabled={busyStarter}
-                onClick={() => void handleCreateStarter()}
-              >
-                <Sparkles size={12} />
-                {busyStarter
-                  ? tr('Создание...', 'Creating...')
-                  : tr('Установить базовый демо-шаблон (48 статов)', 'Install Basic Demo (48 stats)')}
-              </button>
+              <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                {popups.length >= 2 ? (
+                  <button
+                    type="button"
+                    className={`pd-btn xs ${deleteModeSection === 'popups' ? 'danger' : 'ghost'}`}
+                    data-testid="settings-popups-batch-del-mode"
+                    onClick={() => enterDeleteMode('popups')}
+                  >
+                    <Trash2 size={11} />
+                    {deleteModeSection === 'popups'
+                      ? tr('Готово', 'Done')
+                      : tr('Удалить списком', 'Batch delete')}
+                  </button>
+                ) : null}
+                <button
+                  type="button"
+                  className="pd-btn xs"
+                  disabled={busyStarter}
+                  onClick={() => void handleCreateStarter()}
+                >
+                  <Sparkles size={12} />
+                  {busyStarter
+                    ? tr('Создание...', 'Creating...')
+                    : tr('Установить базовый демо-шаблон (48 статов)', 'Install Basic Demo (48 stats)')}
+                </button>
+              </div>
             </div>
             {popups.length === 0 ? (
               <div className="faint" style={{ fontSize: 12, padding: '6px 0' }}>
-                {tr(
-                  'Попапов пока нет. Импортируйте .pdpack.json, H2N3 Config, скачайте из Каталога или поставьте базовый демо-шаблон (48 статов).',
-                  'No popups yet. Import .pdpack.json, H2N3 Config, browse Catalog, or install the Basic Demo (48 stats).'
-                )}
+                {!IS_OFFLINE_BUILD && !isOfflineEdition()
+                  ? tr(
+                      'Попапов пока нет. Импортируйте .pdpack.json, H2N3 Config, скачайте из Каталога или поставьте базовый демо-шаблон (48 статов).',
+                      'No popups yet. Import .pdpack.json, H2N3 Config, browse Catalog, or install the Basic Demo (48 stats).'
+                    )
+                  : tr(
+                      'Попапов пока нет. Импортируйте .pdpack.json, H2N3 Config или поставьте базовый демо-шаблон (48 статов).',
+                      'No popups yet. Import .pdpack.json, H2N3 Config, or install the Basic Demo (48 stats).'
+                    )}
               </div>
-            ) : (
-              <div style={{ display: 'grid', gap: 4, maxHeight: 165, overflowY: 'auto' }}>
-                {(() => {
-                  const nameCounts = new Map<string, number>();
-                  for (const item of popups) {
-                    const key = cleanText(item.name).trim().toLowerCase();
-                    nameCounts.set(key, (nameCounts.get(key) ?? 0) + 1);
-                  }
-                  return popups.map((p) => {
-                    const checked = selectedPopupIds.has(p.popup_id);
-                    const popupLabel = cleanText(p.name);
-                    const isDupName = (nameCounts.get(cleanText(p.name).trim().toLowerCase()) ?? 0) > 1;
-                    return (
-                      <div
-                        key={p.popup_id}
-                        style={{
-                          display: 'flex',
-                          alignItems: 'center',
-                          gap: 8,
-                          padding: '5px 8px',
-                          borderRadius: 7,
-                          background: 'var(--panel)',
-                          border: '1px solid var(--line)',
-                        }}
-                      >
-                        <input
-                          type="checkbox"
-                          checked={checked}
-                          onChange={() => togglePopupSel(p.popup_id)}
-                          aria-label={cleanText(p.name)}
-                        />
-                        <b style={{ fontSize: 12.5, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                          {cleanText(p.name)}
-                        </b>
-                        {isDupName ? (
-                          <span className="faint mono" style={{ fontSize: 11 }}>
-                            #{p.popup_id}
-                          </span>
-                        ) : null}
-                        <span className="pd-badge" style={{ fontSize: 10 }}>
-                          {p.page_count} {tr('вкл.', 'tabs')}
-                        </span>
-                        <span className="faint" style={{ fontSize: 11 }}>{p.source}</span>
-                        <div style={{ marginLeft: 'auto', display: 'inline-flex', gap: 4 }}>
-                          <button
-                            type="button"
-                            className="pd-btn xs ghost icon-only"
-                            disabled={busyExport}
-                            title={tr('Экспортировать только этот попап', 'Export only this popup')}
-                            onClick={() => void handleExportPack([p.popup_id], popupLabel)}
-                          >
-                            <Download size={12} />
-                          </button>
-                          <button
-                            type="button"
-                            className="pd-btn xs ghost-danger icon-only"
-                            title={tr('Удалить попап', 'Delete popup')}
-                            onClick={() => handleDeletePopup(p)}
-                          >
-                            <Trash2 size={12} />
-                          </button>
+            ) : (() => {
+              const isDelMode = deleteModeSection === 'popups';
+              const activeSet = isDelMode ? deletePopupIds : selectedPopupIds;
+              return (
+              <>
+                <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6 }}>
+                  <div style={{ position: 'relative', flex: '1 1 160px', display: 'flex', alignItems: 'center' }}>
+                    <Search size={12} style={{ position: 'absolute', left: 8, color: 'var(--faint)', pointerEvents: 'none' }} />
+                    <input
+                      className="pd-input xs"
+                      data-testid="settings-popups-search"
+                      style={{ width: '100%', paddingLeft: 24, height: 26 }}
+                      value={popupSearch}
+                      onChange={(e) => setPopupSearch(e.target.value)}
+                      placeholder={tr('Поиск попапов…', 'Search popups…')}
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    className="pd-btn xs ghost"
+                    disabled={filteredPopupsList.length === 0}
+                    onClick={() =>
+                      (isDelMode ? setDeletePopupIds : setSelectedPopupIds)((prev) => {
+                        const next = new Set(prev);
+                        filteredPopupsList.forEach((p) => next.add(p.popup_id));
+                        return next;
+                      })
+                    }
+                  >
+                    {tr('Выбрать все', 'Select all')}
+                  </button>
+                  <button
+                    type="button"
+                    className="pd-btn xs ghost"
+                    disabled={activeSet.size === 0}
+                    onClick={() => (isDelMode ? setDeletePopupIds : setSelectedPopupIds)(new Set())}
+                  >
+                    {tr('Снять выбор', 'Clear')}
+                  </button>
+                  {isDelMode && visibleDeletePopupIds.length > 0 ? (
+                    <button
+                      type="button"
+                      className="pd-btn xs ghost-danger"
+                      data-testid="settings-popups-batch-delete-btn"
+                      onClick={() =>
+                        setPendingDelete({
+                          kind: 'popups_batch',
+                          ids: visibleDeletePopupIds,
+                        })
+                      }
+                    >
+                      <Trash2 size={11} />
+                      {tr(`Удалить (${visibleDeletePopupIds.length})`, `Delete (${visibleDeletePopupIds.length})`)}
+                    </button>
+                  ) : null}
+                </div>
+                <div style={{ display: 'grid', gap: 4, maxHeight: 165, overflowY: 'auto' }}>
+                  {(() => {
+                    const nameCounts = new Map<string, number>();
+                    for (const item of popups) {
+                      const key = cleanText(item.name).trim().toLowerCase();
+                      nameCounts.set(key, (nameCounts.get(key) ?? 0) + 1);
+                    }
+                    if (filteredPopupsList.length === 0) {
+                      return (
+                        <div className="faint" style={{ fontSize: 12, padding: '4px 0' }}>
+                          {tr('Совпадений не найдено.', 'No matching popups.')}
                         </div>
-                      </div>
-                    );
-                  });
-                })()}
-              </div>
-            )}
+                      );
+                    }
+                    return filteredPopupsList.map((p) => {
+                      const checked = activeSet.has(p.popup_id);
+                      const popupLabel = cleanText(p.name);
+                      const isDupName = (nameCounts.get(cleanText(p.name).trim().toLowerCase()) ?? 0) > 1;
+                      return (
+                        <div
+                          key={p.popup_id}
+                          style={{
+                            display: 'flex',
+                            alignItems: 'center',
+                            gap: 8,
+                            padding: '5px 8px',
+                            borderRadius: 7,
+                            background: 'var(--panel)',
+                            border: isDelMode && checked ? '1px solid var(--a-allin)' : '1px solid var(--line)',
+                          }}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() => (isDelMode ? toggleDeletePopupSel : togglePopupSel)(p.popup_id)}
+                            aria-label={cleanText(p.name)}
+                          />
+                          <b style={{ fontSize: 12.5, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                            {cleanText(p.name)}
+                          </b>
+                          {isDupName ? (
+                            <span className="faint mono" style={{ fontSize: 11 }}>
+                              #{p.popup_id}
+                            </span>
+                          ) : null}
+                          <span className="pd-badge" style={{ fontSize: 10 }}>
+                            {p.page_count} {tr('вкл.', 'tabs')}
+                          </span>
+                          <span className="faint" style={{ fontSize: 11 }}>{p.source}</span>
+                          <div style={{ marginLeft: 'auto', display: 'inline-flex', gap: 4 }}>
+                            <button
+                              type="button"
+                              className="pd-btn xs ghost icon-only"
+                              disabled={busyExport}
+                              title={tr('Экспортировать только этот попап', 'Export only this popup')}
+                              onClick={() => void handleExportPack([p.popup_id], popupLabel)}
+                            >
+                              <Download size={12} />
+                            </button>
+                            <button
+                              type="button"
+                              className="pd-btn xs ghost-danger icon-only"
+                              title={tr('Удалить попап', 'Delete popup')}
+                              onClick={() => handleDeletePopup(p)}
+                            >
+                              <Trash2 size={12} />
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    });
+                  })()}
+                </div>
+              </>
+              );
+            })()}
           </div>
 
           {/* Global Research Templates Management List */}
           <div style={{ display: 'grid', gap: 6, paddingTop: 4, borderTop: '1px solid var(--line)' }}>
-            <span className="dim" style={{ fontSize: 12, fontWeight: 650 }}>
-              {tr(`Шаблоны ресерчей (${presets.length})`, `Research Templates (${presets.length})`)}
-            </span>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+              <span className="dim" style={{ fontSize: 12, fontWeight: 650 }}>
+                {tr(`Шаблоны ресерчей (${presets.length})`, `Research Templates (${presets.length})`)}
+              </span>
+              {presets.length >= 2 ? (
+                <button
+                  type="button"
+                  className={`pd-btn xs ${deleteModeSection === 'presets' ? 'danger' : 'ghost'}`}
+                  data-testid="settings-presets-batch-del-mode"
+                  onClick={() => enterDeleteMode('presets')}
+                >
+                  <Trash2 size={11} />
+                  {deleteModeSection === 'presets'
+                    ? tr('Готово', 'Done')
+                    : tr('Удалить списком', 'Batch delete')}
+                </button>
+              ) : null}
+            </div>
             {presets.length === 0 ? (
               <div className="faint" style={{ fontSize: 12, padding: '2px 0' }}>
                 {tr(
@@ -1725,16 +1420,223 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   'No research templates yet — save Python scripts or Compare Matrix stat sets in the "Research" tab.'
                 )}
               </div>
-            ) : (
-              <div style={{ display: 'grid', gap: 4, maxHeight: 150, overflowY: 'auto' }}>
-                {presets.map((pr) => {
-                  const checked = selectedPresetIds.has(pr.preset_id);
-                  const isMatrix = pr.kind === 'compare_matrix';
-                  const isPots = pr.kind === 'pots_report';
-                  const safeFile = cleanText(pr.name);
-                  return (
+            ) : (() => {
+              const isDelMode = deleteModeSection === 'presets';
+              const activeSet = isDelMode ? deletePresetIds : selectedPresetIds;
+              return (
+              <>
+                <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6 }}>
+                  <div style={{ position: 'relative', flex: '1 1 160px', display: 'flex', alignItems: 'center' }}>
+                    <Search size={12} style={{ position: 'absolute', left: 8, color: 'var(--faint)', pointerEvents: 'none' }} />
+                    <input
+                      className="pd-input xs"
+                      data-testid="settings-presets-search"
+                      style={{ width: '100%', paddingLeft: 24, height: 26 }}
+                      value={presetSearch}
+                      onChange={(e) => setPresetSearch(e.target.value)}
+                      placeholder={tr('Поиск шаблонов…', 'Search templates…')}
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    className="pd-btn xs ghost"
+                    disabled={filteredPresetsList.length === 0}
+                    onClick={() =>
+                      (isDelMode ? setDeletePresetIds : setSelectedPresetIds)((prev) => {
+                        const next = new Set(prev);
+                        filteredPresetsList.forEach((pr) => next.add(pr.preset_id));
+                        return next;
+                      })
+                    }
+                  >
+                    {tr('Выбрать все', 'Select all')}
+                  </button>
+                  <button
+                    type="button"
+                    className="pd-btn xs ghost"
+                    disabled={activeSet.size === 0}
+                    onClick={() => (isDelMode ? setDeletePresetIds : setSelectedPresetIds)(new Set())}
+                  >
+                    {tr('Снять выбор', 'Clear')}
+                  </button>
+                  {isDelMode && visibleDeletePresetIds.length > 0 ? (
+                    <button
+                      type="button"
+                      className="pd-btn xs ghost-danger"
+                      data-testid="settings-presets-batch-delete-btn"
+                      onClick={() =>
+                        setPendingDelete({
+                          kind: 'presets_batch',
+                          ids: visibleDeletePresetIds,
+                        })
+                      }
+                    >
+                      <Trash2 size={11} />
+                      {tr(`Удалить (${visibleDeletePresetIds.length})`, `Delete (${visibleDeletePresetIds.length})`)}
+                    </button>
+                  ) : null}
+                </div>
+                <div style={{ display: 'grid', gap: 4, maxHeight: 150, overflowY: 'auto' }}>
+                  {filteredPresetsList.length === 0 ? (
+                    <div className="faint" style={{ fontSize: 12, padding: '4px 0' }}>
+                      {tr('Совпадений не найдено.', 'No matching templates.')}
+                    </div>
+                  ) : (
+                    filteredPresetsList.map((pr) => {
+                      const checked = activeSet.has(pr.preset_id);
+                      const isMatrix = pr.kind === 'compare_matrix';
+                      const isPots = pr.kind === 'pots_report';
+                      const safeFile = cleanText(pr.name);
+                      return (
+                        <div
+                          key={pr.preset_id}
+                          style={{
+                            display: 'flex',
+                            alignItems: 'center',
+                            gap: 8,
+                            padding: '5px 8px',
+                            borderRadius: 7,
+                            background: 'var(--panel)',
+                            border: isDelMode && checked ? '1px solid var(--a-allin)' : '1px solid var(--line)',
+                          }}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() => (isDelMode ? toggleDeletePresetSel : togglePresetSel)(pr.preset_id)}
+                            aria-label={pr.name}
+                          />
+                          <b style={{ fontSize: 12.5, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                            {pr.name}
+                          </b>
+                          <span className={`pd-badge ${isMatrix ? 'blue' : isPots ? 'green' : 'gold'}`} style={{ fontSize: 10 }}>
+                            {isMatrix ? tr('Матрица', 'Matrix') : isPots ? tr('Банки и позиции', 'Pots & Positions') : 'Python'}
+                          </span>
+                          <span className="faint mono" style={{ fontSize: 11, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                            {isMatrix
+                              ? `${Array.isArray(pr.params?.stats) ? pr.params.stats.length : 0} ${tr('стат.', 'stats')}`
+                              : isPots
+                                ? pr.description || tr('Шаблон фильтров', 'Filter preset')
+                                : pr.has_embedded_code
+                                  ? tr('код встроен', 'embedded')
+                                  : fileBasename(pr.script_path)}
+                          </span>
+                          <div style={{ marginLeft: 'auto', display: 'inline-flex', gap: 4 }}>
+                            <button
+                              type="button"
+                              className="pd-btn xs ghost icon-only"
+                              disabled={busyExport}
+                              title={tr('Экспортировать только этот шаблон', 'Export only this template')}
+                              onClick={() => void handleExportPack(undefined, safeFile, [pr.preset_id])}
+                            >
+                              <Download size={12} />
+                            </button>
+                            <button
+                              type="button"
+                              className="pd-btn xs ghost-danger icon-only"
+                              title={tr('Удалить шаблон', 'Delete template')}
+                              onClick={() => handleDeletePreset(pr)}
+                            >
+                              <Trash2 size={12} />
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+              </>
+              );
+            })()}
+          </div>
+
+          {/* Custom Stats Management List */}
+          {customStats.length > 0 ? (() => {
+            const isDelMode = deleteModeSection === 'custom_stats';
+            return (
+            <div style={{ display: 'grid', gap: 6, paddingTop: 4, borderTop: '1px solid var(--line)' }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                <span className="dim" style={{ fontSize: 12, fontWeight: 650 }}>
+                  {tr(`Кастомные статы (${customStats.length})`, `Custom Stats (${customStats.length})`)}
+                </span>
+                {customStats.length >= 2 ? (
+                  <button
+                    type="button"
+                    className={`pd-btn xs ${isDelMode ? 'danger' : 'ghost'}`}
+                    data-testid="settings-custom-stats-batch-del-mode"
+                    onClick={() => enterDeleteMode('custom_stats')}
+                  >
+                    <Trash2 size={11} />
+                    {isDelMode ? tr('Готово', 'Done') : tr('Удалить списком', 'Batch delete')}
+                  </button>
+                ) : null}
+              </div>
+              <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6 }}>
+                <div style={{ position: 'relative', flex: '1 1 160px', display: 'flex', alignItems: 'center' }}>
+                  <Search size={12} style={{ position: 'absolute', left: 8, color: 'var(--faint)', pointerEvents: 'none' }} />
+                  <input
+                    className="pd-input xs"
+                    data-testid="settings-custom-stats-search"
+                    style={{ width: '100%', paddingLeft: 24, height: 26 }}
+                    value={customStatSearch}
+                    onChange={(e) => setCustomStatSearch(e.target.value)}
+                    placeholder={tr('Поиск статов…', 'Search stats…')}
+                  />
+                </div>
+                {isDelMode ? (
+                  <>
+                    <button
+                      type="button"
+                      className="pd-btn xs ghost"
+                      disabled={filteredCustomStatsList.length === 0}
+                      onClick={() =>
+                        setDeleteCustomStatIds((prev) => {
+                          const next = new Set(prev);
+                          filteredCustomStatsList.forEach((st) => next.add(st.stat_id));
+                          return next;
+                        })
+                      }
+                    >
+                      {tr('Выбрать все', 'Select all')}
+                    </button>
+                    <button
+                      type="button"
+                      className="pd-btn xs ghost"
+                      disabled={deleteCustomStatIds.size === 0}
+                      onClick={() => setDeleteCustomStatIds(new Set())}
+                    >
+                      {tr('Снять выбор', 'Clear')}
+                    </button>
+                    {visibleDeleteCustomStatIds.length > 0 ? (
+                      <button
+                        type="button"
+                        className="pd-btn xs ghost-danger"
+                        data-testid="settings-custom-stats-batch-delete-btn"
+                        onClick={() =>
+                          setPendingDelete({
+                            kind: 'custom_stats_batch',
+                            ids: visibleDeleteCustomStatIds,
+                          })
+                        }
+                      >
+                        <Trash2 size={11} />
+                        {tr(`Удалить (${visibleDeleteCustomStatIds.length})`, `Delete (${visibleDeleteCustomStatIds.length})`)}
+                      </button>
+                    ) : null}
+                  </>
+                ) : null}
+              </div>
+              <div style={{ display: 'grid', gap: 4, maxHeight: 130, overflowY: 'auto' }}>
+                {filteredCustomStatsList.length === 0 ? (
+                  <div className="faint" style={{ fontSize: 12, padding: '4px 0' }}>
+                    {tr('Совпадений не найдено.', 'No matching custom stats.')}
+                  </div>
+                ) : (
+                  filteredCustomStatsList.map((st) => {
+                    const checked = isDelMode && deleteCustomStatIds.has(st.stat_id);
+                    return (
                     <div
-                      key={pr.preset_id}
+                      key={st.stat_id}
                       style={{
                         display: 'flex',
                         alignItems: 'center',
@@ -1742,97 +1644,41 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         padding: '5px 8px',
                         borderRadius: 7,
                         background: 'var(--panel)',
-                        border: '1px solid var(--line)',
+                        border: checked ? '1px solid var(--a-allin)' : '1px solid var(--line)',
                       }}
                     >
-                      <input
-                        type="checkbox"
-                        checked={checked}
-                        onChange={() => togglePresetSel(pr.preset_id)}
-                        aria-label={pr.name}
-                      />
-                      <b style={{ fontSize: 12.5, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                        {pr.name}
-                      </b>
-                      <span className={`pd-badge ${isMatrix ? 'blue' : isPots ? 'green' : 'gold'}`} style={{ fontSize: 10 }}>
-                        {isMatrix ? tr('Матрица', 'Matrix') : isPots ? tr('Банки и позиции', 'Pots & Positions') : 'Python'}
-                      </span>
-                      <span className="faint mono" style={{ fontSize: 11, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                        {isMatrix
-                          ? `${Array.isArray(pr.params?.stats) ? pr.params.stats.length : 0} ${tr('стат.', 'stats')}`
-                          : isPots
-                            ? pr.description || tr('Шаблон фильтров', 'Filter preset')
-                            : pr.has_embedded_code
-                              ? tr('код встроен', 'embedded')
-                              : fileBasename(pr.script_path)}
-                      </span>
-                      <div style={{ marginLeft: 'auto', display: 'inline-flex', gap: 4 }}>
-                        <button
-                          type="button"
-                          className="pd-btn xs ghost icon-only"
-                          disabled={busyExport}
-                          title={tr('Экспортировать только этот шаблон', 'Export only this template')}
-                          onClick={() => void handleExportPack(undefined, safeFile, [pr.preset_id])}
-                        >
-                          <Download size={12} />
-                        </button>
-                        <button
-                          type="button"
-                          className="pd-btn xs ghost-danger icon-only"
-                          title={tr('Удалить шаблон', 'Delete template')}
-                          onClick={() => handleDeletePreset(pr)}
-                        >
-                          <Trash2 size={12} />
-                        </button>
-                      </div>
+                      {isDelMode ? (
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() => toggleDeleteCustomStatSel(st.stat_id)}
+                          aria-label={st.stat_id}
+                        />
+                      ) : null}
+                      <b className="mono" style={{ fontSize: 12 }}>{st.stat_id}</b>
+                      {st.name && st.name !== st.stat_id ? (
+                        <span className="dim" style={{ fontSize: 12, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                          {st.name}
+                        </span>
+                      ) : null}
+                      <span className="pd-badge" style={{ fontSize: 10 }}>{st.kind}</span>
+                      <button
+                        type="button"
+                        className="pd-btn xs ghost-danger icon-only"
+                        style={{ marginLeft: 'auto' }}
+                        title={tr('Удалить стат', 'Delete stat')}
+                        onClick={() => handleDeleteCustomStat(st)}
+                      >
+                        <Trash2 size={12} />
+                      </button>
                     </div>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-
-          {/* Custom Stats Management List */}
-          {customStats.length > 0 ? (
-            <div style={{ display: 'grid', gap: 6, paddingTop: 4, borderTop: '1px solid var(--line)' }}>
-              <span className="dim" style={{ fontSize: 12, fontWeight: 650 }}>
-                {tr(`Кастомные статы (${customStats.length})`, `Custom Stats (${customStats.length})`)}
-              </span>
-              <div style={{ display: 'grid', gap: 4, maxHeight: 130, overflowY: 'auto' }}>
-                {customStats.map((st) => (
-                  <div
-                    key={st.stat_id}
-                    style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      gap: 8,
-                      padding: '5px 8px',
-                      borderRadius: 7,
-                      background: 'var(--panel)',
-                      border: '1px solid var(--line)',
-                    }}
-                  >
-                    <b className="mono" style={{ fontSize: 12 }}>{st.stat_id}</b>
-                    {st.name && st.name !== st.stat_id ? (
-                      <span className="dim" style={{ fontSize: 12, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                        {st.name}
-                      </span>
-                    ) : null}
-                    <span className="pd-badge" style={{ fontSize: 10 }}>{st.kind}</span>
-                    <button
-                      type="button"
-                      className="pd-btn xs ghost-danger icon-only"
-                      style={{ marginLeft: 'auto' }}
-                      title={tr('Удалить стат', 'Delete stat')}
-                      onClick={() => handleDeleteCustomStat(st)}
-                    >
-                      <Trash2 size={12} />
-                    </button>
-                  </div>
-                ))}
+                    );
+                  })
+                )}
               </div>
             </div>
-          ) : null}
+            );
+          })() : null}
         </section>
 
         {/* 3. Editable Bet-Sizing Buckets */}
@@ -2001,9 +1847,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         title={
           pendingDelete?.kind === 'popup'
             ? tr('Удалить попап?', 'Delete Popup?')
-            : pendingDelete?.kind === 'preset'
-              ? tr('Удалить шаблон ресерча?', 'Delete Research Template?')
-              : tr('Удалить кастомный стат?', 'Delete Custom Stat?')
+            : pendingDelete?.kind === 'popups_batch'
+              ? tr('Удалить выбранные попапы?', 'Delete Selected Popups?')
+              : pendingDelete?.kind === 'preset'
+                ? tr('Удалить шаблон ресерча?', 'Delete Research Template?')
+                : pendingDelete?.kind === 'presets_batch'
+                  ? tr('Удалить выбранные шаблоны?', 'Delete Selected Templates?')
+                  : pendingDelete?.kind === 'custom_stats_batch'
+                    ? tr('Удалить выбранные статы?', 'Delete Selected Custom Stats?')
+                    : tr('Удалить кастомный стат?', 'Delete Custom Stat?')
         }
         footer={
           <>
@@ -2032,17 +1884,32 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 `Удалить попап «${cleanText(pendingDelete.item.name)}»? Это действие нельзя отменить.`,
                 `Delete popup "${cleanText(pendingDelete.item.name)}"? This cannot be undone.`
               )
-            : pendingDelete?.kind === 'preset'
+            : pendingDelete?.kind === 'popups_batch'
               ? tr(
-                  `Удалить шаблон ресерча «${pendingDelete.item.name}»? Это действие нельзя отменить.`,
-                  `Delete research template "${pendingDelete.item.name}"? This cannot be undone.`
+                  `Удалить выбранные попапы (${pendingDelete.ids.length} шт.)? Это действие нельзя отменить.`,
+                  `Delete ${pendingDelete.ids.length} selected popups? This cannot be undone.`
                 )
-              : pendingDelete?.kind === 'custom_stat'
+              : pendingDelete?.kind === 'preset'
                 ? tr(
-                    `Удалить кастомный стат «${pendingDelete.item.stat_id}»? Это действие нельзя отменить.`,
-                    `Delete custom stat "${pendingDelete.item.stat_id}"? This cannot be undone.`
+                    `Удалить шаблон ресерча «${pendingDelete.item.name}»? Это действие нельзя отменить.`,
+                    `Delete research template "${pendingDelete.item.name}"? This cannot be undone.`
                   )
-                : null}
+                : pendingDelete?.kind === 'presets_batch'
+                  ? tr(
+                      `Удалить выбранные шаблоны (${pendingDelete.ids.length} шт.)? Это действие нельзя отменить.`,
+                      `Delete ${pendingDelete.ids.length} selected research templates? This cannot be undone.`
+                    )
+                  : pendingDelete?.kind === 'custom_stat'
+                    ? tr(
+                        `Удалить кастомный стат «${pendingDelete.item.stat_id}»? Это действие нельзя отменить.`,
+                        `Delete custom stat "${pendingDelete.item.stat_id}"? This cannot be undone.`
+                      )
+                    : pendingDelete?.kind === 'custom_stats_batch'
+                      ? tr(
+                          `Удалить выбранные кастомные статы (${pendingDelete.ids.length} шт.)? Это действие нельзя отменить.`,
+                          `Delete ${pendingDelete.ids.length} selected custom stats? This cannot be undone.`
+                        )
+                      : null}
         </p>
       </Modal>
     </Modal>

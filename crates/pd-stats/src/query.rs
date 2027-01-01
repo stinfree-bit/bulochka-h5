@@ -1,38 +1,77 @@
 use crate::error::{Result, StatsError};
 use pd_model::{
-    hand_flags, pf_flags, GameFormat, GameType, HandRec, PlayerHandRec, Position, Room,
-    SegmentHeader, Units,
+    hand_flags, pf_flags, BattleRoyaleStage, Currency, GameFormat, GameType, HandRec,
+    PlayerHandRec, Position, Room, SegmentHeader, Units,
 };
+
+#[inline]
+pub fn canonical_table_position_parts(
+    raw_position: u8,
+    n_players: u8,
+    hand_flags: u32,
+    preflop_flags: u64,
+) -> u8 {
+    if n_players <= 2 {
+        return raw_position;
+    }
+    let has_dead_sb = (hand_flags & hand_flags::HAS_DEAD_SB) != 0
+        || (preflop_flags & pf_flags::DEAD_SB_HAND) != 0;
+    let m = if has_dead_sb {
+        n_players.saturating_sub(2)
+    } else {
+        n_players.saturating_sub(3)
+    };
+    match (m, Position::from_u8(raw_position)) {
+        (4, Position::Utg) => Position::Utg2 as u8,
+        (5, Position::Utg) => Position::Utg1 as u8,
+        (5, Position::Utg1) => Position::Utg2 as u8,
+        _ => raw_position,
+    }
+}
+
+#[inline]
+fn is_short_deck_btn_blind_hand(hand: &HandRec, player: &PlayerHandRec) -> bool {
+    hand.game_type == GameType::ShortDeck as u8
+        && hand.sb_units == 0
+        && (player.preflop_flags & pf_flags::SB_ON_BTN) == 0
+}
+
+#[inline]
+fn canonical_sd_btn_blind_position(raw_position: u8, n_players: u8) -> u8 {
+    let m = n_players.saturating_sub(1);
+    match (m, Position::from_u8(raw_position)) {
+        (4, Position::Utg) => Position::Utg2 as u8,
+        (5, Position::Utg) => Position::Utg1 as u8,
+        (5, Position::Utg1) => Position::Utg2 as u8,
+        _ => raw_position,
+    }
+}
 
 /// Normalize `PlayerHandRec::position` backwards from BTN for 7/8-max tables (`m = 4` -> `UTG+2`,
 /// `m = 5` -> `UTG+1, UTG+2`) while preserving `BTN` on HU tables for visual table rendering.
 #[inline]
 pub fn canonical_table_position(hand: &HandRec, player: &PlayerHandRec) -> u8 {
-    let pos = player.position;
-    if hand.n_players <= 2 {
-        return pos;
+    if is_short_deck_btn_blind_hand(hand, player) {
+        return canonical_sd_btn_blind_position(player.position, hand.n_players);
     }
-    let has_dead_sb = (hand.flags & hand_flags::HAS_DEAD_SB) != 0
-        || (player.preflop_flags & pf_flags::DEAD_SB_HAND) != 0;
-    let m = if has_dead_sb {
-        hand.n_players.saturating_sub(2)
-    } else {
-        hand.n_players.saturating_sub(3)
-    };
-    match (m, Position::from_u8(pos)) {
-        (4, Position::Utg) => Position::Utg2 as u8,
-        (5, Position::Utg) => Position::Utg1 as u8,
-        (5, Position::Utg1) => Position::Utg2 as u8,
-        _ => pos,
-    }
+    canonical_table_position_parts(
+        player.position,
+        hand.n_players,
+        hand.flags,
+        player.preflop_flags,
+    )
 }
 
 /// Normalize `PlayerHandRec::position` to canonical `hh888` seat naming:
 /// - HU (`n_players == 2`): button / SB poster is labeled `Position::Sb` (excluded from `OPEN_LIMP_NO_SB`, counted in `RFI_SB`).
+/// - Short Deck button-blind (`sb_units == 0`, no `SB_ON_BTN`): keeps `BTN` / `CO` without mapping `BTN -> SB`.
 /// - 7/8-max (and 6/7-max dead-SB): non-blind seats are named backwards from BTN (`CO, HJ, LJ, UTG+2, UTG+1, UTG`),
 ///   so `m = 4` maps `Utg -> Utg2` and `m = 5` maps `Utg -> Utg1, Utg1 -> Utg2`.
 #[inline]
 pub fn canonical_hero_position(hand: &HandRec, player: &PlayerHandRec) -> u8 {
+    if is_short_deck_btn_blind_hand(hand, player) {
+        return canonical_sd_btn_blind_position(player.position, hand.n_players);
+    }
     let pos = player.position;
     if hand.n_players == 2 && pos == Position::Btn as u8 {
         return Position::Sb as u8;
@@ -135,10 +174,23 @@ impl Subject {
     /// Accepts `members_json` as either `[1, 2, 3]` or `[{"player_id": 1, "min_timestamp_utc": ..., "max_timestamp_utc": ...}]`
     /// or `[{"room_id": 1, "name": "Hero", "min_timestamp_utc": ..., "max_timestamp_utc": ...}]`.
     pub fn from_alias_record(db: &Database, rec: &AliasRecord) -> Result<Self> {
-        let val: serde_json::Value = serde_json::from_str(&rec.members_json)?;
-        let arr = val.as_array().ok_or_else(|| {
-            StatsError::InvalidQuery(format!("alias '{}' members_json must be an array", rec.name))
-        })?;
+        let arr = pd_storage::parse_alias_members_array(&rec.name, &rec.members_json)
+            .map_err(|e| StatsError::InvalidQuery(e.to_string()))?;
+        let mut pairs: Vec<(u8, String)> = Vec::new();
+        for item in &arr {
+            let Some(obj) = item.as_object() else {
+                continue;
+            };
+            let name_opt = pd_storage::resolve_alias_member_name(obj);
+            if let (Some(room), Some(name)) = (pd_storage::resolve_alias_member_room(obj), name_opt) {
+                pairs.push((room as u8, name.to_string()));
+            }
+        }
+        let pid_map = if pairs.is_empty() {
+            std::collections::HashMap::new()
+        } else {
+            db.resolve_players_batch(&pairs)?
+        };
         let mut members = Vec::with_capacity(arr.len());
         for item in arr {
             if let Some(pid) = item.as_u64() {
@@ -152,17 +204,14 @@ impl Subject {
                     .get("max_timestamp_utc")
                     .or_else(|| obj.get("to_ts"))
                     .and_then(|v| v.as_i64());
-                // Prefer portable `(room_id, name)` lookup against the ACTIVE database so global
+                // Prefer portable `(room, name)` lookup against the ACTIVE database so global
                 // aliases work reliably across any `.pddb` (where numeric `player_id` differs!).
-                // Fall back to numeric `player_id` ONLY for legacy entries lacking `(room_id, name)`.
-                let resolved_by_name = if let (Some(rid), Some(name)) = (
-                    obj.get("room_id").and_then(|v| v.as_u64()),
-                    obj.get("name")
-                        .or_else(|| obj.get("player_name"))
-                        .and_then(|v| v.as_str())
-                        .filter(|s| !s.trim().is_empty()),
+                // Fall back to numeric `player_id` ONLY for legacy entries lacking `(room, name)`.
+                let resolved_by_name = if let (Some(room), Some(name)) = (
+                    pd_storage::resolve_alias_member_room(obj),
+                    pd_storage::resolve_alias_member_name(obj),
                 ) {
-                    Some(db.resolve_player_id(Room::from_u8(rid as u8), name)?)
+                    Some(pid_map.get(&(room as u8, name.to_ascii_lowercase())).copied())
                 } else {
                     None
                 };
@@ -277,7 +326,8 @@ pub(crate) const ALL_TOURNEY_FORMAT_MASK: u32 = (1u32 << (GameFormat::Mtt as u32
     | (1u32 << (GameFormat::Sng as u32))
     | (1u32 << (GameFormat::Satellite as u32))
     | (1u32 << (GameFormat::Flipout as u32))
-    | (1u32 << (GameFormat::BattleRoyale as u32));
+    | (1u32 << (GameFormat::BattleRoyale as u32))
+    | (1u32 << (GameFormat::RocketDash as u32));
 
 /// Stack window filter in big blinds using any of the canonical stack definitions.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -360,6 +410,10 @@ pub struct QueryFilter {
     /// Match ONLY tournament hands whose buy-in is unknown (`!hand.buyin_is_known()`).
     #[serde(default)]
     pub only_unknown_buyin: bool,
+    /// Optional currency filter: matches tournament `hand.buyin_currency`, falling back to
+    /// `hand.currency` on non-tournament cash hands when `buyin_currency == Chips`.
+    #[serde(default)]
+    pub buyin_currencies: Vec<Currency>,
     /// UTC epoch seconds inclusive `[min, max]`.
     #[serde(default)]
     pub min_timestamp_utc: Option<i64>,
@@ -402,6 +456,18 @@ pub struct QueryFilter {
     pub hand_flags_all: u32,
     #[serde(default)]
     pub hand_flags_none: u32,
+    /// Battle Royale stage filter (`rush` / `flipout` / `mystery_ft`).
+    #[serde(default)]
+    pub battle_royale_stages: Vec<BattleRoyaleStage>,
+    /// Optional tournament stage window `avg_table_stack / S0` (`min_stage_x`, `max_stage_x`).
+    /// Evaluated lazily only when at least one bound is `Some`.
+    #[serde(default)]
+    pub min_stage_x: Option<f64>,
+    #[serde(default)]
+    pub max_stage_x: Option<f64>,
+    /// Optional Mystery Bounty phase filter (`pre_bounty` / `active`).
+    #[serde(default)]
+    pub mystery_bounty_phase: Option<pd_model::MysteryBountyPhase>,
 }
 
 impl QueryFilter {
@@ -428,6 +494,36 @@ impl QueryFilter {
             self.game_formats.push(fmt);
         }
         self
+    }
+
+    pub fn with_battle_royale_stage(mut self, stage: BattleRoyaleStage) -> Self {
+        if !self.battle_royale_stages.contains(&stage) {
+            self.battle_royale_stages.push(stage);
+        }
+        self
+    }
+
+    pub fn with_stage_x_range(
+        mut self,
+        min_stage_x: Option<f64>,
+        max_stage_x: Option<f64>,
+    ) -> Self {
+        self.min_stage_x = min_stage_x;
+        self.max_stage_x = max_stage_x;
+        self
+    }
+
+    pub fn with_mystery_bounty_phase(
+        mut self,
+        phase: Option<pd_model::MysteryBountyPhase>,
+    ) -> Self {
+        self.mystery_bounty_phase = phase;
+        self
+    }
+
+    #[inline]
+    pub fn has_stage_x_filter(&self) -> bool {
+        self.min_stage_x.is_some() || self.max_stage_x.is_some()
     }
 
     pub fn with_bb_range(mut self, min_bb_units: Option<Units>, max_bb_units: Option<Units>) -> Self {
@@ -458,6 +554,13 @@ impl QueryFilter {
 
     pub fn with_only_unknown_buyin(mut self, only_unknown: bool) -> Self {
         self.only_unknown_buyin = only_unknown;
+        self
+    }
+
+    pub fn with_buyin_currency(mut self, cur: Currency) -> Self {
+        if !self.buyin_currencies.contains(&cur) {
+            self.buyin_currencies.push(cur);
+        }
         self
     }
 
@@ -510,6 +613,7 @@ impl QueryFilter {
             && self.min_buyin_cents.is_none()
             && self.max_buyin_cents.is_none()
             && !self.only_unknown_buyin
+            && self.buyin_currencies.is_empty()
             && self.min_timestamp_utc.is_none()
             && self.max_timestamp_utc.is_none()
             && self.min_table_max.is_none()
@@ -525,6 +629,10 @@ impl QueryFilter {
             && self.board_texture_none == 0
             && self.hand_flags_all == 0
             && self.hand_flags_none == 0
+            && self.battle_royale_stages.is_empty()
+            && self.min_stage_x.is_none()
+            && self.max_stage_x.is_none()
+            && self.mystery_bounty_phase.is_none()
     }
 
     /// Precompiled fast masks for tight inner-loop filtering.
@@ -571,6 +679,16 @@ impl QueryFilter {
             }
         }
 
+        let mut br_stage_mask = 0u8;
+        for &st in &self.battle_royale_stages {
+            br_stage_mask |= st.bit();
+        }
+
+        let mut buyin_currency_mask = 0u16;
+        for &c in &self.buyin_currencies {
+            buyin_currency_mask |= c.mask_bit();
+        }
+
         let mut pos_mask = 0u16;
         for &p in &self.positions {
             let bit = p as u8;
@@ -588,11 +706,29 @@ impl QueryFilter {
             }
         }
 
+        let mut impossible_stage_x = false;
+        if let Some(lo) = self.min_stage_x {
+            if !lo.is_finite() || lo < 0.0 {
+                impossible_stage_x = true;
+            }
+        }
+        if let Some(hi) = self.max_stage_x {
+            if !hi.is_finite() || hi < 0.0 {
+                impossible_stage_x = true;
+            }
+        }
+        if let (Some(lo), Some(hi)) = (self.min_stage_x, self.max_stage_x) {
+            if lo > hi {
+                impossible_stage_x = true;
+            }
+        }
+
         CompiledFilter {
-            impossible,
+            impossible: impossible || impossible_stage_x,
             room_mask,
             game_mask,
             format_mask,
+            br_stage_mask,
             pos_mask,
             min_bb_units: self.min_bb_units,
             max_bb_units: self.max_bb_units,
@@ -603,6 +739,7 @@ impl QueryFilter {
             min_buyin_cents: self.min_buyin_cents,
             max_buyin_cents: self.max_buyin_cents,
             only_unknown_buyin: self.only_unknown_buyin,
+            buyin_currency_mask,
             has_buyin_filter: self.only_unknown_buyin
                 || self.min_buyin_cents.is_some()
                 || self.max_buyin_cents.is_some(),
@@ -624,6 +761,10 @@ impl QueryFilter {
             decision_stack_filters,
             has_any_stack_filter: !self.stack_filters.is_empty(),
             all_stack_filters: self.stack_filters.clone(),
+            min_stage_x: self.min_stage_x,
+            max_stage_x: self.max_stage_x,
+            has_stage_x_filter: self.has_stage_x_filter(),
+            mystery_bounty_phase: self.mystery_bounty_phase,
         }
     }
 
@@ -648,6 +789,7 @@ pub struct CompiledFilter {
     pub room_mask: u32,
     pub game_mask: u32,
     pub format_mask: u32,
+    pub br_stage_mask: u8,
     pub pos_mask: u16,
     pub min_bb_units: Option<Units>,
     pub max_bb_units: Option<Units>,
@@ -657,6 +799,7 @@ pub struct CompiledFilter {
     pub min_buyin_cents: Option<i32>,
     pub max_buyin_cents: Option<i32>,
     pub only_unknown_buyin: bool,
+    pub buyin_currency_mask: u16,
     pub has_buyin_filter: bool,
     pub min_timestamp_utc: Option<i64>,
     pub max_timestamp_utc: Option<i64>,
@@ -676,6 +819,10 @@ pub struct CompiledFilter {
     pub decision_stack_filters: Vec<StackFilter>,
     pub has_any_stack_filter: bool,
     pub all_stack_filters: Vec<StackFilter>,
+    pub min_stage_x: Option<f64>,
+    pub max_stage_x: Option<f64>,
+    pub has_stage_x_filter: bool,
+    pub mystery_bounty_phase: Option<pd_model::MysteryBountyPhase>,
 }
 
 impl CompiledFilter {
@@ -691,6 +838,24 @@ impl CompiledFilter {
             return false;
         }
         if self.format_mask != 0 && (hdr.format_mask & self.format_mask) == 0 {
+            return false;
+        }
+        if self.br_stage_mask != 0
+            && hdr.format_mask != 0
+            && (hdr.format_mask & (1u32 << (GameFormat::BattleRoyale as u32))) == 0
+        {
+            return false;
+        }
+        if self.has_stage_x_filter
+            && hdr.format_mask != 0
+            && (hdr.format_mask & ALL_TOURNEY_FORMAT_MASK) == 0
+        {
+            return false;
+        }
+        if self.mystery_bounty_phase.is_some()
+            && hdr.format_mask != 0
+            && (hdr.format_mask & (1u32 << (GameFormat::MysteryBounty as u32))) == 0
+        {
             return false;
         }
         if (self.has_buyin_filter || self.has_level_filter)
@@ -733,6 +898,13 @@ impl CompiledFilter {
     #[inline]
     pub fn has_decision_stack_filter(&self) -> bool {
         !self.decision_stack_filters.is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn needs_starting_eff_stack(&self) -> bool {
+        self.decision_stack_filters
+            .iter()
+            .any(|sf| sf.basis == StackBasis::StartingEffStack)
     }
 
     #[inline]
@@ -790,6 +962,12 @@ impl CompiledFilter {
         if self.format_mask != 0 && (self.format_mask & (1u32 << (hand.format & 31))) == 0 {
             return false;
         }
+        if self.has_stage_x_filter && !GameFormat::from_u8(hand.format).is_tournament() {
+            return false;
+        }
+        if self.mystery_bounty_phase.is_some() && hand.format != GameFormat::MysteryBounty as u8 {
+            return false;
+        }
         if let Some(min_bb) = self.min_bb_units {
             if hand.bb_units < min_bb {
                 return false;
@@ -802,6 +980,18 @@ impl CompiledFilter {
         }
         if self.has_buyin_filter && !self.matches_buyin_filter(hand) {
             return false;
+        }
+        if self.buyin_currency_mask != 0 {
+            let eff_cur = if hand.buyin_currency != Currency::Chips as u8
+                || GameFormat::from_u8(hand.format).is_tournament()
+            {
+                hand.buyin_currency
+            } else {
+                hand.currency
+            };
+            if (self.buyin_currency_mask & Currency::from_u8(eff_cur).mask_bit()) == 0 {
+                return false;
+            }
         }
         if self.has_level_filter && !self.matches_level_filter(hand) {
             return false;
@@ -854,8 +1044,21 @@ impl CompiledFilter {
         if self.hand_flags_none != 0 && (hand.flags & self.hand_flags_none) != 0 {
             return false;
         }
+        if self.br_stage_mask != 0 {
+            let Some(st) = hand.battle_royale_stage() else {
+                return false;
+            };
+            if (self.br_stage_mask & st.bit()) == 0 {
+                return false;
+            }
+        }
         true
     }
+
+    /// Hand flags that can change post-ingest via `ev_overlay.log` / `card_overlay.log`.
+    pub const EV_OVERLAY_MUTABLE_HAND_FLAGS: u32 = hand_flags::HAS_ALLIN_EQUITY
+        | hand_flags::ALLIN_EV_CONFLICTING_POT
+        | hand_flags::HAS_EXPOSED_CARDS;
 
     #[inline]
     pub fn matches_hand(&self, hand: &HandRec, player: &PlayerHandRec) -> bool {
@@ -867,6 +1070,37 @@ impl CompiledFilter {
     /// (so card-overlay scans can still skip non-matching hands before overlay lookup & event reads).
     #[inline]
     pub fn matches_hand_non_card(&self, hand: &HandRec, player: &PlayerHandRec) -> bool {
+        self.matches_hand_non_card_inner(hand, player, true)
+    }
+
+    /// Pre-overlay check excluding both `only_with_hole_cards` AND `EV_OVERLAY_MUTABLE_HAND_FLAGS`,
+    /// which must be verified post-overlay via [`CompiledFilter::matches_overlay_hand_flags`].
+    #[inline]
+    pub fn matches_hand_pre_overlay(&self, hand: &HandRec, player: &PlayerHandRec) -> bool {
+        self.matches_hand_non_card_inner(hand, player, false)
+    }
+
+    /// Post-overlay check for hand flags that can be added or cleared by `ev_overlay.log`.
+    #[inline]
+    pub fn matches_overlay_hand_flags(&self, flags: u32) -> bool {
+        let req_all = self.hand_flags_all & Self::EV_OVERLAY_MUTABLE_HAND_FLAGS;
+        if req_all != 0 && (flags & req_all) != req_all {
+            return false;
+        }
+        let req_none = self.hand_flags_none & Self::EV_OVERLAY_MUTABLE_HAND_FLAGS;
+        if req_none != 0 && (flags & req_none) != 0 {
+            return false;
+        }
+        true
+    }
+
+    #[inline]
+    fn matches_hand_non_card_inner(
+        &self,
+        hand: &HandRec,
+        player: &PlayerHandRec,
+        check_mutable_flags: bool,
+    ) -> bool {
         if self.impossible {
             return false;
         }
@@ -877,6 +1111,12 @@ impl CompiledFilter {
             return false;
         }
         if self.format_mask != 0 && (self.format_mask & (1u32 << (hand.format & 31))) == 0 {
+            return false;
+        }
+        if self.has_stage_x_filter && !GameFormat::from_u8(hand.format).is_tournament() {
+            return false;
+        }
+        if self.mystery_bounty_phase.is_some() && hand.format != GameFormat::MysteryBounty as u8 {
             return false;
         }
         if self.pos_mask != 0
@@ -896,6 +1136,18 @@ impl CompiledFilter {
         }
         if self.has_buyin_filter && !self.matches_buyin_filter(hand) {
             return false;
+        }
+        if self.buyin_currency_mask != 0 {
+            let eff_cur = if hand.buyin_currency != Currency::Chips as u8
+                || GameFormat::from_u8(hand.format).is_tournament()
+            {
+                hand.buyin_currency
+            } else {
+                hand.currency
+            };
+            if (self.buyin_currency_mask & Currency::from_u8(eff_cur).mask_bit()) == 0 {
+                return false;
+            }
         }
         if self.has_level_filter && !self.matches_level_filter(hand) {
             return false;
@@ -945,11 +1197,26 @@ impl CompiledFilter {
         {
             return false;
         }
-        if self.hand_flags_all != 0 && (hand.flags & self.hand_flags_all) != self.hand_flags_all {
+        let hf_mask = if check_mutable_flags {
+            u32::MAX
+        } else {
+            !Self::EV_OVERLAY_MUTABLE_HAND_FLAGS
+        };
+        let req_all = self.hand_flags_all & hf_mask;
+        if req_all != 0 && (hand.flags & req_all) != req_all {
             return false;
         }
-        if self.hand_flags_none != 0 && (hand.flags & self.hand_flags_none) != 0 {
+        let req_none = self.hand_flags_none & hf_mask;
+        if req_none != 0 && (hand.flags & req_none) != 0 {
             return false;
+        }
+        if self.br_stage_mask != 0 {
+            let Some(st) = hand.battle_royale_stage() else {
+                return false;
+            };
+            if (self.br_stage_mask & st.bit()) == 0 {
+                return false;
+            }
         }
         if !self.hand_stack_filters.is_empty() && hand.bb_units > 0 {
             let start_bb = player.starting_stack as f64 / hand.bb_units as f64;
@@ -1043,5 +1310,72 @@ mod tests {
         let ok: QueryFilter = serde_json::from_str(r#"{"game_types": ["Nlh"]}"#)
             .expect("valid game_types array must parse");
         assert_eq!(ok.game_types, vec![GameType::Nlh]);
+    }
+
+    #[test]
+    fn buyin_currencies_filter_matches_tournaments_and_cash_and_deserializes_aliases() {
+        let parsed: QueryFilter =
+            serde_json::from_str(r#"{"buyin_currencies": ["usd", "CNY", "Eur", "¥"]}"#)
+                .expect("currency aliases must parse");
+        assert_eq!(
+            parsed.buyin_currencies,
+            vec![Currency::Usd, Currency::Cny, Currency::Eur, Currency::Cny]
+        );
+        assert!(!parsed.is_unfiltered_for_summary());
+
+        let base_hand = |fmt: GameFormat, bi_cur: Currency, hand_cur: Currency, bi_cents: i32| {
+            let mut h: HandRec = unsafe { std::mem::zeroed() };
+            h.format = fmt as u8;
+            h.buyin_currency = bi_cur as u8;
+            h.currency = hand_cur as u8;
+            h.buyin_cents = bi_cents;
+            h.flags = if bi_cents > 0 { hand_flags::BUYIN_KNOWN } else { 0 };
+            h
+        };
+        let p: PlayerHandRec = unsafe { std::mem::zeroed() };
+
+        let usd_mtt = base_hand(GameFormat::Mtt, Currency::Usd, Currency::Chips, 2200);
+        let cny_mtt = base_hand(GameFormat::Mtt, Currency::Cny, Currency::Chips, 18800);
+        let unk_mtt = base_hand(GameFormat::Mtt, Currency::Chips, Currency::Usd, 0);
+        let usd_cash = base_hand(GameFormat::Cash, Currency::Chips, Currency::Usd, 0);
+        let eur_cash = base_hand(GameFormat::Cash, Currency::Chips, Currency::Eur, 0);
+
+        let cf_cny = QueryFilter::new()
+            .with_buyin_currency(Currency::Cny)
+            .compile(&Subject::AllPlayers);
+        assert!(!cf_cny.matches_hand(&usd_mtt, &p));
+        assert!(cf_cny.matches_hand(&cny_mtt, &p));
+        assert!(!cf_cny.matches_hand(&unk_mtt, &p));
+        assert!(!cf_cny.matches_hand(&usd_cash, &p));
+        assert!(!cf_cny.matches_hand(&eur_cash, &p));
+
+        let cf_usd = QueryFilter::new()
+            .with_buyin_currency(Currency::Usd)
+            .compile(&Subject::AllPlayers);
+        assert!(cf_usd.matches_hand(&usd_mtt, &p));
+        assert!(!cf_usd.matches_hand(&cny_mtt, &p));
+        assert!(!cf_usd.matches_hand(&unk_mtt, &p));
+        assert!(cf_usd.matches_hand(&usd_cash, &p));
+        assert!(!cf_usd.matches_hand(&eur_cash, &p));
+
+        let cf_chips = QueryFilter::new()
+            .with_buyin_currency(Currency::Chips)
+            .compile(&Subject::AllPlayers);
+        assert!(cf_chips.matches_hand(&unk_mtt, &p));
+        assert!(!cf_chips.matches_hand(&usd_cash, &p));
+
+        let cf_eur = QueryFilter::new()
+            .with_buyin_currency(Currency::Eur)
+            .compile(&Subject::AllPlayers);
+        assert!(cf_eur.matches_hand(&eur_cash, &p));
+        assert!(!cf_eur.matches_hand(&usd_cash, &p));
+
+        // Verify ¥188 CNY converts to ~$26.11 and passes min_buyin_cents=2000 while ¥22 fails.
+        let cny_22 = base_hand(GameFormat::Mtt, Currency::Cny, Currency::Chips, 2200);
+        let cf_min20 = QueryFilter::new()
+            .with_buyin_range(Some(2000), None)
+            .compile(&Subject::AllPlayers);
+        assert!(cf_min20.matches_hand(&cny_mtt, &p));
+        assert!(!cf_min20.matches_hand(&cny_22, &p));
     }
 }

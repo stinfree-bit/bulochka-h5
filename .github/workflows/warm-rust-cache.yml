@@ -62,6 +62,7 @@ jobs:
           }
           gcc --version
           windres --version
+          dlltool --version
 
       - name: Configure reproducible path remapping
         shell: pwsh

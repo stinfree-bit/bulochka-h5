@@ -3,6 +3,10 @@ name = "pd-server"
 version.workspace = true
 edition.workspace = true
 
+[features]
+default = ["cloud"]
+cloud = ["dep:reqwest", "dep:ed25519-dalek"]
+
 [dependencies]
 pd-model = { path = "../pd-model" }
 pd-equity = { path = "../pd-equity" }
@@ -14,6 +18,9 @@ pd-antifraud = { path = "../pd-antifraud" }
 serde.workspace = true
 serde_json.workspace = true
 flate2.workspace = true
+bytemuck.workspace = true
+tempfile.workspace = true
+zstd.workspace = true
 rayon.workspace = true
 anyhow.workspace = true
 axum.workspace = true
@@ -23,9 +30,9 @@ tracing.workspace = true
 chrono.workspace = true
 zip.workspace = true
 sha2.workspace = true
-ed25519-dalek.workspace = true
+ed25519-dalek = { workspace = true, optional = true }
 base64.workspace = true
-reqwest.workspace = true
+reqwest = { workspace = true, optional = true }
 
 [target.'cfg(windows)'.dependencies]
 rfd = "0.15"
